@@ -1,6 +1,7 @@
 #include "core/ggml_extend.h"
 
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -912,6 +913,27 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
         x = ggml_add_inplace(ctx, x, b);
     }
     return x;
+}
+
+bool ggml_ext_group_norm_batches_dim3(ggml_backend_t backend) {
+    if (backend == nullptr) {
+        return false;
+    }
+    auto device = ggml_backend_get_device(backend);
+    auto reg    = device != nullptr ? ggml_backend_dev_backend_reg(device) : nullptr;
+    if (reg == nullptr) {
+        return false;
+    }
+    // CPU loops over dim 3; CUDA / ROCm / MUSA and Vulkan launch num_groups * ne3 groups; Metal dispatches
+    // (num_groups, ne3) threadgroups since leejet/ggml a70d9e12.
+    static const char* const per_slice[] = {"CPU", "CUDA", "ROCm", "MUSA", "MTL", "Vulkan"};
+    const char* name                     = ggml_backend_reg_name(reg);
+    for (const char* ok : per_slice) {
+        if (name != nullptr && std::strcmp(name, ok) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 ggml_tensor* ggml_ext_timestep_embedding(GGMLRunnerContext* runner_ctx,

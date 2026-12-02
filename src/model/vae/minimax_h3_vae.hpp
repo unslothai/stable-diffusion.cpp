@@ -178,6 +178,9 @@ namespace MiniMaxH3VAE {
             const int64_t planes = x->ne[3];
             GGML_ASSERT(planes % num_channels == 0);
             const int64_t batch = planes / num_channels;
+            if (!ggml_ext_group_norm_batches_dim3(ctx->backend)) {
+                return forward_per_item(ctx, x, batch);
+            }
             if (frames == 1) {
                 x = ggml_reshape_4d(c, ggml_ext_cont(ctx, x), width, height, num_channels, batch);
                 x = GroupNorm::forward(ctx, x);
@@ -191,6 +194,29 @@ namespace MiniMaxH3VAE {
             x = ggml_reshape_4d(c, x, width * height, num_channels, frames, batch);
             x = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));
             return ggml_reshape_4d(c, x, width, height, frames, planes);
+        }
+
+    private:
+        // One GROUP_NORM per frame and batch item, for backends whose GroupNorm covers only dim-3 slice 0.
+        ggml_tensor* forward_per_item(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t batch) {
+            auto c              = ctx->ggml_ctx;
+            ggml_tensor* result = nullptr;
+            for (int64_t t = 0; t < x->ne[2]; ++t) {
+                auto frame          = ggml_ext_slice(ctx, x, 2, t, t + 1);
+                frame               = ggml_cont(c, frame);
+                frame               = ggml_reshape_4d(c, frame, frame->ne[0], frame->ne[1], num_channels, batch);
+                ggml_tensor* normed = nullptr;
+                for (int64_t b = 0; b < batch; ++b) {
+                    auto item = batch == 1 ? frame
+                                           : ggml_view_4d(c, frame, frame->ne[0], frame->ne[1], frame->ne[2], 1,
+                                                          frame->nb[1], frame->nb[2], frame->nb[3], b * frame->nb[3]);
+                    item      = GroupNorm::forward(ctx, item);
+                    normed    = normed == nullptr ? item : ggml_concat(c, normed, item, 3);
+                }
+                frame  = ggml_reshape_4d(c, normed, frame->ne[0], frame->ne[1], 1, num_channels * batch);
+                result = result == nullptr ? frame : ggml_concat(c, result, frame, 2);
+            }
+            return result;
         }
     };
 
