@@ -77,20 +77,40 @@ namespace MiniMaxH3VAE {
 
     struct CausalConv3d : public Conv3d {
         std::tuple<int, int, int> temporal_padding;
+        // Downsampling convolutions repeat the second-to-last column and row once at the right / bottom edge.
+        bool pad_spatial_end;
 
         CausalConv3d(int64_t in_channels,
                      int64_t out_channels,
                      std::tuple<int, int, int> kernel_size,
                      std::tuple<int, int, int> stride  = {1, 1, 1},
-                     std::tuple<int, int, int> padding = {0, 0, 0})
+                     std::tuple<int, int, int> padding = {0, 0, 0},
+                     bool pad_spatial_end              = false)
             : Conv3d(in_channels,
                      out_channels,
                      kernel_size,
                      stride,
                      {0, 0, 0}),
-              temporal_padding(padding) {}
+              temporal_padding(padding),
+              pad_spatial_end(pad_spatial_end) {}
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            const auto [padding_t, padding_h, padding_w] = temporal_padding;
+            const int temporal_pad                       = padding_t * 2;
+#ifndef SD_USE_UPSTREAM_GGML
+            // One kernel for the spatial reflection, the end padding and the causal zero frames, where the backend
+            // has it (a pure copy, so the convolution input is unchanged).
+            if (ctx->backend && (temporal_pad || padding_h || padding_w || pad_spatial_end)) {
+                const SDVAEPad3DParams pad{padding_w, padding_w + int(pad_spatial_end),
+                                           padding_h, padding_h + int(pad_spatial_end), temporal_pad};
+                sd_ggml_register_extensions(ctx->backend);
+                ggml_tensor* inputs[] = {x};
+                auto padded           = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_vae_pad_3d_op(), inputs, 1, &pad);
+                if (padded && ggml_backend_supports_op(ctx->backend, padded)) {
+                    return Conv3d::forward(ctx, padded);
+                }
+            }
+#endif
             auto reflect_pad = [&](ggml_tensor* value, int dim, int amount) {
                 for (int i = 0; i < amount; ++i) {
                     GGML_ASSERT(value->ne[dim] > 1);
@@ -106,9 +126,15 @@ namespace MiniMaxH3VAE {
                 return value;
             };
 
-            x                = reflect_pad(x, 0, std::get<2>(temporal_padding));
-            x                = reflect_pad(x, 1, std::get<1>(temporal_padding));
-            int temporal_pad = std::get<0>(temporal_padding) * 2;
+            x = reflect_pad(x, 0, padding_w);
+            x = reflect_pad(x, 1, padding_h);
+            if (pad_spatial_end) {
+                GGML_ASSERT(x->ne[0] > 1 && x->ne[1] > 1);
+                auto right  = ggml_ext_slice(ctx, x, 0, x->ne[0] - 2, x->ne[0] - 1);
+                x           = ggml_concat(ctx->ggml_ctx, x, right, 0);
+                auto bottom = ggml_ext_slice(ctx, x, 1, x->ne[1] - 2, x->ne[1] - 1);
+                x           = ggml_concat(ctx->ggml_ctx, x, bottom, 1);
+            }
             if (temporal_pad > 0) {
                 x = ggml_ext_pad_ext(ctx,
                                      x,
@@ -129,55 +155,62 @@ namespace MiniMaxH3VAE {
         explicit TemporalGroupNorm(int64_t channels)
             : GroupNorm(32, channels, 1e-6f, true) {}
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            ggml_tensor* result = nullptr;
-            for (int64_t t = 0; t < x->ne[2]; ++t) {
-                auto frame = ggml_ext_slice(ctx, x, 2, t, t + 1);
-                GGML_ASSERT(frame->ne[3] % num_channels == 0);
-                int64_t batch_size = frame->ne[3] / num_channels;
-                frame              = ggml_cont(ctx->ggml_ctx, frame);
-                frame              = ggml_reshape_4d(ctx->ggml_ctx,
-                                                     frame,
-                                                     frame->ne[0],
-                                                     frame->ne[1],
-                                                     num_channels,
-                                                     batch_size);
-                frame              = GroupNorm::forward(ctx, frame);
-                frame              = ggml_reshape_4d(ctx->ggml_ctx,
-                                                     frame,
-                                                     frame->ne[0],
-                                                     frame->ne[1],
-                                                     1,
-                                                     num_channels * batch_size);
-                result             = result == nullptr ? frame : ggml_concat(ctx->ggml_ctx, result, frame, 2);
+        // GroupNorm per frame, affine and SiLU in one kernel on the encoder's [W, H, T, C * B] layout where the
+        // backend has it; otherwise the separate ops.
+        ggml_tensor* forward_silu(GGMLRunnerContext* ctx, ggml_tensor* x) {
+#ifndef SD_USE_UPSTREAM_GGML
+            if (ctx->backend && !ctx->weight_adapter) {
+                const SDVAEFrameNormParams norm{num_groups, eps};
+                ggml_tensor* inputs[] = {x, params.at("weight"), params.at("bias")};
+                sd_ggml_register_extensions(ctx->backend);
+                auto fused = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_vae_frame_norm_op(), inputs, 3, &norm);
+                if (fused && ggml_backend_supports_op(ctx->backend, fused)) {
+                    return fused;
+                }
             }
-            return result;
+#endif
+            return ggml_silu(ctx->ggml_ctx, forward(ctx, x));
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            auto c               = ctx->ggml_ctx;
+            const int64_t width  = x->ne[0];
+            const int64_t height = x->ne[1];
+            const int64_t frames = x->ne[2];
+            const int64_t planes = x->ne[3];
+            GGML_ASSERT(planes % num_channels == 0);
+            const int64_t batch = planes / num_channels;
+            if (frames == 1) {
+                x = ggml_reshape_4d(c, ggml_ext_cont(ctx, x), width, height, num_channels, batch);
+                x = GroupNorm::forward(ctx, x);
+                return ggml_reshape_4d(c, x, width, height, frames, planes);
+            }
+            // Each frame of each video is an independent GroupNorm batch item: one normalisation over all
+            // frames instead of a slice, norm and concat per frame.
+            x = ggml_reshape_4d(c, ggml_ext_cont(ctx, x), width * height, frames, num_channels, batch);
+            x = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));
+            x = ggml_reshape_4d(c, x, width, height, num_channels, frames * batch);
+            x = GroupNorm::forward(ctx, x);
+            x = ggml_reshape_4d(c, x, width * height, num_channels, frames, batch);
+            x = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));
+            return ggml_reshape_4d(c, x, width, height, frames, planes);
         }
     };
 
     struct Downsample3D : public GGMLBlock {
-        int spatial_stride;
-
         Downsample3D(int64_t in_channels,
                      int64_t out_channels,
                      int temporal_stride,
-                     int spatial_stride)
-            : spatial_stride(spatial_stride) {
+                     int spatial_stride) {
             blocks["conv"] = std::make_shared<CausalConv3d>(in_channels,
                                                             out_channels,
                                                             std::tuple{3, 3, 3},
                                                             std::tuple{temporal_stride, spatial_stride, spatial_stride},
-                                                            std::tuple{1, 0, 0});
+                                                            std::tuple{1, 0, 0},
+                                                            spatial_stride == 2);
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            if (spatial_stride == 2) {
-                GGML_ASSERT(x->ne[0] > 1 && x->ne[1] > 1);
-                auto right  = ggml_ext_slice(ctx, x, 0, x->ne[0] - 2, x->ne[0] - 1);
-                x           = ggml_concat(ctx->ggml_ctx, x, right, 0);
-                auto bottom = ggml_ext_slice(ctx, x, 1, x->ne[1] - 2, x->ne[1] - 1);
-                x           = ggml_concat(ctx->ggml_ctx, x, bottom, 1);
-            }
             return std::dynamic_pointer_cast<CausalConv3d>(blocks["conv"])->forward(ctx, x);
         }
     };
@@ -213,8 +246,8 @@ namespace MiniMaxH3VAE {
             auto norm2 = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm2"]);
             auto conv1 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv1"]);
             auto conv2 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv2"]);
-            auto h     = conv1->forward(ctx, ggml_silu(ctx->ggml_ctx, norm1->forward(ctx, x)));
-            h          = conv2->forward(ctx, ggml_silu(ctx->ggml_ctx, norm2->forward(ctx, h)));
+            auto h     = conv1->forward(ctx, norm1->forward_silu(ctx, x));
+            h          = conv2->forward(ctx, norm2->forward_silu(ctx, h));
             if (in_channels != out_channels) {
                 x = std::dynamic_pointer_cast<CausalConv3d>(blocks["nin_shortcut"])->forward(ctx, x);
             }
@@ -275,7 +308,7 @@ namespace MiniMaxH3VAE {
             }
             auto norm = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm_out"]);
             auto conv = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv_out"]);
-            return conv->forward(ctx, ggml_silu(ctx->ggml_ctx, norm->forward(ctx, x)));
+            return conv->forward(ctx, norm->forward_silu(ctx, x));
         }
     };
 
