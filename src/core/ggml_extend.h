@@ -220,9 +220,8 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
                                  int num_groups = 32,
                                  float eps      = 1e-6f);
 
-// True when the backend's GROUP_NORM normalises every dim-3 slice on its own, so independent items (frames,
-// batch) may be folded into dim 3 and normalised in one op. The pinned ggml SYCL and OpenCL kernels cover only
-// slice 0, and backends not listed here are unverified, so they get one GROUP_NORM per item instead.
+// True when GROUP_NORM normalises every dim-3 slice, so frames / batch items may share one op. SYCL, OpenCL
+// and unverified backends cover only slice 0.
 bool ggml_ext_group_norm_batches_dim3(ggml_backend_t backend);
 
 ggml_tensor* ggml_ext_timestep_embedding(GGMLRunnerContext* runner_ctx,
