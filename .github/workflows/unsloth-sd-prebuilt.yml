@@ -825,8 +825,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "extract failed: $name" }
             robocopy (Join-Path $stage $name) $prefix /E /NFL /NDL /NJH /NJS /NP | Out-Null
             if ($LASTEXITCODE -ge 8) { throw "copy failed: $name ($LASTEXITCODE)" }
-            # The cleanup only frees runner disk. A file still held open in the extracted tree has
-            # failed the cuda_crt step ("directory is not empty") and dropped the CUDA 13 assets.
+            # Cleanup only frees disk; a held-open file here once failed the job and dropped the CUDA 13 assets.
             for ($i = 1; $i -le 3; $i++) {
               $left = @($zip, (Join-Path $stage $name)) | Where-Object { Test-Path $_ }
               if (-not $left) { break }
