@@ -991,12 +991,29 @@ namespace MiniMaxH3VAE {
             return params;
         }
 
+        // Appends `count` copies of the last frame. The output is allocated once and each plane is copied
+        // directly, instead of one full-clip concat per padded frame.
         static sd::Tensor<float> repeat_last_frame(const sd::Tensor<float>& input,
                                                    int64_t count) {
-            auto result = input;
-            auto last   = sd::ops::slice(input, 2, input.shape()[2] - 1, input.shape()[2]);
-            for (int64_t i = 0; i < count; ++i) {
-                result = sd::ops::concat(result, last, 2);
+            GGML_ASSERT(input.dim() == 5 && input.shape()[2] > 0 && count >= 0);
+            if (count == 0) {
+                return input;
+            }
+            auto shape                  = input.shape();
+            const int64_t frames        = shape[2];
+            const int64_t padded_frames = frames + count;
+            shape[2]                    = padded_frames;
+            sd::Tensor<float> result(std::move(shape));
+            const int64_t frame_size = input.shape()[0] * input.shape()[1];
+            const int64_t planes     = input.shape()[3] * input.shape()[4];
+            for (int64_t p = 0; p < planes; ++p) {
+                const float* src = input.data() + p * frames * frame_size;
+                float* dst       = result.data() + p * padded_frames * frame_size;
+                memcpy(dst, src, sizeof(float) * frames * frame_size);
+                const float* last = src + (frames - 1) * frame_size;
+                for (int64_t i = 0; i < count; ++i) {
+                    memcpy(dst + (frames + i) * frame_size, last, sizeof(float) * frame_size);
+                }
             }
             return result;
         }
