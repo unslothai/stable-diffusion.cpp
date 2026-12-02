@@ -98,8 +98,7 @@ namespace MiniMaxH3VAE {
             const auto [padding_t, padding_h, padding_w] = temporal_padding;
             const int temporal_pad                       = padding_t * 2;
 #ifndef SD_USE_UPSTREAM_GGML
-            // One kernel for the spatial reflection, the end padding and the causal zero frames, where the backend
-            // has it (a pure copy, so the convolution input is unchanged).
+            // Reflection, end padding and causal zero frames as one copy kernel where the backend has it.
             if (ctx->backend && (temporal_pad || padding_h || padding_w || pad_spatial_end)) {
                 const SDVAEPad3DParams pad{padding_w, padding_w + int(pad_spatial_end),
                                            padding_h, padding_h + int(pad_spatial_end), temporal_pad};
@@ -155,8 +154,7 @@ namespace MiniMaxH3VAE {
         explicit TemporalGroupNorm(int64_t channels)
             : GroupNorm(32, channels, 1e-6f, true) {}
 
-        // GroupNorm per frame, affine and SiLU in one kernel on the encoder's [W, H, T, C * B] layout where the
-        // backend has it; otherwise the separate ops.
+        // Per-frame GroupNorm + affine + SiLU as one kernel where the backend has it.
         ggml_tensor* forward_silu(GGMLRunnerContext* ctx, ggml_tensor* x) {
 #ifndef SD_USE_UPSTREAM_GGML
             if (ctx->backend && !ctx->weight_adapter) {
@@ -185,8 +183,7 @@ namespace MiniMaxH3VAE {
                 x = GroupNorm::forward(ctx, x);
                 return ggml_reshape_4d(c, x, width, height, frames, planes);
             }
-            // Each frame of each video is an independent GroupNorm batch item: one normalisation over all
-            // frames instead of a slice, norm and concat per frame.
+            // Every frame is its own GroupNorm batch item.
             x = ggml_reshape_4d(c, ggml_ext_cont(ctx, x), width * height, frames, num_channels, batch);
             x = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));
             x = ggml_reshape_4d(c, x, width, height, num_channels, frames * batch);
@@ -1024,8 +1021,7 @@ namespace MiniMaxH3VAE {
             return params;
         }
 
-        // Appends `count` copies of the last frame. The output is allocated once and each plane is copied
-        // directly, instead of one full-clip concat per padded frame.
+        // Appends `count` copies of the last frame in one allocation.
         static sd::Tensor<float> repeat_last_frame(const sd::Tensor<float>& input,
                                                    int64_t count) {
             GGML_ASSERT(input.dim() == 5 && input.shape()[2] > 0 && count >= 0);
