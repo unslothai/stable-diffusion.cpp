@@ -861,9 +861,15 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
             chunk                   = attention_query_chunk_for_backend(runner_ctx->backend, q, k, v, chunk);
         }
         chunk = std::max<int64_t>(1, chunk);
+        // Each chunk writes its output over its own query rows in a copy of q and the next chunk slices that copy, so
+        // chunks run in order: independent branches let Vulkan's graph optimizer keep several score chunks live.
+        // ggml_set packs strides and offset into int32 op params, hence the 1 GiB bound.
+        const bool serial = chunk < L_q && q->type == GGML_TYPE_F32 && q->ne[0] == v->ne[1] &&
+                            ggml_nbytes(q) < (size_t(1) << 30);
+        ggml_tensor* acc = serial ? ggml_dup(ctx, q) : nullptr;
         std::vector<ggml_tensor*> outs;
         for (int64_t i = 0; i == 0 || i < L_q; i += chunk) {  // L_q == 0 still builds one (empty) chunk, as before
-            auto q_i = chunk < L_q ? ggml_ext_slice(runner_ctx, q, 1, i, std::min(i + chunk, L_q)) : q;
+            auto q_i = chunk < L_q ? ggml_ext_slice(runner_ctx, serial ? acc : q, 1, i, std::min(i + chunk, L_q)) : q;
             auto kq  = ggml_mul_mat(ctx, k, q_i);  // [N * n_head, chunk, L_k]
             ggml_prec_set_acc(kq, GGML_PREC_F32);
             kq = ggml_scale_inplace(ctx, kq, scale);
@@ -872,9 +878,14 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
             }
             kq = ggml_soft_max_inplace(ctx, kq);
 
-            outs.push_back(ggml_mul_mat(ctx, v, kq));  // [N * n_head, chunk, d_head]
+            auto out = ggml_mul_mat(ctx, v, kq);  // [N * n_head, chunk, d_head]
+            if (serial) {
+                acc = ggml_set_inplace(ctx, acc, out, acc->nb[1], acc->nb[2], acc->nb[3], i * acc->nb[1]);
+            } else {
+                outs.push_back(out);
+            }
         }
-        kqv = ggml_ext_vec_concat(runner_ctx, outs, 1);  // [N * n_head, L_q, d_head]
+        kqv = serial ? acc : ggml_ext_vec_concat(runner_ctx, outs, 1);  // [N * n_head, L_q, d_head]
 
         kqv = ggml_reshape_4d(ctx, kqv, d_head, L_q, n_head, N);  // [N, n_head, L_q, d_head]
         kqv = ggml_permute(ctx, kqv, 0, 2, 1, 3);                 // [N, L_q, n_head, d_head]
