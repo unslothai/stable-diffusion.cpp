@@ -630,9 +630,8 @@ ggml_tensor* ggml_ext_cast_f32(GGMLRunnerContext* runner_ctx, ggml_tensor* a) {
     }
 }
 
-// Largest query chunk (<= chunk) whose score matmul, softmax and output matmul the backend accepts, found by asking
-// supports_op about metadata-only copies of the chunk ops. Backends without a per-tensor size limit (CPU, CUDA) accept
-// the first candidate, so their chunk is unchanged. If no chunk fits, the original chunk is kept.
+// Halves chunk until the backend accepts the chunk's ops (Vulkan rejects tensors over its buffer limit and would run
+// them on the CPU); keeps chunk if nothing fits.
 static int64_t attention_query_chunk_for_backend(ggml_backend_t backend,
                                                  const ggml_tensor* q,
                                                  const ggml_tensor* k,
@@ -852,13 +851,8 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         v = ggml_ext_cont(runner_ctx, ggml_permute(ctx, v, 1, 2, 0, 3));  // [N, n_kv_head, d_head, L_k]
         v = ggml_reshape_3d(ctx, v, L_k, d_head, n_kv_head * N);          // [N * n_kv_head, d_head, L_k]
 
-        // An unmasked full-image attention (the VAE mid block) would build one [N * n_head, L_q, L_k] F32 score
-        // matrix: 16 GiB at 2048x2048, past the 32-bit element count some backend kernels index with. Split the
-        // queries so each chunk's matrix stays within 2^29 elements (2 GiB); every query row's softmax and output
-        // are computed exactly as before. Attention that fits one chunk builds the same graph as before.
-        // A backend that cannot hold one chunk's score matrix in a single buffer (Vulkan: the device's max buffer
-        // size and storage buffer range, 4 GiB on Radeon 8060S) would hand that matmul and softmax to the CPU, so the
-        // chunk is also halved until the backend accepts every chunk op.
+        // Query chunks of <= 2^29 score elements: the full VAE mid-block score matrix (16 GiB at 2048px) passes the
+        // 32-bit indexing of some kernels. Rows are independent, so a single chunk builds the same graph as before.
         int64_t chunk = L_q;
         if (mask == nullptr) {
             const int64_t row_elems = L_k * q->ne[2] * q->ne[3];
