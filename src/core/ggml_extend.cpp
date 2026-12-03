@@ -630,6 +630,47 @@ ggml_tensor* ggml_ext_cast_f32(GGMLRunnerContext* runner_ctx, ggml_tensor* a) {
     }
 }
 
+// Largest query chunk (<= chunk) whose score matmul, softmax and output matmul the backend accepts, found by asking
+// supports_op about metadata-only copies of the chunk ops. Backends without a per-tensor size limit (CPU, CUDA) accept
+// the first candidate, so their chunk is unchanged. If no chunk fits, the original chunk is kept.
+static int64_t attention_query_chunk_for_backend(ggml_backend_t backend,
+                                                 const ggml_tensor* q,
+                                                 const ggml_tensor* k,
+                                                 const ggml_tensor* v,
+                                                 int64_t chunk) {
+    if (backend == nullptr || chunk <= 1) {
+        return chunk;
+    }
+    ggml_init_params params = {ggml_tensor_overhead() * 16 + 1024, nullptr, true};
+    ggml_context* tmp       = ggml_init(params);
+    if (tmp == nullptr) {
+        return chunk;
+    }
+    int64_t candidate = chunk;
+    int64_t chosen    = chunk;
+    while (true) {
+        ggml_tensor* k_t = ggml_new_tensor(tmp, k->type, 4, k->ne);
+        ggml_tensor* v_t = ggml_new_tensor(tmp, v->type, 4, v->ne);
+        int64_t q_ne[4]  = {q->ne[0], candidate, q->ne[2], q->ne[3]};
+        ggml_tensor* q_t = ggml_new_tensor(tmp, q->type, 4, q_ne);
+        ggml_tensor* kq  = ggml_mul_mat(tmp, k_t, q_t);
+        ggml_tensor* sm  = ggml_soft_max(tmp, kq);
+        ggml_tensor* out = ggml_mul_mat(tmp, v_t, sm);
+        if (ggml_backend_supports_op(backend, kq) && ggml_backend_supports_op(backend, sm) &&
+            ggml_backend_supports_op(backend, out)) {
+            chosen = candidate;
+            break;
+        }
+        if (candidate <= 1) {
+            break;
+        }
+        candidate = (candidate + 1) / 2;
+        ggml_reset(tmp);
+    }
+    ggml_free(tmp);
+    return chosen;
+}
+
 ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     ggml_tensor* q,
                                     ggml_tensor* k,
@@ -815,10 +856,15 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         // matrix: 16 GiB at 2048x2048, past the 32-bit element count some backend kernels index with. Split the
         // queries so each chunk's matrix stays within 2^29 elements (2 GiB); every query row's softmax and output
         // are computed exactly as before. Attention that fits one chunk builds the same graph as before.
+        // A backend that cannot hold one chunk's score matrix in a single buffer (Vulkan: the device's max buffer
+        // size and storage buffer range, 4 GiB on Radeon 8060S) would hand that matmul and softmax to the CPU, so the
+        // chunk is also halved until the backend accepts every chunk op.
         int64_t chunk = L_q;
         if (mask == nullptr) {
             const int64_t row_elems = L_k * q->ne[2] * q->ne[3];
             chunk                   = std::max<int64_t>(1, (int64_t(1) << 29) / std::max<int64_t>(1, row_elems));
+            chunk                   = std::min(chunk, L_q);
+            chunk                   = attention_query_chunk_for_backend(runner_ctx->backend, q, k, v, chunk);
         }
         std::vector<ggml_tensor*> outs;
         for (int64_t i = 0; i < L_q; i += chunk) {
