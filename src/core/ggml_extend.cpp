@@ -860,8 +860,9 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
             chunk                   = std::min(chunk, L_q);
             chunk                   = attention_query_chunk_for_backend(runner_ctx->backend, q, k, v, chunk);
         }
+        chunk = std::max<int64_t>(1, chunk);
         std::vector<ggml_tensor*> outs;
-        for (int64_t i = 0; i < L_q; i += chunk) {
+        for (int64_t i = 0; i == 0 || i < L_q; i += chunk) {  // L_q == 0 still builds one (empty) chunk, as before
             auto q_i = chunk < L_q ? ggml_ext_slice(runner_ctx, q, 1, i, std::min(i + chunk, L_q)) : q;
             auto kq  = ggml_mul_mat(ctx, k, q_i);  // [N * n_head, chunk, L_k]
             ggml_prec_set_acc(kq, GGML_PREC_F32);
