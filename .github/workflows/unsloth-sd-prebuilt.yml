@@ -308,8 +308,7 @@ jobs:
             defines: "-DSD_VULKAN=ON"
             gate: "false"
             vulkan: "true"
-            # Vulkan offloads the text encoder / VAE to the CPU (--clip-on-cpu, --vae-on-cpu), so it needs the
-            # same CPU variants as the CPU bundle: AVX-512 VNNI on hosts that have it, no SIGILL below AVX2.
+            # --clip-on-cpu / --vae-on-cpu run on the CPU: same variants as the CPU bundle (no SIGILL below AVX2).
             cpu_floor: x64
     runs-on: ${{ matrix.runner }}
     env:
@@ -1006,7 +1005,7 @@ jobs:
           - label: win-vulkan-x64
             runner: windows-2022
             vulkan: "ON"
-            # CPU-offloaded text encoder / VAE: the CPU variants of win-cpu-x64, with Vulkan as a module beside them.
+            # --clip-on-cpu / --vae-on-cpu: the CPU variants of win-cpu-x64.
             cpu_floor: x64
           # Native arm64 (x64 under emulation is ~5x slower). Two ggml CPU variants picked per host at startup
           # (ggml-patches/0067): armv8.2_2 (dotprod + fp16, the single build this bundle used to be, so the floor
