@@ -308,6 +308,9 @@ jobs:
             defines: "-DSD_VULKAN=ON"
             gate: "false"
             vulkan: "true"
+            # Vulkan offloads the text encoder / VAE to the CPU (--clip-on-cpu, --vae-on-cpu), so it needs the
+            # same CPU variants as the CPU bundle: AVX-512 VNNI on hosts that have it, no SIGILL below AVX2.
+            cpu_floor: x64
     runs-on: ${{ matrix.runner }}
     env:
       VULKAN_VERSION: 1.4.328.1
@@ -347,8 +350,9 @@ jobs:
           echo "VULKAN_SDK=$sdk_root/x86_64" >> "$GITHUB_ENV"
           echo "$sdk_root/x86_64/bin" >> "$GITHUB_PATH"
 
-      # CPU bundles ship all ggml CPU variants, picked per host at startup; -DGGML_NATIVE=OFF alone
-      # pins AVX2 (SIGILL on older x86) or plain Armv8.0. Metal/Vulkan stay static.
+      # CPU and Vulkan bundles ship all ggml CPU variants, picked per host at startup; -DGGML_NATIVE=OFF
+      # alone pins AVX2 (SIGILL on older x86) or plain Armv8.0. With GGML_BACKEND_DL the Vulkan backend is
+      # a module too (libggml-vulkan.so), found beside sd-cli like the CPU variants. Metal stays static.
       - name: Build sd-cli + sd-server
         working-directory: src
         run: |
@@ -406,6 +410,14 @@ jobs:
       - name: CPU variants gate
         if: ${{ matrix.cpu_floor != '' }}
         run: bash tooling/scripts/unsloth/cpu_variants_gate.sh check "dist/sd-${{ needs.resolve.outputs.tag }}-bin-${{ matrix.label }}.zip" "${{ matrix.cpu_floor }}"
+
+      # With GGML_BACKEND_DL a missing Vulkan module is not a load error: sd-cli would start and run on the CPU.
+      - name: Vulkan module gate
+        if: ${{ matrix.vulkan == 'true' }}
+        run: |
+          set -euo pipefail
+          unzip -Z1 "dist/sd-${{ needs.resolve.outputs.tag }}-bin-${{ matrix.label }}.zip" | grep -E '(^|/)libggml-vulkan\.so' \
+            || { echo "::error::libggml-vulkan.so missing from the Vulkan bundle"; exit 1; }
 
       # The runner has the newest ISA the bundle uses, so it cannot see a variant library that crashes
       # older CPUs while ggml dlopens every variant to score it. Replay startup on emulated CPUs: Intel SDE
@@ -994,6 +1006,8 @@ jobs:
           - label: win-vulkan-x64
             runner: windows-2022
             vulkan: "ON"
+            # CPU-offloaded text encoder / VAE: the CPU variants of win-cpu-x64, with Vulkan as a module beside them.
+            cpu_floor: x64
           # Native arm64 (x64 under emulation is ~5x slower). Two ggml CPU variants picked per host at startup
           # (ggml-patches/0067): armv8.2_2 (dotprod + fp16, the single build this bundle used to be, so the floor
           # every Windows 11 ARM64 CPU ran) and armv8.6_0 (+ i8mm: Snapdragon X, Cobalt 100).
@@ -1175,6 +1189,18 @@ jobs:
           }
           # sd-cli itself exits 1 at the missing model; that is the expected stop, not the verdict.
           exit 0
+
+      # With GGML_BACKEND_DL a missing Vulkan module is not a load error: sd-cli would start and run on the CPU.
+      - name: Vulkan module gate
+        if: ${{ matrix.vulkan == 'ON' }}
+        shell: pwsh
+        run: |
+          $zip = (Get-ChildItem dist -Filter *.zip | Select-Object -First 1).FullName
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead($zip)
+          $names = @($z.Entries | ForEach-Object { $_.Name }); $z.Dispose()
+          if ($names -notcontains 'ggml-vulkan.dll') { Write-Host '::error::ggml-vulkan.dll missing from the Vulkan bundle'; exit 1 }
+          Write-Host 'ggml-vulkan.dll present'
 
       # The arm64 runner also emulates x64, so prove each PE is ARM64 and sd-cli starts natively.
       - name: Native arm64 gate
