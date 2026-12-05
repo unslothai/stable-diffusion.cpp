@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_DIFFUSION_MODEL_HPP__
 #define __SD_MODEL_DIFFUSION_MODEL_HPP__
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <variant>
@@ -233,13 +234,12 @@ struct TextBranchCache {
 struct DiffusionModelRunner : public GGMLRunner {
 protected:
     std::string prefix;
-    // Per-run state of the text-branch cache. The stored tensors live in the runner's session cache, which
-    // runner_end() clears after every sampling run, so a LoRA or adapter change between runs cannot reuse them.
+    // Stored tensors live in the session cache, which runner_end() clears after every sampling run.
     static constexpr size_t TEXT_BRANCH_CACHE_MAX_ENTRIES = 4;
     std::vector<std::string> text_branch_names_;
     const WeightAdapter* text_branch_adapter_ = nullptr;
 
-    // ``context`` is the host prompt features the branch reads; ``extra`` holds every other input it depends on.
+    // ``extra``: every input the branch reads besides ``context``.
     TextBranchCache plan_text_branch_cache(const std::string& name_prefix,
                                            const sd::Tensor<float>& context,
                                            const std::vector<int64_t>& extra,
@@ -249,9 +249,10 @@ protected:
         if (!sd::text_branch_cache_enabled() || context.empty()) {
             return plan;
         }
-        if (!runner_started()) {
-            text_branch_names_.clear();
-        }
+        // runner_end() empties the session cache, so names from earlier runs are dropped here.
+        text_branch_names_.erase(std::remove_if(text_branch_names_.begin(), text_branch_names_.end(),
+                                                [this](const std::string& name) { return get_cache_tensor_by_name(name) == nullptr; }),
+                                 text_branch_names_.end());
         if (weight_adapter.get() != text_branch_adapter_) {
             if (!text_branch_names_.empty()) {
                 free_cache_ctx_and_buffer();
@@ -266,12 +267,7 @@ protected:
             LOG_DEBUG("text branch cache: reuse %s", plan.name.c_str());
             return plan;
         }
-        size_t live = 0;
-        for (const auto& name : text_branch_names_) {
-            live += get_cache_tensor_by_name(name) != nullptr ? 1 : 0;
-        }
-        if (live >= TEXT_BRANCH_CACHE_MAX_ENTRIES) {
-            plan.mode = TextBranchCache::Mode::OFF;
+        if (text_branch_names_.size() >= TEXT_BRANCH_CACHE_MAX_ENTRIES) {
             return plan;
         }
         text_branch_names_.push_back(plan.name);
