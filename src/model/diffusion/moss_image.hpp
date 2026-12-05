@@ -160,15 +160,24 @@ namespace MOSSImage {
             blocks["final_linear_video"] = std::make_shared<Linear>(config.dim, config.channels, false);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* time, ggml_tensor* text, ggml_tensor* pe, const std::vector<int>& skip) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* time, ggml_tensor* text, ggml_tensor* pe, const std::vector<int>& skip, int64_t text_len, const TextBranchCache& text_cache = {}) {
             auto c            = ctx->ggml_ctx;
             auto linear       = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
             int64_t image_len = image->ne[0] * image->ne[1];
             auto x            = linear("video_embedder", DiT::patchify(ctx, image, 1, 1));
-            text              = linear("text_embedder.proj", text);
-            auto text_pe      = ggml_ext_slice(ctx, pe, 3, image_len, image_len + text->ne[1]);
-            for (int i = 0; i < 2; ++i) {
-                text = std::dynamic_pointer_cast<TextBlock>(blocks["text_embedder.blocks." + std::to_string(i)])->forward(ctx, text, text_pe);
+            if (text_cache.mode == TextBranchCache::Mode::REUSE) {
+                text = ctx->load_cache_tensor(text_cache.name);
+                GGML_ASSERT(text != nullptr);
+            } else {
+                text         = linear("text_embedder.proj", text);
+                auto text_pe = ggml_ext_slice(ctx, pe, 3, image_len, image_len + text_len);
+                for (int i = 0; i < 2; ++i) {
+                    text = std::dynamic_pointer_cast<TextBlock>(blocks["text_embedder.blocks." + std::to_string(i)])->forward(ctx, text, text_pe);
+                }
+                if (text_cache.mode == TextBranchCache::Mode::STORE) {
+                    sd::ggml_graph_cut::mark_graph_cut(text, "moss_image.text_cache", "text");
+                    ctx->persist_cache_tensor(text_cache.name, text);
+                }
             }
             time      = linear("time_embedding.2", ggml_silu(c, linear("time_embedding.0", time)));
             auto mod  = linear("shared_block_modulation", time);
@@ -224,12 +233,30 @@ namespace MOSSImage {
                     skip = *extra->skip_layers;
                 }
             }
+            const auto& text_shape = inputs.context->shape();
+            if (text_shape.empty() || text_shape[0] != config.text_dim) {
+                LOG_ERROR("MOSS-Image: text features must have %" PRId64 " channels", config.text_dim);
+                return {};
+            }
+            int64_t text_batch = 1;
+            for (size_t i = 2; i < text_shape.size(); ++i) {
+                text_batch *= text_shape[i];
+            }
+            const int64_t text_tokens = text_shape.size() > 1 ? text_shape[1] : 1;
+            // text_embedder reads the text features and the text rotary rows (0, 0..nt-1, 0, 0), not the image or the
+            // timestep: computed once per prompt and run. The image size is keyed too, as the pe table it slices.
+            TextBranchCache text_cache;
+            if (inputs.x->dim() >= 2 && text_batch == 1) {
+                text_cache = plan_text_branch_cache("moss_image.text", *inputs.context,
+                                                    {inputs.x->shape()[0], inputs.x->shape()[1], circular_x_enabled, circular_y_enabled},
+                                                    config.dim, text_tokens);
+            }
             auto graph = [&]() {
                 auto gf   = new_graph_custom(65536);
                 auto x    = make_input(*inputs.x);
-                auto text = make_input(*inputs.context);
-                GGML_ASSERT(x->ne[3] == 1 && x->ne[2] == config.channels && text->ne[0] == config.text_dim);
-                int64_t h = x->ne[1], w = x->ne[0], nt = text->ne[1];
+                auto text = text_cache.mode == TextBranchCache::Mode::REUSE ? nullptr : make_input(*inputs.context);
+                GGML_ASSERT(x->ne[3] == 1 && x->ne[2] == config.channels);
+                int64_t h = x->ne[1], w = x->ne[0], nt = text_tokens;
                 sd::PECacheKey pe_key("moss_image.pe");
                 pe_key.add(h).add(w).add(nt).add(config.head_dim).add(circular_x_enabled).add(circular_y_enabled);
                 auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
@@ -260,7 +287,7 @@ namespace MOSSImage {
                 auto time = ggml_new_tensor_3d(compute_ctx, GGML_TYPE_F32, config.freq_dim, 1, 1);
                 set_backend_tensor_data(time, time_data.data());
                 auto ctx = get_context(gf);
-                ggml_build_forward_expand(gf, model.forward(&ctx, x, time, text, pe, skip));
+                ggml_build_forward_expand(gf, model.forward(&ctx, x, time, text, pe, skip, nt, text_cache));
                 return gf;
             };
             return restore_trailing_singleton_dims(GGMLRunner::compute(graph, n_threads, false), inputs.x->dim());
