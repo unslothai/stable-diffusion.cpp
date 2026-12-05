@@ -220,7 +220,7 @@ static inline const sd::Tensor<T>& tensor_or_empty(const sd::Tensor<T>* tensor) 
     return tensor != nullptr ? *tensor : kEmpty;
 }
 
-// Step-invariant text branch (Krea-2 txtfusion + txtmlp, MOSS-Image text_embedder): OFF computes it in the step
+// Step-invariant text branch (Krea-2 txtfusion + txtmlp): OFF computes it in the step
 // graph as before; STORE computes it and persists the F32 result; REUSE loads the stored result instead.
 struct TextBranchCache {
     enum class Mode { OFF,

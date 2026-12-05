@@ -67,7 +67,7 @@ namespace sd {
         }
     };
 
-    // Step-invariant text-branch cache (Krea-2 txtfusion + txtmlp, MOSS-Image text_embedder): the branch depends on
+    // Step-invariant text-branch cache (Krea-2 txtfusion + txtmlp): the branch depends on
     // the prompt features only, so a sampling run computes it once per distinct context and later steps load the
     // stored F32 result. Keyed on content + shape, never on a host pointer. SD_CACHE_TEXT_REFINER=0 turns it off.
     bool text_branch_cache_enabled();
