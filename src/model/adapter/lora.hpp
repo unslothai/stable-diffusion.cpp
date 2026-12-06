@@ -526,8 +526,7 @@ struct LoraModel : public GGMLRunner {
 
                 rank = lokr_w2_a->ne[0];  // w2a is [vp, rank]; ggml_n_dims(w2b) drops rank 1
 
-                // flatten w2b to [vq*k..., rank] first: ggml_ext_merge_lora reads the rank from an
-                // even ggml_n_dims, which a Conv1d (3D) or rank-1 w2b does not have
+                // ggml_ext_merge_lora needs an even ggml_n_dims, which a Conv1d or rank-1 w2b lacks
                 lokr_w2_b = ggml_reshape_2d(ctx, lokr_w2_b, ggml_nelements(lokr_w2_b) / rank, rank);
                 lokr_w2   = ggml_ext_merge_lora(runner_ctx, lokr_w2_b, lokr_w2_a);
             }
@@ -560,7 +559,6 @@ struct LoraModel : public GGMLRunner {
 
             scale_value *= multiplier;
 
-            // conv: kron(w1[:, :, None, None], w2), blocks on the channel dims
             auto curr_updown = ggml_ext_lokr_weight_diff(runner_ctx, lokr_w1, lokr_w2, model_tensor);
             curr_updown      = ggml_ext_scale(runner_ctx, curr_updown, scale_value, true);
 

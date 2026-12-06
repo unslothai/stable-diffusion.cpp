@@ -32,8 +32,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
                                    float scale,
                                    const ggml_tensor* model_weight = nullptr);  // conv: gives the kernel size
 
-// LoKR weight diff kron(w1, w2) laid out like model_weight ([in, out] linear, [k, in, out] Conv1d,
-// [kw, kh, in, out] Conv2d), for the immediate merge.
+// LoKR kron(w1, w2) in model_weight's layout, for the immediate merge.
 ggml_tensor* ggml_ext_lokr_weight_diff(GGMLRunnerContext* runner_ctx,
                                        ggml_tensor* w1,
                                        ggml_tensor* w2,

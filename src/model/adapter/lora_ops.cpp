@@ -168,8 +168,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
         // 1. Reshape input: [W, H, vq*uq, batch] -> [W, H, vq, uq * batch]
         ggml_tensor* h_split = ggml_reshape_4d(ctx, h, h->ne[0], h->ne[1], vq, uq * batch);
 
-        // Kernel size of the conv. ggml_n_dims cannot tell a 2D w2 from a 4D one (it drops
-        // trailing singleton dims), so take it from the model weight when it is known.
+        // ggml_n_dims drops trailing singleton dims, so the kernel size comes from the model weight
         int64_t kw = 1, kh = 1;
         if (model_weight != nullptr) {
             if (model_weight->ne[2] == q_actual) {  // [kw, kh, in, out]; a 2D [in, out] weight is 1x1
@@ -185,9 +184,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
             int64_t kk = ggml_nelements(w2b) / ((int64_t)vq * w2a->ne[0]);
             kw = kh = (int64_t)std::lround(std::sqrt((double)kk));
         }
-        // Bring a conv factor to [kw, kh, vq, n]. It is stored either that way (torch [n, vq, kh, kw]),
-        // flattened 2D (torch [n, vq*kh*kw]; a 1x1 kernel is the linear-style [n, vq]) or as
-        // torch [n, vq*kh*kw, 1, 1].
+        // conv factor -> [kw, kh, vq, n] from 4D, flat 2D [vq*kh*kw, n] or [1, 1, vq*kh*kw, n] storage
         auto as_conv_kernel = [&](ggml_tensor* t) -> ggml_tensor* {
             if (t->ne[0] == kw && t->ne[1] == kh && t->ne[2] == vq) {
                 return t;
@@ -220,7 +217,6 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
             ggml_tensor* a = w2b;
             ggml_tensor* b = w2a;
 
-            // unpack conv2d weights if needed (a rank-1 4D w2b looks 3D to ggml_n_dims)
             a = as_conv_kernel(a);
             // w2a [vp, rank] is a 1x1 kernel; with rank 1 ggml_ext_conv_2d cannot tell it from a 4D one
             if (b->ne[2] == 1 && b->ne[3] == 1 && b->ne[0] == a->ne[3]) {
@@ -285,11 +281,8 @@ ggml_tensor* ggml_ext_lokr_weight_diff(GGMLRunnerContext* runner_ctx,
                                        ggml_tensor* w2,
                                        const ggml_tensor* model_weight) {
     auto ctx = runner_ctx->ggml_ctx;
-    // diff = kron(w1, w2) with w1 = [up, uq] (torch) unsqueezed over the kernel dims of w2, so the
-    // blocks sit on the channel dims: diff[i*vp + j, u*vq + v, k...] = w1[i, u] * w2[j, v, k...].
-    // In ggml order this is kron([1, uq, up], [K, vq, vp]) with K the flattened kernel size, which has
-    // the memory layout of a [K..., in, out] weight for linear (K = 1), Conv1d and Conv2d alike.
-    // The kernel rank comes from the model weight: ggml_n_dims(w2) drops singleton channel dims.
+    // kron(w1 unsqueezed over w2's kernel dims, w2) = kron([1, uq, up], [K, vq, vp]) in ggml order, the layout
+    // of a linear, Conv1d or Conv2d weight. K comes from the model weight: ggml_n_dims(w2) drops singleton dims.
     if (model_weight != nullptr && ggml_n_dims(w1) <= 2) {
         const int64_t uq  = w1->ne[0];
         const int64_t up  = w1->ne[1];
