@@ -630,7 +630,8 @@ namespace Krea2 {
                              ggml_tensor* context,
                              ggml_tensor* pe,
                              std::vector<ggml_tensor*> ref_latents = {},
-                             bool zero_timestep_refs               = false) {
+                             bool zero_timestep_refs               = false,
+                             const TextBranchCache& txt_cache      = {}) {
             int64_t W = x->ne[0];
             int64_t H = x->ne[1];
             int64_t N = x->ne[3];
@@ -669,8 +670,18 @@ namespace Krea2 {
                 tvec_0          = tproj->forward(ctx, t_0);
             }
 
-            auto txt        = txtfusion->forward(ctx, context);
-            txt             = txtmlp->forward(ctx, txt);
+            ggml_tensor* txt = nullptr;
+            if (txt_cache.mode == TextBranchCache::Mode::REUSE) {
+                txt = ctx->load_cache_tensor(txt_cache.name);
+                GGML_ASSERT(txt != nullptr);
+            } else {
+                txt = txtfusion->forward(ctx, context);
+                txt = txtmlp->forward(ctx, txt);
+                if (txt_cache.mode == TextBranchCache::Mode::STORE) {
+                    sd::ggml_graph_cut::mark_graph_cut(txt, "krea2.txt_cache", "txt");
+                    ctx->persist_cache_tensor(txt_cache.name, txt);
+                }
+            }
             int64_t txt_len = txt->ne[1];
 
             auto hidden_states = ggml_concat(ctx->ggml_ctx, txt, img, 1);
@@ -745,7 +756,18 @@ namespace Krea2 {
             ggml_tensor* timesteps = make_input(timesteps_tensor);
             GGML_ASSERT(x->ne[3] == 1);
             GGML_ASSERT(!context_tensor.empty());
-            ggml_tensor* context = make_input(context_tensor);
+            const auto& context_shape = context_tensor.shape();
+            const int64_t text_tokens = context_shape.size() > 1 ? context_shape[1] : 1;
+            // txtfusion + txtmlp read the prompt features only: computed once per prompt and run (cond / uncond apart).
+            int64_t text_batch = 1;
+            for (size_t i = 2; i < context_shape.size(); ++i) {
+                text_batch *= context_shape[i];
+            }
+            TextBranchCache txt_cache = plan_text_branch_cache("krea2.txt", context_tensor, {}, config.features, text_tokens);
+            if (text_batch != 1) {
+                txt_cache.mode = TextBranchCache::Mode::OFF;
+            }
+            ggml_tensor* context = txt_cache.mode == TextBranchCache::Mode::REUSE ? nullptr : make_input(context_tensor);
 
             std::vector<ggml_tensor*> ref_latents;
             ref_latents.reserve(ref_latents_tensor.size());
@@ -754,7 +776,7 @@ namespace Krea2 {
             }
 
             sd::PECacheKey pe_key("krea2.pe");
-            pe_key.add_shape(x).add_shape(context).add(config.theta).add(config.axes_dim).add(config.axes_dim_sum);
+            pe_key.add_shape(x).add(context_shape).add(config.theta).add(config.axes_dim).add(config.axes_dim_sum);
             pe_key.add(circular_x_enabled).add(circular_y_enabled).add(config.patch_size).add_shapes(ref_latents);
             pe_key.add(ref_image_params.ref_index_mode);
             auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
@@ -762,7 +784,7 @@ namespace Krea2 {
                                                           static_cast<int>(x->ne[0]),
                                                           config.patch_size,
                                                           static_cast<int>(x->ne[3]),
-                                                          static_cast<int>(context->ne[1]),
+                                                          static_cast<int>(text_tokens),
                                                           config.theta,
                                                           config.axes_dim,
                                                           ref_latents,
@@ -772,7 +794,7 @@ namespace Krea2 {
             }));
 
             auto runner_ctx  = get_context();
-            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents, ref_image_params.force_ref_timestep_zero);
+            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents, ref_image_params.force_ref_timestep_zero, txt_cache);
             ggml_build_forward_expand(gf, out);
             return gf;
         }

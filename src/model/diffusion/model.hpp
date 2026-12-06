@@ -1,11 +1,13 @@
 #ifndef __SD_MODEL_DIFFUSION_MODEL_HPP__
 #define __SD_MODEL_DIFFUSION_MODEL_HPP__
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <variant>
 
 #include "core/ggml_runner.h"
+#include "core/pe_cache.h"
 #include "core/tensor_ggml.hpp"
 #include "model/common/rope_circular.hpp"
 #include "model_manager.h"
@@ -219,9 +221,60 @@ static inline const sd::Tensor<T>& tensor_or_empty(const sd::Tensor<T>* tensor) 
     return tensor != nullptr ? *tensor : kEmpty;
 }
 
+// Step-invariant text branch (Krea-2 txtfusion + txtmlp): OFF computes it in the step
+// graph as before; STORE computes it and persists the F32 result; REUSE loads the stored result instead.
+struct TextBranchCache {
+    enum class Mode { OFF,
+                      STORE,
+                      REUSE };
+    Mode mode = Mode::OFF;
+    std::string name;
+};
+
 struct DiffusionModelRunner : public GGMLRunner {
 protected:
     std::string prefix;
+    // Stored tensors live in the session cache, which runner_end() clears after every sampling run.
+    static constexpr size_t TEXT_BRANCH_CACHE_MAX_ENTRIES = 4;
+    std::vector<std::string> text_branch_names_;
+    const WeightAdapter* text_branch_adapter_ = nullptr;
+
+    // ``extra``: every input the branch reads besides ``context``.
+    TextBranchCache plan_text_branch_cache(const std::string& name_prefix,
+                                           const sd::Tensor<float>& context,
+                                           const std::vector<int64_t>& extra,
+                                           int64_t out_ne0,
+                                           int64_t out_ne1) {
+        TextBranchCache plan;
+        if (!sd::text_branch_cache_enabled() || context.empty()) {
+            return plan;
+        }
+        // runner_end() empties the session cache, so names from earlier runs are dropped here.
+        text_branch_names_.erase(std::remove_if(text_branch_names_.begin(), text_branch_names_.end(),
+                                                [this](const std::string& name) { return get_cache_tensor_by_name(name) == nullptr; }),
+                                 text_branch_names_.end());
+        if (weight_adapter.get() != text_branch_adapter_) {
+            if (!text_branch_names_.empty()) {
+                free_cache_ctx_and_buffer();
+                text_branch_names_.clear();
+            }
+            text_branch_adapter_ = weight_adapter.get();
+        }
+        plan.name        = sd::text_branch_cache_name(name_prefix, context, extra);
+        ggml_tensor* hit = get_cache_tensor_by_name(plan.name);
+        if (hit != nullptr && hit->type == GGML_TYPE_F32 && hit->ne[0] == out_ne0 && hit->ne[1] == out_ne1) {
+            plan.mode = TextBranchCache::Mode::REUSE;
+            LOG_DEBUG("text branch cache: reuse %s", plan.name.c_str());
+            return plan;
+        }
+        if (text_branch_names_.size() >= TEXT_BRANCH_CACHE_MAX_ENTRIES) {
+            return plan;
+        }
+        text_branch_names_.push_back(plan.name);
+        plan.mode = TextBranchCache::Mode::STORE;
+        LOG_DEBUG("text branch cache: store %s", plan.name.c_str());
+        return plan;
+    }
 
     std::vector<float> finish_rope_pe(Rope::Embedding embedding) {
         Rope::apply_circular(embedding, circular_x_enabled, circular_y_enabled);

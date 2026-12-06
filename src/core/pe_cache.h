@@ -4,7 +4,9 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 #include "core/tensor.hpp"
 #include "ggml.h"
@@ -64,6 +66,13 @@ namespace sd {
             return name_ == other.name_ && fields_ == other.fields_;
         }
     };
+
+    // Step-invariant text-branch cache (Krea-2 txtfusion + txtmlp): the branch depends on
+    // the prompt features only, so a sampling run computes it once per distinct context and later steps load the
+    // stored F32 result. Keyed on content + shape, never on a host pointer. SD_CACHE_TEXT_REFINER=0 turns it off.
+    bool text_branch_cache_enabled();
+    // Cache name for a context tensor: prefix + shape + 64-bit content hash (+ the caller's extra fields).
+    std::string text_branch_cache_name(const std::string& prefix, const Tensor<float>& context, const std::vector<int64_t>& extra = {});
 
     class PECache {
         struct Entry {
