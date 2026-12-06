@@ -1017,10 +1017,7 @@ jobs:
             arm64: "true"
             cpu_floor: armv8.2_2
             best_effort: true
-          # Native arm64 Vulkan (Snapdragon X / RTX Spark class laptops). Windows arm64 has no CUDA build, so this
-          # is the GPU route there; under emulation the x64 Vulkan bundle pays the x64 translation on every host
-          # call. Same clang toolchain and CPU variants as win-cpu-arm64; the SDK is LunarG's native ARM64 one
-          # (glslc and the loader are arm64 builds). Best effort, like win-cpu-arm64.
+          # The only GPU route on Windows arm64 (no CUDA); the x64 Vulkan bundle there runs emulated.
           - label: win-vulkan-arm64
             runner: windows-11-arm
             vulkan: "ON"
@@ -1093,7 +1090,6 @@ jobs:
           if ($install.ExitCode -ne 0) { exit $install.ExitCode }
           Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdkRoot"
           Add-Content $env:GITHUB_PATH "$sdkRoot\Bin"
-          # The shaders are compiled by the SDK's glslc during the build; on arm64 it must be the native tool.
           $glslc = Join-Path $sdkRoot 'Bin\glslc.exe'
           if (-not (Test-Path $glslc)) { throw "glslc.exe missing from the Vulkan SDK at $sdkRoot" }
           $b = [IO.File]::ReadAllBytes($glslc)
@@ -1287,9 +1283,7 @@ jobs:
           # sd-cli exits 1 at the missing model (checked above), which would otherwise become the step's exit code.
           exit 0
 
-      # The hosted arm64 runner has no GPU, so this cannot render on Vulkan. It proves the Vulkan module is an arm64 PE
-      # (Native arm64 gate above), imports the Vulkan loader, and that the native sd-cli reports its version and lists
-      # devices with the module beside it; the device list is printed for the log.
+      # The hosted arm64 runner has no GPU, so this cannot render on Vulkan.
       - name: Vulkan arm64 gate
         if: ${{ matrix.vulkan == 'ON' && matrix.arm64 == 'true' }}
         shell: pwsh
