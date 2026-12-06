@@ -1307,16 +1307,23 @@ bool StableDiffusionGGML::validate_and_load_runners() {
     if (audio_encoder) {
         audio_encoder->set_flash_attention_enabled(flash_attention_for(SDBackendModule::AUDIO_ENCODER));
     }
-    // The H3 video VAE decoder is a ViT whose f32 L x L attention scores dominate decode time, so on CUDA and ROCm
-    // --diffusion-fa covers it too, without switching the text encoder. It decoded slower on Vulkan, so other
-    // backends keep the old path unless SD_H3_VAE_FLASH_ATTN=1; SD_H3_VAE_FLASH_ATTN=0 restores it everywhere.
+    // The H3 video VAE decoder is a ViT whose f32 L x L attention scores dominate decode time, so on CUDA, ROCm, Metal
+    // and x86-64 CPU --diffusion-fa covers it too, without switching the text encoder. It decoded slower on Vulkan, and
+    // other CPUs are unmeasured, so they keep the old path unless SD_H3_VAE_FLASH_ATTN=1; =0 restores it everywhere.
     // Keyed on the resolved per-module state: the CLI now spells --diffusion-fa as --flash-attn off,diffusion=on and
     // never sets the legacy diffusion_flash_attn flag. An explicit vae= assignment is the user's choice and wins.
     const bool vae_fa_assigned = std::string(SAFE_STR(sd_ctx_params->flash_attn_mode)).find("vae=") != std::string::npos;
     if (diffusion_fa && !vae_fa && !vae_fa_assigned && first_stage_model && sd_version_is_minimax_h3(version)) {
-        const char* env                 = getenv("SD_H3_VAE_FLASH_ATTN");
-        ggml_backend_t vae_backend      = backend_for(SDBackendModule::VAE);
-        const bool fa_faster_by_default = sd_backend_is(vae_backend, "CUDA") || sd_backend_is(vae_backend, "ROCm");
+        const char* env            = getenv("SD_H3_VAE_FLASH_ATTN");
+        ggml_backend_t vae_backend = backend_for(SDBackendModule::VAE);
+#if defined(__x86_64__) || defined(_M_X64)
+        const bool cpu_fa_faster = true;
+#else
+        const bool cpu_fa_faster = false;
+#endif
+        const bool fa_faster_by_default = sd_backend_is(vae_backend, "CUDA") || sd_backend_is(vae_backend, "ROCm") ||
+                                          sd_backend_is(vae_backend, "MTL") ||
+                                          (cpu_fa_faster && sd_backend_is(vae_backend, "CPU"));
         if (env != nullptr ? strcmp(env, "0") != 0 : fa_faster_by_default) {
             LOG_INFO("Using flash attention in the MiniMax-H3 video VAE");
             first_stage_model->set_flash_attention_enabled(true);
