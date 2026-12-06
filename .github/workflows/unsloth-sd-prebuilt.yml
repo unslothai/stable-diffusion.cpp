@@ -15,8 +15,8 @@ name: Unsloth SD prebuilt (CPU/Apple/CUDA/Vulkan)
 #                   after the upstream release the tree descends from (supply-chain
 #                   aged), decide if our release already exists.
 #   build-unix   -- macOS arm64 (Metal) + x64, Linux x64 + arm64, Linux Vulkan.
-#   build-windows-- Windows x64 CPU + Vulkan (MSVC + Ninja), Windows arm64 CPU (clang + Ninja, two CPU
-#                   variants, best effort like the CUDA legs).
+#   build-windows-- Windows x64 CPU + Vulkan (MSVC + Ninja), Windows arm64 CPU + Vulkan (clang + Ninja,
+#                   two CPU variants, best effort like the CUDA legs).
 #   build-linux-cuda / build-windows-cuda -- x64, CUDA 12.8 and 13.3, best effort
 #                   (continue-on-error); the CUDA runtime is not bundled, see build-linux-cuda.
 #                   One bundle per GPU family (older / newer) plus the portable union, per
@@ -1017,9 +1017,23 @@ jobs:
             arm64: "true"
             cpu_floor: armv8.2_2
             best_effort: true
+          # Native arm64 Vulkan (Snapdragon X / RTX Spark class laptops). Windows arm64 has no CUDA build, so this
+          # is the GPU route there; under emulation the x64 Vulkan bundle pays the x64 translation on every host
+          # call. Same clang toolchain and CPU variants as win-cpu-arm64; the SDK is LunarG's native ARM64 one
+          # (glslc and the loader are arm64 builds). Best effort, like win-cpu-arm64.
+          - label: win-vulkan-arm64
+            runner: windows-11-arm
+            vulkan: "ON"
+            msvc_arch: arm64
+            arm64: "true"
+            cpu_floor: armv8.2_2
+            best_effort: true
+            vulkan_sdk_platform: warm
+            vulkan_sdk_arch: ARM64
+            vulkan_sha256: 23201a43c8848c540f3cb19aa56175ce3bab77c749f82444ca96ef4664cb2441
     env:
       VULKAN_VERSION: 1.4.328.1
-      # SDK checksums: https://vulkan.lunarg.com/sdk/files.json
+      # SDK checksums: https://vulkan.lunarg.com/sdk/files.json ("windows" X64 here; "warm" ARM64 in the matrix row)
       VULKAN_SHA256: a8675df6d538079c2a719a9373994948091db785b48f142e024254e76348d16c
     # Gate on the environment, matching unslothai/unsloth's release-desktop.yml:
     # the job that can read the signing credentials is named explicitly.
@@ -1061,12 +1075,16 @@ jobs:
       - name: Install Vulkan SDK
         if: ${{ matrix.vulkan == 'ON' }}
         shell: pwsh
+        env:
+          SDK_PLATFORM: ${{ matrix.vulkan_sdk_platform || 'windows' }}
+          SDK_ARCH: ${{ matrix.vulkan_sdk_arch || 'X64' }}
+          SDK_SHA256: ${{ matrix.vulkan_sha256 || env.VULKAN_SHA256 }}
         run: |
           $installer = Join-Path $env:RUNNER_TEMP 'VulkanSDK-Installer.exe'
           $sdkRoot = Join-Path $env:RUNNER_TEMP 'VulkanSDK'
-          curl.exe --fail --location --retry 3 --output $installer "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          curl.exe --fail --location --retry 3 --output $installer "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/${env:SDK_PLATFORM}/vulkansdk-windows-${env:SDK_ARCH}-${env:VULKAN_VERSION}.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $env:VULKAN_SHA256) {
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $env:SDK_SHA256) {
             throw 'Vulkan SDK installer SHA256 mismatch'
           }
           $install = Start-Process -FilePath $installer -ArgumentList @(
@@ -1075,6 +1093,11 @@ jobs:
           if ($install.ExitCode -ne 0) { exit $install.ExitCode }
           Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdkRoot"
           Add-Content $env:GITHUB_PATH "$sdkRoot\Bin"
+          # The shaders are compiled by the SDK's glslc during the build; on arm64 it must be the native tool.
+          $glslc = Join-Path $sdkRoot 'Bin\glslc.exe'
+          if (-not (Test-Path $glslc)) { throw "glslc.exe missing from the Vulkan SDK at $sdkRoot" }
+          $b = [IO.File]::ReadAllBytes($glslc)
+          Write-Host ('glslc.exe machine 0x{0:X4}' -f [BitConverter]::ToUInt16($b, [BitConverter]::ToInt32($b, 0x3C) + 4))
 
       - name: Build sd-cli + sd-server
         shell: pwsh
@@ -1264,6 +1287,41 @@ jobs:
           # sd-cli exits 1 at the missing model (checked above), which would otherwise become the step's exit code.
           exit 0
 
+      # The hosted arm64 runner has no GPU, so this cannot render on Vulkan. It proves the Vulkan module is an arm64 PE
+      # (Native arm64 gate above), imports the Vulkan loader, and that the native sd-cli reports its version and lists
+      # devices with the module beside it; the device list is printed for the log.
+      - name: Vulkan arm64 gate
+        if: ${{ matrix.vulkan == 'ON' && matrix.arm64 == 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = (Get-ChildItem dist -Filter *.zip | Select-Object -First 1).FullName
+          $work = Join-Path $env:RUNNER_TEMP 'vk-arm64-gate'
+          Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+          Expand-Archive -Path $zip -DestinationPath $work
+          $cli = Get-ChildItem $work -Recurse -Filter sd-cli.exe | Select-Object -First 1
+          $vk = Join-Path $cli.DirectoryName 'ggml-vulkan.dll'
+          if (-not (Test-Path $vk)) { Write-Host '::error::ggml-vulkan.dll is not beside sd-cli.exe'; exit 1 }
+          $hdr = (& dumpbin /headers $vk) -join "`n"
+          if ($hdr -notmatch 'AA64 machine \(ARM64\)') { Write-Host $hdr; Write-Host '::error::dumpbin does not report ggml-vulkan.dll as ARM64'; exit 1 }
+          $deps = (& dumpbin /dependents $vk) -join "`n"
+          if ($deps -notmatch '(?im)^\s*vulkan-1\.dll\s*$') { Write-Host $deps; Write-Host '::error::ggml-vulkan.dll does not import vulkan-1.dll'; exit 1 }
+          Write-Host 'ggml-vulkan.dll: ARM64, imports vulkan-1.dll'
+          $ErrorActionPreference = 'Continue'
+          $ver = (& $cli.FullName --version 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host $ver
+          if ($code -ne 0 -or $ver -notmatch [regex]::Escape('${{ needs.resolve.outputs.tag }}')) {
+            Write-Host "::error::sd-cli --version exited $code or does not name ${{ needs.resolve.outputs.tag }}"; exit 1
+          }
+          $loader = Test-Path (Join-Path $env:SystemRoot 'System32\vulkan-1.dll')
+          $list = (& $cli.FullName --list-devices 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host "Vulkan loader in System32: $loader"
+          Write-Host $list
+          if ($code -ne 0) { Write-Host "::error::sd-cli --list-devices exited $code"; exit 1 }
+          exit 0
+
       - name: Upload bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
@@ -1331,7 +1389,7 @@ jobs:
 
       # Vulkan is required: the pinned upstream fallback lacks our H3 fixes.
       # Blocking publication on a Vulkan failure prevents promoting an incomplete fix.
-      # win-cpu-arm64 is not in the list: like CUDA it is published when it built.
+      # win-cpu-arm64 and win-vulkan-arm64 are not in the list: like CUDA they are published when they built.
       - name: Coverage gate (all 7 CPU/Apple/Vulkan assets present)
         run: |
           set -eu
@@ -1410,7 +1468,7 @@ jobs:
           AHEAD='${{ needs.resolve.outputs.ahead }}'
           COMMIT='${{ needs.resolve.outputs.commit }}'
           REPO="$GITHUB_REPOSITORY"
-          NOTES="Automated Unsloth stable-diffusion.cpp prebuild (sd-cli + sd-server), built from [\`${COMMIT}\`](https://github.com/${REPO}/commit/${COMMIT}) in this repository. Includes CPU, Apple Metal, and Linux/Windows Vulkan builds, plus Linux/Windows CUDA 12 and 13 and a native Windows arm64 CPU build when those builds succeed. Each CUDA line ships per-GPU-family bundles (\`older\`: sm_70/75-89, \`newer\`: sm_86-120) beside the portable bundle that covers all of them; \`sd-prebuilt-manifest.json\` lists the SMs each one covers. The CUDA bundles carry no CUDA runtime: Studio supplies the one its llama.cpp build already uses."
+          NOTES="Automated Unsloth stable-diffusion.cpp prebuild (sd-cli + sd-server), built from [\`${COMMIT}\`](https://github.com/${REPO}/commit/${COMMIT}) in this repository. Includes CPU, Apple Metal, and Linux/Windows Vulkan builds, plus Linux/Windows CUDA 12 and 13 and native Windows arm64 CPU and Vulkan builds when those builds succeed. Each CUDA line ships per-GPU-family bundles (\`older\`: sm_70/75-89, \`newer\`: sm_86-120) beside the portable bundle that covers all of them; \`sd-prebuilt-manifest.json\` lists the SMs each one covers. The CUDA bundles carry no CUDA runtime: Studio supplies the one its llama.cpp build already uses."
           PINS='${{ needs.resolve.outputs.pins }}'
           if [ "${AHEAD:-0}" -gt 0 ]; then
             NOTES="${NOTES}"$'\n\n'"Not a stock build: the tree is ${AHEAD} commits past the ${UPSTREAM_TAG} release it descends from, which is what the \`-u\` suffix on the tag marks. \`sd-prebuilt-manifest.json\` records the commit."
