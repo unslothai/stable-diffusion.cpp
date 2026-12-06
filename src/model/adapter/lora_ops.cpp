@@ -89,14 +89,17 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
     GGML_ASSERT((w1 != nullptr || (w1a != nullptr && w1b != nullptr)));
     GGML_ASSERT((w2 != nullptr || (w2a != nullptr && w2b != nullptr)));
 
-    int uq = (w1 != nullptr) ? (int)w1->ne[0] : (int)w1a->ne[0];
-    int up = (w1 != nullptr) ? (int)w1->ne[1] : (int)w1b->ne[1];
+    // w1 = w1a @ w1b, w2 = w2a @ w2b: in ggml order w1b is [uq, r], w1a [r, up], w2b [vq*k*k, r], w2a [r, vp].
+    int uq = (w1 != nullptr) ? (int)w1->ne[0] : (int)w1b->ne[0];
+    int up = (w1 != nullptr) ? (int)w1->ne[1] : (int)w1a->ne[1];
 
     int q_actual = is_conv ? (int)h->ne[2] : (int)h->ne[0];
     int vq       = q_actual / uq;
 
-    int vp = (w2 != nullptr) ? (is_conv ? (int)w2->ne[3] : (int)w2->ne[1])
-                             : (int)w2a->ne[1];
+    // 2D w2 on a conv layer = 1x1 kernel, as in ggml_ext_conv_2d.
+    bool w2_is_2d_on_conv = is_conv && w2 != nullptr && ggml_n_dims(w2) == 2 && w2->ne[2] != vq;
+    int vp                = (w2 != nullptr) ? ((is_conv && !w2_is_2d_on_conv) ? (int)w2->ne[3] : (int)w2->ne[1])
+                                            : (int)w2a->ne[1];
     GGML_ASSERT(q_actual == (uq * vq) && "Input dimension mismatch for LoKR split");
 
     ggml_tensor* hb;
@@ -136,7 +139,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
         if (w2 != nullptr) {
             hb = ggml_mul_mat(ctx, w2, h_split);
         } else {
-            hb = ggml_mul_mat(ctx, w2b, ggml_mul_mat(ctx, w2a, h_split));
+            hb = ggml_mul_mat(ctx, w2a, ggml_mul_mat(ctx, w2b, h_split));
         }
 
         if (batch > 1) {
@@ -149,7 +152,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
         if (w1 != nullptr) {
             hc_t = ggml_mul_mat(ctx, w1, hb_t);
         } else {
-            hc_t = ggml_mul_mat(ctx, w1b, ggml_mul_mat(ctx, w1a, hb_t));
+            hc_t = ggml_mul_mat(ctx, w1a, ggml_mul_mat(ctx, w1b, hb_t));
         }
 
         if (batch > 1) {
@@ -227,15 +230,15 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
         // [W_out, H_out, vp * uq,  batch]
         // Now left to compute (W1 kr Id) * hb_cat == (W1 kr W2) cv h
 
-        // merge the uq groups of size vp*w_out*h_out
-        ggml_tensor* hb_merged = ggml_reshape_2d(ctx, hb, w_out * h_out * vp, uq * batch);
+        // merge the uq groups of size vp*w_out*h_out, batch kept separate
+        ggml_tensor* hb_merged = ggml_reshape_3d(ctx, hb, w_out * h_out * vp, uq, batch);
         ggml_tensor* hc_t;
         ggml_tensor* hb_merged_t = ggml_cont(ctx, ggml_transpose(ctx, hb_merged));
         if (w1 != nullptr) {
             // Would be great to be able to transpose w1 instead to avoid transposing both hb and hc
             hc_t = ggml_mul_mat(ctx, w1, hb_merged_t);
         } else {
-            hc_t = ggml_mul_mat(ctx, w1b, ggml_mul_mat(ctx, w1a, hb_merged_t));
+            hc_t = ggml_mul_mat(ctx, w1a, ggml_mul_mat(ctx, w1b, hb_merged_t));
         }
         ggml_tensor* hc = ggml_transpose(ctx, hc_t);
         // ungroup
