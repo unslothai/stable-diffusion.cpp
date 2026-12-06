@@ -134,6 +134,13 @@ private:
     sd::ExecutionSession& execution_session_;
     ggml_status last_compute_status_ = GGML_STATUS_SUCCESS;
 
+    struct TokenTileHint {
+        std::vector<int64_t> shape_key;
+        size_t budget = 0;
+        int64_t rows  = 0;
+    };
+    std::optional<TokenTileHint> token_tile_hint_;
+
 protected:
     typedef std::function<ggml_cgraph*()> get_graph_cb_t;
 
@@ -224,6 +231,20 @@ protected:
     size_t reusable_compute_buffer_bytes() const {
         return execution_session_.compute_bytes();
     }
+
+    bool can_segment_graph() const {
+        return execution_session_.can_segment_graph();
+    }
+
+    // A zero tile size builds the ordinary graph. Builders must be replayable from the
+    // original inputs after a failed allocation, including after earlier cuts ran.
+    std::optional<sd::Tensor<float>> compute_with_token_tiles(
+        const std::function<ggml_cgraph*(int64_t)>& build_graph,
+        const std::function<bool(int64_t)>& supports_tile,
+        const std::vector<int64_t>& shape_key,
+        int64_t largest_tile,
+        int64_t smallest_tile,
+        int n_threads);
 
     bool has_cache_tensors() const {
         return !execution_session_.cache().empty();

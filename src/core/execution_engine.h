@@ -69,6 +69,12 @@ namespace sd {
 
         RunnerCache& cache() { return cache_; }
         bool started() const { return started_; }
+        // Segmented graph execution needs one device backend and a manager that allows it.
+        bool can_segment_graph() const {
+            auto manager = residency_manager_.lock();
+            return manager != nullptr && manager->segmented_compute_enabled() && extra_backends_.empty();
+        }
+        size_t max_backend_bytes() const { return max_backend_bytes_; }
         size_t compute_bytes() const { return workspace_.bytes(backend_); }
         void clear_plan_cache() { plan_cache_.graph_cut_plans.clear(); }
         void set_max_backend_bytes(size_t bytes) { max_backend_bytes_ = bytes; }
