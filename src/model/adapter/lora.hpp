@@ -452,7 +452,7 @@ struct LoraModel : public GGMLRunner {
         return updown;
     }
 
-    ggml_tensor* get_lokr_weight_diff(const std::string& model_tensor_name, GGMLRunnerContext* runner_ctx) {
+    ggml_tensor* get_lokr_weight_diff(const std::string& model_tensor_name, GGMLRunnerContext* runner_ctx, ggml_tensor* model_tensor) {
         auto ctx            = runner_ctx->ggml_ctx;
         ggml_tensor* updown = nullptr;
         int index           = 0;
@@ -504,7 +504,7 @@ struct LoraModel : public GGMLRunner {
                     break;
                 }
 
-                rank = lokr_w1_b->ne[ggml_n_dims(lokr_w1_b) - 1];
+                rank = lokr_w1_a->ne[0];  // w1a is [up, rank]; ggml_n_dims(w1b) drops rank 1
 
                 lokr_w1 = ggml_ext_merge_lora(runner_ctx, lokr_w1_b, lokr_w1_a);
             }
@@ -524,9 +524,12 @@ struct LoraModel : public GGMLRunner {
                     break;
                 }
 
-                rank = lokr_w2_b->ne[ggml_n_dims(lokr_w2_b) - 1];
+                rank = lokr_w2_a->ne[0];  // w2a is [vp, rank]; ggml_n_dims(w2b) drops rank 1
 
-                lokr_w2 = ggml_ext_merge_lora(runner_ctx, lokr_w2_b, lokr_w2_a);
+                // flatten w2b to [vq*k..., rank] first: ggml_ext_merge_lora reads the rank from an
+                // even ggml_n_dims, which a Conv1d (3D) or rank-1 w2b does not have
+                lokr_w2_b = ggml_reshape_2d(ctx, lokr_w2_b, ggml_nelements(lokr_w2_b) / rank, rank);
+                lokr_w2   = ggml_ext_merge_lora(runner_ctx, lokr_w2_b, lokr_w2_a);
             }
 
             if (!lokr_w1_a) {
@@ -551,17 +554,14 @@ struct LoraModel : public GGMLRunner {
                 applied_lora_tensors.insert(alpha_name);
             }
 
-            if (rank == 1) {
+            if (lokr_w1_a == nullptr && lokr_w2_a == nullptr) {  // both factors dense: no rank, scale 1
                 scale_value = 1.0f;
             }
 
             scale_value *= multiplier;
 
-            if (ggml_n_dims(lokr_w2) > 2 && ggml_n_dims(lokr_w1) <= 2) {
-                // conv: kron(w1[:, :, None, None], w2), blocks on the channel dims
-                lokr_w1 = ggml_reshape_4d(ctx, lokr_w1, 1, 1, lokr_w1->ne[0], lokr_w1->ne[1]);
-            }
-            auto curr_updown = ggml_ext_kronecker(runner_ctx, lokr_w1, lokr_w2);
+            // conv: kron(w1[:, :, None, None], w2), blocks on the channel dims
+            auto curr_updown = ggml_ext_lokr_weight_diff(runner_ctx, lokr_w1, lokr_w2, model_tensor);
             curr_updown      = ggml_ext_scale(runner_ctx, curr_updown, scale_value, true);
 
             if (updown == nullptr) {
@@ -594,7 +594,7 @@ struct LoraModel : public GGMLRunner {
         }
         // lokr
         if (diff == nullptr && with_lora_and_lokr) {
-            diff = get_lokr_weight_diff(model_tensor_name, runner_ctx);
+            diff = get_lokr_weight_diff(model_tensor_name, runner_ctx, model_tensor);
         }
         if (diff != nullptr) {
             if (ggml_nelements(diff) < ggml_nelements(model_tensor)) {
@@ -705,11 +705,11 @@ struct LoraModel : public GGMLRunner {
                 }
 
                 int rank = 1;
-                if (lokr_w1_b) {
-                    rank = (int)lokr_w1_b->ne[ggml_n_dims(lokr_w1_b) - 1];
+                if (lokr_w1_a) {
+                    rank = (int)lokr_w1_a->ne[0];  // w1a is [up, rank]; ggml_n_dims(w1b) drops rank 1
                 }
-                if (lokr_w2_b) {
-                    rank = (int)lokr_w2_b->ne[ggml_n_dims(lokr_w2_b) - 1];
+                if (lokr_w2_a) {
+                    rank = (int)lokr_w2_a->ne[0];
                 }
 
                 float scale_value = 1.0f;
@@ -719,12 +719,12 @@ struct LoraModel : public GGMLRunner {
                     scale_value = alpha / rank;
                 }
 
-                if (rank == 1) {
+                if (lokr_w1_a == nullptr && lokr_w2_a == nullptr) {  // both factors dense: no rank, scale 1
                     scale_value = 1.0f;
                 }
                 scale_value *= multiplier;
 
-                auto curr_out_diff = ggml_ext_lokr_forward(runner_ctx, x, lokr_w1, lokr_w1_a, lokr_w1_b, lokr_w2, lokr_w2_a, lokr_w2_b, is_conv2d, forward_params.conv2d, scale_value);
+                auto curr_out_diff = ggml_ext_lokr_forward(runner_ctx, x, lokr_w1, lokr_w1_a, lokr_w1_b, lokr_w2, lokr_w2_a, lokr_w2_b, is_conv2d, forward_params.conv2d, scale_value, model_weight);
                 if (out_diff == nullptr) {
                     out_diff = curr_out_diff;
                 } else {
