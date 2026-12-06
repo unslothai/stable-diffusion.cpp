@@ -235,7 +235,8 @@ namespace LLaDAImage {
             }
 
             auto txt_img = ggml_concat(ctx->ggml_ctx, txt, img, 1);
-            sd::ggml_graph_cut::mark_graph_cut(txt_img, "llada_image.prelude", "txt_img");
+            // Own group: reusing "llada_image.prelude" here would fold the refiners into the prelude segment.
+            sd::ggml_graph_cut::mark_graph_cut(txt_img, "llada_image.txt_img", "txt_img");
 
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<ZImage::JointTransformerBlock>(blocks["layers." + std::to_string(i)]);
