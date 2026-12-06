@@ -261,7 +261,7 @@ void GGMLRunner::cache(const std::string name, ggml_tensor* tensor, ggml_cgraph*
     }
 }
 
-std::optional<sd::Tensor<float>> GGMLRunner::compute_with_token_tiles(
+sd::Tensor<float> GGMLRunner::compute_with_token_tiles(
     const std::function<ggml_cgraph*(int64_t)>& build_graph,
     const std::function<bool(int64_t)>& supports_tile,
     const std::vector<int64_t>& shape_key,
@@ -270,7 +270,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute_with_token_tiles(
     int n_threads) {
     GGML_ASSERT(smallest_tile > 0 && largest_tile >= smallest_tile);
     if (!can_segment_graph() || sd_backend_is_cpu(runtime_backend)) {
-        return compute([&] { return build_graph(0); }, n_threads, false);
+        return take_or_empty(compute([&] { return build_graph(0); }, n_threads, false));
     }
 
     const size_t budget = execution_session_.max_backend_bytes();
@@ -287,17 +287,20 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute_with_token_tiles(
     };
 
     for (;;) {
-        int64_t next = smaller_tile(rows);
-        while (next != 0 && !supports_tile(next)) {
-            next = smaller_tile(next);
-        }
-        auto result = compute([&] { return build_graph(rows); }, n_threads, false);
+        auto result = take_or_empty(compute([&] { return build_graph(rows); }, n_threads, false));
         if (last_compute_status_ == GGML_STATUS_SUCCESS) {
             token_tile_hint_ = TokenTileHint{shape_key, budget, rows};
             return result;
         }
         // Only a device workspace that does not fit is worth a smaller token tile.
-        if (last_compute_status_ != GGML_STATUS_ALLOC_FAILED || next == 0) {
+        if (last_compute_status_ != GGML_STATUS_ALLOC_FAILED) {
+            return result;
+        }
+        int64_t next = smaller_tile(rows);
+        while (next != 0 && !supports_tile(next)) {
+            next = smaller_tile(next);
+        }
+        if (next == 0) {
             return result;
         }
         LOG_INFO("%s retrying device allocation with %lld tokens per tile", get_desc().c_str(), static_cast<long long>(next));

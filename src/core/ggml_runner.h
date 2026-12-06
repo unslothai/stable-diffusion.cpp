@@ -238,7 +238,7 @@ protected:
 
     // A zero tile size builds the ordinary graph. Builders must be replayable from the
     // original inputs after a failed allocation, including after earlier cuts ran.
-    std::optional<sd::Tensor<float>> compute_with_token_tiles(
+    sd::Tensor<float> compute_with_token_tiles(
         const std::function<ggml_cgraph*(int64_t)>& build_graph,
         const std::function<bool(int64_t)>& supports_tile,
         const std::vector<int64_t>& shape_key,
