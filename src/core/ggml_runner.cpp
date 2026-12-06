@@ -165,6 +165,7 @@ bool GGMLRunner::runner_start() {
 void GGMLRunner::runner_end() {
     GGML_ASSERT(!graph_active_);
     execution_engine_->end(execution_session_);
+    token_tile_hint_.reset();
     free_compute_ctx();
     compute_ctx_buffer_.reset();
 }
@@ -257,6 +258,53 @@ void GGMLRunner::cache(const std::string name, ggml_tensor* tensor, ggml_cgraph*
     if (graph != nullptr && tensor != nullptr) {
         // Schedule the cache output here so its source can be reused before graph end.
         ggml_build_forward_expand(graph, tensor);
+    }
+}
+
+sd::Tensor<float> GGMLRunner::compute_with_token_tiles(
+    const std::function<ggml_cgraph*(int64_t)>& build_graph,
+    const std::function<bool(int64_t)>& supports_tile,
+    const std::vector<int64_t>& shape_key,
+    int64_t largest_tile,
+    int64_t smallest_tile,
+    int n_threads) {
+    GGML_ASSERT(smallest_tile > 0 && largest_tile >= smallest_tile);
+    if (!can_segment_graph() || sd_backend_is_cpu(runtime_backend)) {
+        return take_or_empty(compute([&] { return build_graph(0); }, n_threads, false));
+    }
+
+    const size_t budget = execution_session_.max_backend_bytes();
+    const bool cached   = token_tile_hint_ && token_tile_hint_->budget == budget && token_tile_hint_->shape_key == shape_key &&
+                          (token_tile_hint_->rows == 0 ||
+                           (token_tile_hint_->rows >= smallest_tile && token_tile_hint_->rows <= largest_tile &&
+                            supports_tile(token_tile_hint_->rows)));
+    int64_t rows        = cached ? token_tile_hint_->rows : 0;
+    auto smaller_tile   = [&](int64_t current) -> int64_t {
+        if (current == 0) {
+            return largest_tile;
+        }
+        return current > smallest_tile ? std::max(smallest_tile, current / 2) : 0;
+    };
+
+    for (;;) {
+        auto result = take_or_empty(compute([&] { return build_graph(rows); }, n_threads, false));
+        if (last_compute_status_ == GGML_STATUS_SUCCESS) {
+            token_tile_hint_ = TokenTileHint{shape_key, budget, rows};
+            return result;
+        }
+        // Only a device workspace that does not fit is worth a smaller token tile.
+        if (last_compute_status_ != GGML_STATUS_ALLOC_FAILED) {
+            return result;
+        }
+        int64_t next = smaller_tile(rows);
+        while (next != 0 && !supports_tile(next)) {
+            next = smaller_tile(next);
+        }
+        if (next == 0) {
+            return result;
+        }
+        LOG_INFO("%s retrying device allocation with %lld tokens per tile", get_desc().c_str(), static_cast<long long>(next));
+        rows = next;
     }
 }
 
