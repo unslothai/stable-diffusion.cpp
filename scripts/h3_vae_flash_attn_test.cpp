@@ -13,22 +13,16 @@ static int failures = 0;
     } while (0)
 
 int main() {
-    // Default on where the ViT decode was measured faster with flash attention.
     CHECK(h3_vae_flash_attn_enabled("CUDA0", nullptr));
     CHECK(h3_vae_flash_attn_enabled("ROCm0", nullptr));
-    // Apple M5 Max, 864x480 x 124 frames: decode 59.2 s -> 41.9 s, VAE compute buffer 633 -> 337 MB.
     CHECK(h3_vae_flash_attn_enabled("MTL0", nullptr));
 #if defined(__x86_64__) || defined(_M_X64)
-    // x86-64 CPU (EPYC 7B12, 8 vCPUs), 56 frames: decode 266.7 s -> 213.6 s.
     CHECK(h3_vae_flash_attn_enabled("CPU", nullptr));
 #else
-    // Not measured on other CPUs: keep the old path.
     CHECK(!h3_vae_flash_attn_enabled("CPU", nullptr));
 #endif
-    // Vulkan decoded slower with it: keep the old path.
     CHECK(!h3_vae_flash_attn_enabled("Vulkan0", nullptr));
     CHECK(!h3_vae_flash_attn_enabled("", nullptr));
-    // The env var wins everywhere.
     CHECK(!h3_vae_flash_attn_enabled("MTL0", "0"));
     CHECK(!h3_vae_flash_attn_enabled("CPU", "0"));
     CHECK(!h3_vae_flash_attn_enabled("CUDA0", "0"));
