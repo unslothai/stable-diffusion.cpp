@@ -290,23 +290,35 @@ ggml_tensor* ggml_ext_lokr_weight_diff(GGMLRunnerContext* runner_ctx,
         int nd            = std::max(2, ggml_n_dims(model_weight));
         int natural       = std::min(nd - 2, 2);
         int order[3]      = {natural, natural == 0 ? 1 : 0, natural == 2 ? 1 : 2};
-        for (int kd : order) {
-            int64_t in = model_weight->ne[kd];
-            int64_t K  = 1;
-            for (int d = 0; d < kd; d++) {
-                K *= model_weight->ne[d];
+        // A single output channel also hides a kernel dim, so first take only the split w2 is laid out as
+        // (flat [K*vq, vp] or [k..., vq, vp]), then any split the element counts allow.
+        for (bool need_layout : {true, false}) {
+            for (int kd : order) {
+                int64_t in = model_weight->ne[kd];
+                int64_t K  = 1;
+                for (int d = 0; d < kd; d++) {
+                    K *= model_weight->ne[d];
+                }
+                if (in % uq != 0 || nw2 % (K * (in / uq)) != 0) {
+                    continue;
+                }
+                int64_t vq = in / uq;
+                int64_t vp = nw2 / (K * vq);
+                int64_t k2 = 1;
+                for (int d = 0; d < kd; d++) {
+                    k2 *= w2->ne[d];
+                }
+                bool flat = w2->ne[0] == K * vq && w2->ne[1] == vp;
+                if (need_layout && !flat && !(k2 == K && w2->ne[kd] == vq && w2->ne[kd + 1] == vp)) {
+                    continue;
+                }
+                if (kd == 0 && flat) {
+                    return ggml_ext_kronecker(runner_ctx, w1, w2);  // linear: [uq, up] x [vq, vp]
+                }
+                return ggml_ext_kronecker(runner_ctx,
+                                          ggml_reshape_4d(ctx, w1, 1, uq, up, 1),
+                                          ggml_reshape_4d(ctx, w2, K, vq, vp, 1));
             }
-            if (in % uq != 0 || nw2 % (K * (in / uq)) != 0) {
-                continue;
-            }
-            int64_t vq = in / uq;
-            int64_t vp = nw2 / (K * vq);
-            if (kd == 0 && w2->ne[0] == vq && w2->ne[1] == vp) {
-                return ggml_ext_kronecker(runner_ctx, w1, w2);  // linear: [uq, up] x [vq, vp]
-            }
-            return ggml_ext_kronecker(runner_ctx,
-                                      ggml_reshape_4d(ctx, w1, 1, uq, up, 1),
-                                      ggml_reshape_4d(ctx, w2, K, vq, vp, 1));
         }
     }
     if (ggml_n_dims(w2) > 2 && ggml_n_dims(w1) <= 2) {
