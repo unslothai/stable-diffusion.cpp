@@ -558,7 +558,7 @@ struct LoraModel : public GGMLRunner {
             scale_value *= multiplier;
 
             if (ggml_n_dims(lokr_w2) > 2 && ggml_n_dims(lokr_w1) <= 2) {
-                // conv: kron(w1[:, :, None, None], w2) so the [out, in] blocks land on the channel dims, not on the kernel dims
+                // conv: kron(w1[:, :, None, None], w2), blocks on the channel dims
                 lokr_w1 = ggml_reshape_4d(ctx, lokr_w1, 1, 1, lokr_w1->ne[0], lokr_w1->ne[1]);
             }
             auto curr_updown = ggml_ext_kronecker(runner_ctx, lokr_w1, lokr_w2);
