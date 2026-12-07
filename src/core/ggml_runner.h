@@ -67,10 +67,10 @@ struct WeightAdapter {
 
     virtual size_t get_extra_graph_size() = 0;
 
-    // Upper bound on the graph nodes one adapted Linear forward adds, for callers that run a
-    // layer many times in one graph (token tiles).
-    virtual size_t get_linear_graph_nodes() {
-        return 16;
+    // Upper bound on the graph nodes one adapted Linear forward adds (token tiles size graphs from it);
+    // slices > 1 for a packed projection whose adapter may hold one update per slice.
+    virtual size_t get_linear_graph_nodes(int slices = 1) {
+        return 16 * static_cast<size_t>(std::max(1, slices));
     }
 };
 
@@ -146,7 +146,6 @@ private:
         int64_t rows  = 0;
     };
     std::optional<TokenTileHint> token_tile_hint_;
-    // Set while compute_with_token_tiles still has a smaller tile to try after a capacity failure.
     bool capacity_failure_recoverable_ = false;
 
 protected:
@@ -249,8 +248,7 @@ protected:
 
     // A zero tile size builds the ordinary graph. Builders must be replayable from the
     // original inputs after a failed allocation, including after earlier cuts ran.
-    // graph_size returns the new_graph_custom size a tiled build requests, so compute_ctx
-    // can hold that graph and its tensors.
+    // graph_size: the new_graph_custom size a tiled build requests; compute_ctx is sized to hold it.
     sd::Tensor<float> compute_with_token_tiles(
         const std::function<ggml_cgraph*(int64_t)>& build_graph,
         const std::function<bool(int64_t)>& supports_tile,

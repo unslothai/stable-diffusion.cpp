@@ -332,7 +332,6 @@ ggml_tensor* ggml_ext_window_attn(GGMLRunnerContext* runner_ctx,
                                   const SDWindowAttentionParams& params);
 #endif
 
-// Whether ggml_ext_rope_apply and ggml_ext_modulate run as single fused ops on this backend.
 bool ggml_ext_fused_rope_and_modulate(ggml_backend_t backend);
 
 // x: F32 [head_dim, heads, tokens, batch], pe: F32 [2, 2, rot_dim/2, tokens].

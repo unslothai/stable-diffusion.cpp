@@ -953,9 +953,8 @@ ggml_tensor* ggml_ext_attention_prepared(ggml_context* ctx,
     return kqv;
 }
 
-// Head-major FP16 K/V, [head_dim, tokens, heads, batch], is the contiguous layout Flash Attention reads.
-// A token-major buffer viewed through a permute gives K/V rows a stride of every head, and backends that
-// copy whole rows for a partial KV block (Metal's flash_attn_ext_pad) then read past the end of the buffer.
+// Head-major [head_dim, tokens, heads, batch]: a permuted token-major view strides K/V rows over every head,
+// and Metal's flash_attn_ext_pad copies one row stride per row, reading past the buffer end.
 static GGMLAttentionKV make_tiled_kv(ggml_context* c, int64_t head_dim, int64_t heads, int64_t tokens, int64_t batch) {
     return {ggml_new_tensor_4d(c, GGML_TYPE_F16, head_dim, tokens, heads, batch),
             ggml_new_tensor_4d(c, GGML_TYPE_F16, head_dim, tokens, heads, batch)};

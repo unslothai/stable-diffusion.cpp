@@ -24,11 +24,8 @@
 namespace MiniMaxH3 {
 
     constexpr int H3_GRAPH_SIZE = 131072;
-    // Graph nodes (one compute_ctx tensor each) a token tile adds to one transformer layer: 56-65
-    // measured with the fused RoPE and modulate ops, 106-115 without them (Metal, ROCm,
-    // SD_USE_UPSTREAM_GGML). Runtime adapters add get_linear_graph_nodes() per Linear call.
-    // The tile count is bounded by H3_TILE_GRAPH_BUDGET in units of H3_TILE_GRAPH_NODES; the
-    // graph and compute_ctx are sized from the full per-tile estimate.
+    // Graph nodes one token tile adds to one layer: 56-65 measured with fused RoPE / modulate, 106-115
+    // without. The tile count is bounded in units of H3_TILE_GRAPH_NODES; graphs are sized from the full estimate.
     constexpr int64_t H3_TILE_GRAPH_NODES         = 80;
     constexpr int64_t H3_TILE_GRAPH_NODES_UNFUSED = 128;
     constexpr int64_t H3_TILE_GRAPH_BUDGET        = 3 * H3_GRAPH_SIZE / 2;
@@ -1361,8 +1358,7 @@ namespace MiniMaxH3 {
                 sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.prelude", "t_emb");
             }
             auto pe = build_rope(ctx, position_ids, tiled);
-            // A tiled stack grows with the tile count. Check the room left before each layer against the
-            // largest layer so far, so an undersized graph ends with an error instead of a ggml abort.
+            // Check the room left before each layer, so an undersized graph errors instead of aborting in ggml.
             size_t layer_bytes = 0;
             int layer_nodes    = 0;
             for (int64_t i = 0; i < config.num_layers; ++i) {
@@ -1663,6 +1659,25 @@ namespace MiniMaxH3 {
         return layout;
     }
 
+    // Graph nodes one token tile adds to one layer on this backend with this adapter.
+    inline int64_t tile_graph_nodes(ggml_backend_t backend, const Config& config, WeightAdapter* adapter) {
+        int64_t nodes = ggml_ext_fused_rope_and_modulate(backend) ? H3_TILE_GRAPH_NODES : H3_TILE_GRAPH_NODES_UNFUSED;
+        if (adapter) {
+            // A packed QKV projection runs twice per tile (K/V, then Q), with up to one adapter update
+            // per Q/K/V slice; a low-rank projection is two Linear calls.
+            const int64_t single = static_cast<int64_t>(adapter->get_linear_graph_nodes(1));
+            const int64_t packed = 2 * static_cast<int64_t>(adapter->get_linear_graph_nodes(3));
+            auto calls           = [](int64_t rank) -> int64_t { return rank > 0 ? 2 : 1; };
+            int64_t extra        = packed + 3 * single;
+            for (const auto& r : config.block_ranks) {
+                const int64_t qkv = r.splits_qkv() ? (calls(r.q) + calls(r.k) + calls(r.v)) * single : packed;
+                extra             = std::max(extra, qkv + (calls(r.out) + calls(r.fc1) + calls(r.fc2)) * single);
+            }
+            nodes += extra;
+        }
+        return nodes;
+    }
+
     struct MiniMaxH3Runner : public DiffusionModelRunner {
         Config config;
         MiniMaxH3Transformer3DModel model;
@@ -1673,23 +1688,10 @@ namespace MiniMaxH3 {
         sd::Tensor<int32_t> curve_upper_index_input_cache;
         sd::Tensor<float> curve_fraction_input_cache;
         sd::Tensor<int32_t> token_index_input_cache;
-        // Graph nodes one token tile adds to one layer on this backend with the current adapter.
         int64_t tile_graph_nodes_ = H3_TILE_GRAPH_NODES;
 
         int64_t tile_graph_nodes() const {
-            int64_t nodes = ggml_ext_fused_rope_and_modulate(runtime_backend) ? H3_TILE_GRAPH_NODES : H3_TILE_GRAPH_NODES_UNFUSED;
-            if (weight_adapter) {
-                // An unsliced packed QKV projection runs twice per tile (K/V, then Q); a low-rank
-                // projection is two Linear calls.
-                auto calls      = [](int64_t rank) -> int64_t { return rank > 0 ? 2 : 1; };
-                int64_t linears = 5;
-                for (const auto& r : config.block_ranks) {
-                    const int64_t qkv = r.splits_qkv() ? calls(r.q) + calls(r.k) + calls(r.v) : 2;
-                    linears           = std::max(linears, qkv + calls(r.out) + calls(r.fc1) + calls(r.fc2));
-                }
-                nodes += linears * static_cast<int64_t>(weight_adapter->get_linear_graph_nodes());
-            }
-            return nodes;
+            return MiniMaxH3::tile_graph_nodes(runtime_backend, config, weight_adapter.get());
         }
 
         size_t tiled_graph_size(const std::vector<TokenModulationSpan>& segments, int64_t tile_rows) const {

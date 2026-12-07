@@ -314,7 +314,6 @@ sd::Tensor<float> GGMLRunner::compute_with_token_tiles(
 
     for (;;) {
         const int64_t next = next_tile(rows);
-        // A capacity failure that a smaller tile can still absorb is part of the search, not an error.
         capacity_failure_recoverable_ = next != 0;
         compute_graph_reserve_        = rows == 0 ? 0 : graph_size(rows);
         auto result                   = take_or_empty(compute([&] { return build_graph(rows); }, n_threads, false));
