@@ -1,0 +1,22 @@
+ggml-metal: do not reserve the flash attention F16 K/V dequant scratch for non-quantized K/V.
+- The scratch is only read under use_kv_f16, which needs a Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 K. sd.cpp passes F16 K/V,
+  so with --diffusion-fa on Metal every attention node reserved an unused F16 copy of K and V.
+- Quantized K/V keep the unconditional reservation. Mirrors upstream ggml-org/llama.cpp PR #33915.
+diff --git a/src/ggml-metal/ggml-metal-ops.cpp b/src/ggml-metal/ggml-metal-ops.cpp
+index 347708a..44c5d2f 100644
+--- a/src/ggml-metal/ggml-metal-ops.cpp
++++ b/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3380,7 +3380,12 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
+ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
+     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+ 
+-    // note: always reserve the temp buffer to avoid graph reallocations
++    // K type is fixed per graph, so this cannot cause the reallocations the reservation below avoids
++    if (!ggml_is_quantized(op->src[1]->type)) {
++        return 0;
++    }
++
++    // note: always reserve the temp buffer for quantized KV to avoid graph reallocations
+     //if (!ggml_metal_op_flash_attn_ext_use_kv_f16(op)) {
+     //    return 0;
+     //}
