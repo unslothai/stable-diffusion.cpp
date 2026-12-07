@@ -262,9 +262,7 @@ namespace Flux3 {
                 // the timestep-0 embedding: computed once per sampling run (cond and uncond apart), then reused.
                 // With flow_map the target timestep enters clean_vec, so those streams change every step.
                 TextBranchCache txt_cache, ref_cache;
-                // Each entry is an F32 [hidden_size, tokens] tensor. Under a --max-vram cap (auto-fit sets one too)
-                // an entry is stored only if it fits the budget the segment planner checks; otherwise that stream is
-                // recomputed as before.
+                // Under a --max-vram cap (auto-fit sets one too) an entry is stored only if the planner's budget fits it.
                 auto entry_bytes = [&](int64_t tokens) {
                     return static_cast<size_t>(config.hidden_size) * static_cast<size_t>(tokens) * ggml_type_size(GGML_TYPE_F32);
                 };

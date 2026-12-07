@@ -239,11 +239,8 @@ protected:
     std::vector<std::string> text_branch_names_;
     const WeightAdapter* text_branch_adapter_ = nullptr;
 
-    // Under a --max-vram cap (set by hand or by auto-fit), a new entry is stored only when the planner's own
-    // capacity check still fits with it: this runner's weights, every runtime buffer resident on the device
-    // (the measured compute workspace and the entries already stored), the new entry four times (the storing
-    // graph keeps it live as an output, measured at about 2.6x on a FLUX.3 edit, while the session copies it)
-    // and the planner's 128 MiB headroom. Memory released but not yet reported free is not counted.
+    // Charges runner weights, all resident runtime buffers, 4x the entry (the storing graph holds ~2.6x, #126)
+    // and the planner's 128 MiB headroom; unverified release credit is not trusted.
     bool text_branch_cache_fits_budget(size_t store_bytes) {
         const size_t cap = max_graph_vram_bytes();
         if (cap == 0) {
@@ -280,8 +277,7 @@ protected:
     }
 
     // ``extra``: every input the branch reads besides ``context``.
-    // ``store_bytes``: device bytes of the stored output; nonzero applies the --max-vram admission above.
-    // ``planned_bytes``: bytes of entries this graph already stores, charged together with this one.
+    // ``store_bytes``: nonzero applies the --max-vram admission above; ``planned_bytes``: entries this graph also stores.
     TextBranchCache plan_text_branch_cache(const std::string& name_prefix,
                                            const sd::Tensor<float>& context,
                                            const std::vector<int64_t>& extra,
