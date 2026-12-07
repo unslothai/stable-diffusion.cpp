@@ -1083,6 +1083,11 @@ namespace Flux {
                 ds_img_mods = double_stream_modulation_img->forward(ctx, vec);
                 ds_txt_mods = double_stream_modulation_txt->forward(ctx, vec);
                 ss_mods     = single_stream_modulation->forward(ctx, vec);
+                // Shared by every block: cut in the prelude so segmented execution computes them (and pins their
+                // weights) once. The ModulationOut entries are views over one permuted linear output; cut that.
+                sd::ggml_graph_cut::mark_graph_cut(ds_img_mods[0].shift->view_src, "flux.prelude", "ds_img_mods");
+                sd::ggml_graph_cut::mark_graph_cut(ds_txt_mods[0].shift->view_src, "flux.prelude", "ds_txt_mods");
+                sd::ggml_graph_cut::mark_graph_cut(ss_mods[0].shift->view_src, "flux.prelude", "ss_mods");
             }
 
             if (config.semantic_txt_norm) {
