@@ -797,9 +797,7 @@ namespace sd {
         return index < backend_limits_.size() ? backend_limits_[index] : max_backend_bytes_;
     }
 
-    // A capped run treats --max-vram as a device budget: the device's buffer cache may only keep idle
-    // blocks while live plus cached bytes stay within the smallest cap of the started sessions on that
-    // device. With no cap the cache is left unbounded, as before.
+    // Cache budget = smallest --max-vram cap among started sessions on the device; no cap = unbounded.
     void ExecutionEngine::update_buffer_cache_budget(ggml_backend_t backend) {
         auto device = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
         if (device == nullptr) {
