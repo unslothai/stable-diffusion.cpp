@@ -1473,9 +1473,8 @@ jobs:
           if [ "$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || true)" = "true" ]; then
             gh release delete "$TAG" --repo "$REPO" --yes
           fi
-          # A draft gets its git tag only when it is published, at the default branch as it is then, so a
-          # master push during the build moved the tag off the built commit. Pin it to the built commit; with
-          # pinned PRs the built commit is a local merge GitHub does not have, so those keep the old behaviour.
+          # A draft's tag is created at publish time from target_commitish (default: master as it is then).
+          # With pins the built commit is a local merge GitHub lacks, so only pin-free builds can target it.
           TARGET_ARGS=()
           if [ -z "$PINS" ]; then
             TARGET_ARGS=(--target "$COMMIT")
