@@ -1212,6 +1212,11 @@ public:
         }
         return LORA_GRAPH_BASE_SIZE + lora_tensor_num * 10;
     }
+
+    size_t get_linear_graph_nodes() override {
+        // A LoKR update with low-rank factors is about 14 nodes and a LoRA update about 6, per model.
+        return 16 * std::max<size_t>(1, lora_models.size());
+    }
 };
 
 #endif  // __SD_MODEL_ADAPTER_LORA_HPP__

@@ -28,6 +28,8 @@ namespace sd {
         int n_threads  = 1;
         bool no_return = false;
         std::function<bool()> read_outputs;
+        // The caller retries a device capacity failure with a smaller graph, so it is not an error yet.
+        bool capacity_failure_recoverable = false;
     };
 
     struct ComputeResult {

@@ -33,9 +33,19 @@ void GGMLRunner::free_params_ctx() {
 void GGMLRunner::alloc_compute_ctx() {
     ggml_init_params params;
     params.mem_size = static_cast<size_t>(ggml_tensor_overhead() * MAX_GRAPH_SIZE + ggml_graph_overhead());
-    if (compute_ctx_buffer_ == nullptr) {
+    if (compute_graph_reserve_ > 0) {
+        // A reserved graph lives in compute_ctx beside its tensors, one tensor per node at most.
+        size_t graph_size = compute_graph_reserve_;
+        if (weight_adapter) {
+            graph_size += weight_adapter->get_extra_graph_size();
+        }
+        params.mem_size = ggml_tensor_overhead() * std::max<size_t>(MAX_GRAPH_SIZE, graph_size) +
+                          ggml_graph_overhead_custom(graph_size, false);
+    }
+    if (compute_ctx_buffer_ == nullptr || compute_ctx_buffer_bytes_ < params.mem_size) {
         const size_t count = (params.mem_size + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t);
         compute_ctx_buffer_.reset(new std::max_align_t[count]);
+        compute_ctx_buffer_bytes_ = count * sizeof(std::max_align_t);
     }
     // Keep tensor addresses stable between steps so CUDA graphs can finish warming up.
     params.mem_buffer = compute_ctx_buffer_.get();
@@ -168,6 +178,7 @@ void GGMLRunner::runner_end() {
     token_tile_hint_.reset();
     free_compute_ctx();
     compute_ctx_buffer_.reset();
+    compute_ctx_buffer_bytes_ = 0;
 }
 
 GGMLRunner::GGMLRunner(ggml_backend_t backend,
@@ -264,6 +275,7 @@ void GGMLRunner::cache(const std::string name, ggml_tensor* tensor, ggml_cgraph*
 sd::Tensor<float> GGMLRunner::compute_with_token_tiles(
     const std::function<ggml_cgraph*(int64_t)>& build_graph,
     const std::function<bool(int64_t)>& supports_tile,
+    const std::function<size_t(int64_t)>& graph_size,
     const std::vector<int64_t>& shape_key,
     int64_t largest_tile,
     int64_t smallest_tile,
@@ -285,22 +297,33 @@ sd::Tensor<float> GGMLRunner::compute_with_token_tiles(
         }
         return current > smallest_tile ? std::max(smallest_tile, current / 2) : 0;
     };
+    auto next_tile = [&](int64_t current) {
+        int64_t next = smaller_tile(current);
+        while (next != 0 && !supports_tile(next)) {
+            next = smaller_tile(next);
+        }
+        return next;
+    };
+    struct AttemptGuard {
+        GGMLRunner& runner;
+        ~AttemptGuard() {
+            runner.compute_graph_reserve_        = 0;
+            runner.capacity_failure_recoverable_ = false;
+        }
+    } attempt_guard{*this};
 
     for (;;) {
-        auto result = take_or_empty(compute([&] { return build_graph(rows); }, n_threads, false));
+        const int64_t next = next_tile(rows);
+        // A capacity failure that a smaller tile can still absorb is part of the search, not an error.
+        capacity_failure_recoverable_ = next != 0;
+        compute_graph_reserve_        = rows == 0 ? 0 : graph_size(rows);
+        auto result                   = take_or_empty(compute([&] { return build_graph(rows); }, n_threads, false));
         if (last_compute_status_ == GGML_STATUS_SUCCESS) {
             token_tile_hint_ = TokenTileHint{shape_key, budget, rows};
             return result;
         }
         // Only a device workspace that does not fit is worth a smaller token tile.
-        if (last_compute_status_ != GGML_STATUS_ALLOC_FAILED) {
-            return result;
-        }
-        int64_t next = smaller_tile(rows);
-        while (next != 0 && !supports_tile(next)) {
-            next = smaller_tile(next);
-        }
-        if (next == 0) {
+        if (last_compute_status_ != GGML_STATUS_ALLOC_FAILED || next == 0) {
             return result;
         }
         LOG_INFO("%s retrying device allocation with %lld tokens per tile", get_desc().c_str(), static_cast<long long>(next));
@@ -362,6 +385,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         task.n_threads       = n_threads;
         task.no_return       = no_return;
         task.read_outputs    = read_outputs;
+        task.capacity_failure_recoverable = capacity_failure_recoverable_;
         auto result          = execution_engine_->execute(execution_session_, task);
         last_compute_status_ = result.status;
         success              = result.status == GGML_STATUS_SUCCESS;

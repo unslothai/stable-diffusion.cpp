@@ -588,6 +588,11 @@ namespace sd {
             const auto& segment = plan.segments[index];
             const bool last     = index + 1 == plan.segments.size();
             auto fail_segment   = [&](const char* phase) {
+                if (task_.capacity_failure_recoverable && last_compute_status_ == GGML_STATUS_ALLOC_FAILED) {
+                    LOG_INFO("%s segment %zu/%zu (%s) does not fit during %s; retrying with a smaller graph",
+                             task_.description.c_str(), index + 1, plan.segments.size(), segment.group_name.c_str(), phase);
+                    return false;
+                }
                 LOG_ERROR("%s segment %zu/%zu (%s) failed during %s", task_.description.c_str(),
                           index + 1, plan.segments.size(), segment.group_name.c_str(), phase);
                 return false;
