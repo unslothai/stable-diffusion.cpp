@@ -355,11 +355,16 @@ namespace ErnieImage {
 
             auto mod_params = adaLN_mod->forward(ctx, ggml_silu(ctx->ggml_ctx, c));  // [N, 6 * hidden_size]
             sd::ggml_graph_cut::mark_graph_cut(hidden_states, "ernie_image.prelude", "hidden_states");
-            // sd::ggml_graph_cut::mark_graph_cut(mod_params, "ernie_image.prelude", "mod_params");
+            // Every layer reads the AdaLN chunks and the final norm reads c: cut them in the prelude so segmented execution
+            // computes the time embedding and adaLN_modulation (and pins their weights) once per step. The chunks are
+            // cut on their contiguous copies; the reshape views stay after the cut.
+            sd::ggml_graph_cut::mark_graph_cut(c, "ernie_image.prelude", "c");
             auto chunks = ggml_ext_chunk(ctx, mod_params, 6, 0);
             std::vector<ggml_tensor*> temb;
             temb.reserve(6);
-            for (auto chunk : chunks) {
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                auto chunk = chunks[i];
+                sd::ggml_graph_cut::mark_graph_cut(chunk, "ernie_image.prelude", "mod." + std::to_string(i));
                 temb.push_back(ggml_reshape_3d(ctx->ggml_ctx, chunk, chunk->ne[0], 1, chunk->ne[1]));  // [N, 1, hidden_size]
             }
 
