@@ -239,12 +239,50 @@ protected:
     std::vector<std::string> text_branch_names_;
     const WeightAdapter* text_branch_adapter_ = nullptr;
 
+    // Under a --max-vram cap (set by hand or by auto-fit), a new entry is stored only when the planner's own
+    // capacity check still fits with it: this runner's weights, every runtime buffer resident on the device
+    // (the measured compute workspace and the entries already stored), the new entry twice (the storing graph
+    // keeps it as an output while the session copies it) and the planner's 128 MiB headroom.
+    bool text_branch_cache_fits_budget(size_t store_bytes) {
+        const size_t cap = max_graph_vram_bytes();
+        if (cap == 0) {
+            return true;
+        }
+        // The first graph of a run has no measured workspace to charge yet: store from the next graph on.
+        if (reusable_compute_buffer_bytes() == 0) {
+            return false;
+        }
+        auto manager = residency_manager.lock();
+        if (manager == nullptr || runtime_backend == nullptr || sd_backend_is_cpu(runtime_backend)) {
+            return false;
+        }
+        std::map<std::string, ggml_tensor*> tensors;
+        get_param_tensors(tensors);
+        std::vector<ggml_tensor*> params;
+        params.reserve(tensors.size());
+        for (const auto& entry : tensors) {
+            params.push_back(entry.second);
+        }
+        constexpr size_t planning_headroom = 128ULL * 1024ULL * 1024ULL;
+        DeviceMemoryRequest request;
+        request.compute_backend = runtime_backend;
+        // Owner 0 charges this runner's own resident workspace and stored entries with every other runtime.
+        request.owner_id                 = 0;
+        request.pending_allocation_bytes = store_bytes > (SIZE_MAX - planning_headroom) / 2 ? SIZE_MAX : 2 * store_bytes + planning_headroom;
+        request.max_backend_bytes        = cap;
+        return manager->inspect_compute_backend_capacity(request, params).fits();
+    }
+
     // ``extra``: every input the branch reads besides ``context``.
+    // ``store_bytes``: device bytes of the stored output; nonzero applies the --max-vram admission above.
+    // ``planned_bytes``: bytes of entries this graph already stores, charged together with this one.
     TextBranchCache plan_text_branch_cache(const std::string& name_prefix,
                                            const sd::Tensor<float>& context,
                                            const std::vector<int64_t>& extra,
                                            int64_t out_ne0,
-                                           int64_t out_ne1) {
+                                           int64_t out_ne1,
+                                           size_t store_bytes   = 0,
+                                           size_t planned_bytes = 0) {
         TextBranchCache plan;
         if (!sd::text_branch_cache_enabled() || context.empty()) {
             return plan;
@@ -268,6 +306,10 @@ protected:
             return plan;
         }
         if (text_branch_names_.size() >= TEXT_BRANCH_CACHE_MAX_ENTRIES) {
+            return plan;
+        }
+        if (store_bytes > 0 && !text_branch_cache_fits_budget(store_bytes > SIZE_MAX - planned_bytes ? SIZE_MAX : store_bytes + planned_bytes)) {
+            LOG_DEBUG("text branch cache: skip %s (%.2f MB does not fit the VRAM budget)", plan.name.c_str(), store_bytes / (1024.0 * 1024.0));
             return plan;
         }
         text_branch_names_.push_back(plan.name);

@@ -262,10 +262,15 @@ namespace Flux3 {
                 // the timestep-0 embedding: computed once per sampling run (cond and uncond apart), then reused.
                 // With flow_map the target timestep enters clean_vec, so those streams change every step.
                 TextBranchCache txt_cache, ref_cache;
-                // The stored tensors stay allocated until the first step's graph ends: a --max-vram cap skips the cache.
-                if (!config.flow_map && max_graph_vram_bytes() == 0) {
+                // Each entry is an F32 [hidden_size, tokens] tensor. Under a --max-vram cap (auto-fit sets one too)
+                // an entry is stored only if it fits the budget the segment planner checks; otherwise that stream is
+                // recomputed as before.
+                auto entry_bytes = [&](int64_t tokens) {
+                    return static_cast<size_t>(config.hidden_size) * static_cast<size_t>(tokens) * ggml_type_size(GGML_TYPE_F32);
+                };
+                if (!config.flow_map) {
                     const std::vector<int64_t> pe_fields{circular_x_enabled ? 1 : 0, circular_y_enabled ? 1 : 0};
-                    txt_cache = plan_text_branch_cache("flux3.txt", *params.context, pe_fields, config.hidden_size, text_tokens);
+                    txt_cache = plan_text_branch_cache("flux3.txt", *params.context, pe_fields, config.hidden_size, text_tokens, entry_bytes(text_tokens));
                     if (use_refs) {
                         std::string ref_prefix = "flux3.image_cond";
                         int64_t ref_tokens     = 0;
@@ -276,7 +281,8 @@ namespace Flux3 {
                                 ref_prefix += "+" + sd::text_branch_cache_name("r", ref);
                             }
                         }
-                        ref_cache = plan_text_branch_cache(ref_prefix, params.ref_latents->front(), pe_fields, config.hidden_size, ref_tokens);
+                        ref_cache = plan_text_branch_cache(ref_prefix, params.ref_latents->front(), pe_fields, config.hidden_size, ref_tokens, entry_bytes(ref_tokens),
+                                                           txt_cache.mode == TextBranchCache::Mode::STORE ? entry_bytes(text_tokens) : 0);
                     }
                 }
                 ggml_tensor* text = txt_cache.mode == TextBranchCache::Mode::REUSE ? nullptr : make_input(*params.context);
