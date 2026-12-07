@@ -372,6 +372,12 @@ namespace Qwen {
             time               = ggml_silu(ctx->ggml_ctx, time);
             auto modulation    = std::dynamic_pointer_cast<Linear>(blocks["modulation.1"])->forward(ctx, time);
             auto mod           = ggml_ext_chunk(ctx, modulation, 4, 0);
+            // Every block reads the modulation chunks and the output head reads time: cut them in the prelude so
+            // segmented execution computes the time embedding and modulation.1 (and pins their weights) once per step.
+            sd::ggml_graph_cut::mark_graph_cut(time, "qwen_image_2_1.prelude", "time");
+            for (size_t i = 0; i < mod.size(); ++i) {
+                sd::ggml_graph_cut::mark_graph_cut(mod[i], "qwen_image_2_1.prelude", "mod." + std::to_string(i));
+            }
             auto img_in        = std::dynamic_pointer_cast<Linear>(blocks["img_in"]);
             ggml_tensor* joint = nullptr;
             if (cache.mode == QwenImage21PrefixCache::Mode::REUSE) {
