@@ -753,8 +753,7 @@ namespace WAN {
             // time_projection
             auto e0 = ggml_silu(ctx->ggml_ctx, e);
             e0      = time_projection_1->forward(ctx, e0);
-            // Every block reads e0 and the head reads e: cut them in the prelude so segmented execution computes the
-            // time embedding and projection once. e0 is cut on the linear output; the reshape view stays after the cut.
+            // Cut e0 before the reshape: a view must not be the cut output.
             sd::ggml_graph_cut::mark_graph_cut(e, "wan.prelude", "e");
             sd::ggml_graph_cut::mark_graph_cut(e0, "wan.prelude", "e0");
             e0 = ggml_reshape_4d(ctx->ggml_ctx, e0, e0->ne[0] / 6, 6, e0->ne[1], e0->ne[2]);  //  [N, 6, dim] or [N, T, 6, dim]

@@ -148,9 +148,7 @@ namespace Flux3 {
                 image_vec     = ggml_add(gc, image_vec, ref_vec);
                 clean_vec     = ggml_add(gc, clean_vec, ref_vec);
             }
-            // The time embeddings and every modulation share one cut group, so segmented execution computes them
-            // once instead of in (and pinning their weights for) every block segment. Modulation outputs are views
-            // over one permuted linear output: the cut goes on that tensor and the views stay after it.
+            // Time embeddings and modulations are read by every block: one cut group computes them once.
             const std::string mod_group = "flux3.modulation";
             sd::ggml_graph_cut::mark_graph_cut(image_vec, mod_group, "image_vec");
             std::vector<std::string> modes{"image"};
