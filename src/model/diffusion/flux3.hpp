@@ -148,6 +148,9 @@ namespace Flux3 {
                 image_vec     = ggml_add(gc, image_vec, ref_vec);
                 clean_vec     = ggml_add(gc, clean_vec, ref_vec);
             }
+            // Time embeddings and modulations are read by every block: one cut group computes them once.
+            const std::string mod_group = "flux3.modulation";
+            sd::ggml_graph_cut::mark_graph_cut(image_vec, mod_group, "image_vec");
             std::vector<std::string> modes{"image"};
             std::vector<ggml_tensor*> inputs{DiT::patchify(ctx, image, 1, 1)};
             if (reference) {
@@ -165,6 +168,8 @@ namespace Flux3 {
                 auto vec         = m == 0 ? image_vec : clean_vec;
                 auto early       = std::dynamic_pointer_cast<Flux::Modulation>(blocks["early_stream_modulations." + mode])->forward(ctx, vec)[0];
                 single_mods.push_back(std::dynamic_pointer_cast<Flux::Modulation>(blocks["single_stream_modulations." + mode])->forward(ctx, vec)[0]);
+                sd::ggml_graph_cut::mark_graph_cut(early.shift->view_src, mod_group, "early." + mode);
+                sd::ggml_graph_cut::mark_graph_cut(single_mods.back().shift->view_src, mod_group, "single." + mode);
                 lengths.push_back(inputs[m]->ne[1]);
                 auto h                 = std::dynamic_pointer_cast<Linear>(blocks[mode == "txt" ? "txt_in" : "emb_in." + mode])->forward(ctx, inputs[m]);
                 auto mode_pe           = ggml_view_4d(gc, pe, 2, 2, 64, lengths.back(), pe->nb[1], pe->nb[2], pe->nb[3], offset * pe->nb[3]);
