@@ -657,8 +657,11 @@ namespace Krea2 {
 
             auto t    = ggml_ext_timestep_embedding(ctx, timestep, static_cast<int>(config.timestep_dim), 10000, 1000.f);
             t         = tmlp->forward(ctx, t);
+            // Cut the time path once so the block segments (and the final layer) read it instead of recomputing it.
+            sd::ggml_graph_cut::mark_graph_cut(t, "krea2.time_prelude", "t");
             t         = ggml_reshape_3d(ctx->ggml_ctx, t, t->ne[0], 1, t->ne[1]);
             auto tvec = tproj->forward(ctx, t);
+            sd::ggml_graph_cut::mark_graph_cut(tvec, "krea2.time_prelude", "tvec");
 
             ggml_tensor* tvec_0 = nullptr;
             if (ref_latents.size() > 0 && zero_timestep_refs) {
@@ -668,6 +671,7 @@ namespace Krea2 {
                 t_0             = tmlp->forward(ctx, t_0);
                 t_0             = ggml_reshape_3d(ctx->ggml_ctx, t_0, t_0->ne[0], 1, t_0->ne[1]);
                 tvec_0          = tproj->forward(ctx, t_0);
+                sd::ggml_graph_cut::mark_graph_cut(tvec_0, "krea2.time_prelude", "tvec_0");
             }
 
             ggml_tensor* txt = nullptr;
