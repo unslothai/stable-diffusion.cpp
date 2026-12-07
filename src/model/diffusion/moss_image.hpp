@@ -173,9 +173,7 @@ namespace MOSSImage {
             time      = linear("time_embedding.2", ggml_silu(c, linear("time_embedding.0", time)));
             auto mod  = linear("shared_block_modulation", time);
             auto head = linear("video_head_modulation", time);
-            // Every layer reads the modulation parts and the output head reads time: cut them in a prelude so
-            // segmented execution computes the time embedding and the shared modulation (and pins their weights)
-            // once per step instead of in every layer segment.
+            // Shared by every layer: cut so segmented execution computes them once per step.
             sd::ggml_graph_cut::mark_graph_cut(time, "moss_image.prelude", "time");
             std::array<ggml_tensor*, 6> parts;
             for (int i = 0; i < 6; ++i) {
