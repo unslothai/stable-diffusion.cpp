@@ -110,6 +110,8 @@ namespace Flux3 {
     };
 
     struct Model : public GGMLBlock {
+        // Time embeddings and modulations are read by every block: one cut group computes them once.
+        static constexpr const char* MOD_GROUP = "flux3.modulation";
         Flux3Config config;
 
         Model(const Flux3Config& config)
@@ -146,8 +148,9 @@ namespace Flux3 {
             const std::string base = mode == "txt" ? "txt_mode_blocks." : "content_mode_blocks." + mode + ".";
             const int64_t length   = input->ne[1];
             auto early             = std::dynamic_pointer_cast<Flux::Modulation>(blocks["early_stream_modulations." + mode])->forward(ctx, vec)[0];
-            auto h                 = std::dynamic_pointer_cast<Linear>(blocks[mode == "txt" ? "txt_in" : "emb_in." + mode])->forward(ctx, input);
-            auto mode_pe           = ggml_view_4d(ctx->ggml_ctx, pe, 2, 2, 64, length, pe->nb[1], pe->nb[2], pe->nb[3], offset * pe->nb[3]);
+            sd::ggml_graph_cut::mark_graph_cut(early.shift->view_src, MOD_GROUP, "early." + mode);
+            auto h       = std::dynamic_pointer_cast<Linear>(blocks[mode == "txt" ? "txt_in" : "emb_in." + mode])->forward(ctx, input);
+            auto mode_pe = ggml_view_4d(ctx->ggml_ctx, pe, 2, 2, 64, length, pe->nb[1], pe->nb[2], pe->nb[3], offset * pe->nb[3]);
             for (int i = 0; i < config.depth; ++i) {
                 h = std::dynamic_pointer_cast<Block>(blocks[base + std::to_string(i)])->forward(ctx, h, mode_pe, {early}, {length});
                 if (i + 1 < config.depth) {
@@ -178,6 +181,7 @@ namespace Flux3 {
                 image_vec     = ggml_add(gc, image_vec, ref_vec);
                 clean_vec     = ggml_add(gc, clean_vec, ref_vec);
             }
+            sd::ggml_graph_cut::mark_graph_cut(image_vec, MOD_GROUP, "image_vec");
             std::vector<std::string> modes{"image"};
             std::vector<ggml_tensor*> inputs{DiT::patchify(ctx, image, 1, 1)};
             std::vector<ggml_tensor*> cached{nullptr};
@@ -197,6 +201,7 @@ namespace Flux3 {
                 const auto& mode = modes[m];
                 auto vec         = m == 0 ? image_vec : clean_vec;
                 single_mods.push_back(std::dynamic_pointer_cast<Flux::Modulation>(blocks["single_stream_modulations." + mode])->forward(ctx, vec)[0]);
+                sd::ggml_graph_cut::mark_graph_cut(single_mods.back().shift->view_src, MOD_GROUP, "single." + mode);
                 auto h = cached[m] ? cached[m] : early_stream(ctx, mode, inputs[m], vec, pe, offset);
                 lengths.push_back(h->ne[1]);
                 const std::string base = mode == "txt" ? "txt_mode_blocks." : "content_mode_blocks." + mode + ".";
