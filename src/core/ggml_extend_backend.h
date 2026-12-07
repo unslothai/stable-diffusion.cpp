@@ -109,6 +109,9 @@ bool sd_backend_set_n_threads_any(ggml_backend_t backend, int n_threads);
 bool sd_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads);
 void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled);
 void sd_backend_clear_buffer_cache(ggml_backend_t backend);
+// Bounds the backend's buffer cache so live plus cached device bytes stay within bytes (0 = no bound).
+// Returns false (and does nothing) on backends without a budgeted cache.
+bool sd_backend_set_buffer_cache_budget(ggml_backend_t backend, size_t bytes);
 
 ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
                                                         ggml_cgraph* gf,

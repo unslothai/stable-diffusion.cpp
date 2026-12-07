@@ -764,6 +764,21 @@ void sd_backend_clear_buffer_cache(ggml_backend_t backend) {
     }
 }
 
+bool sd_backend_set_buffer_cache_budget(ggml_backend_t backend, size_t bytes) {
+    auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+    if (dev == nullptr) {
+        return false;
+    }
+    auto reg                   = ggml_backend_dev_backend_reg(dev);
+    using SetBufferCacheBudget = void (*)(ggml_backend_t, size_t);
+    auto fn                    = reinterpret_cast<SetBufferCacheBudget>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_buffer_cache_budget"));
+    if (fn == nullptr) {
+        return false;
+    }
+    fn(backend, bytes);
+    return true;
+}
+
 ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
                                                         ggml_cgraph* gf,
                                                         sd_graph_eval_callback_t callback_eval,
