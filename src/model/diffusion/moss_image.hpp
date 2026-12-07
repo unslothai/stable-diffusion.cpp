@@ -173,9 +173,12 @@ namespace MOSSImage {
             time      = linear("time_embedding.2", ggml_silu(c, linear("time_embedding.0", time)));
             auto mod  = linear("shared_block_modulation", time);
             auto head = linear("video_head_modulation", time);
+            // Shared by every layer: cut so segmented execution computes them once per step.
+            sd::ggml_graph_cut::mark_graph_cut(time, "moss_image.prelude", "time");
             std::array<ggml_tensor*, 6> parts;
             for (int i = 0; i < 6; ++i) {
                 parts[i] = ggml_ext_slice(ctx, mod, 0, i * config.dim, (i + 1) * config.dim);
+                sd::ggml_graph_cut::mark_graph_cut(parts[i], "moss_image.prelude", "mod." + std::to_string(i));
                 if (ctx->graph != nullptr) {
                     ggml_build_forward_expand(ctx->graph, parts[i]);
                 }
