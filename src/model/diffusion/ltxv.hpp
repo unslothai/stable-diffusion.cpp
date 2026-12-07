@@ -1691,6 +1691,22 @@ namespace LTXV {
 
             sd::ggml_graph_cut::mark_graph_cut(vx, "ltxav.prelude", "vx");
             sd::ggml_graph_cut::mark_graph_cut(ax, "ltxav.prelude", "ax");
+            // Every block reads the AdaLN outputs and the output heads read the embedded times: cut them before the
+            // blocks so segmented execution computes the timestep embedders and AdaLN linears (and pins their weights)
+            // once per step instead of in every block segment. Three groups keep each of these segments well below
+            // one block's weights: video, audio, and the audio-video cross-attention modulations.
+            sd::ggml_graph_cut::mark_graph_cut(v_timestep_mod, "ltxav.adaln.video", "timestep_mod");
+            sd::ggml_graph_cut::mark_graph_cut(v_embedded_time, "ltxav.adaln.video", "embedded_time");
+            sd::ggml_graph_cut::mark_graph_cut(v_prompt_timestep_mod, "ltxav.adaln.video", "prompt_timestep_mod");
+            if (run_ax) {
+                sd::ggml_graph_cut::mark_graph_cut(a_timestep_mod, "ltxav.adaln.audio", "timestep_mod");
+                sd::ggml_graph_cut::mark_graph_cut(a_embedded_time, "ltxav.adaln.audio", "embedded_time");
+                sd::ggml_graph_cut::mark_graph_cut(a_prompt_timestep_mod, "ltxav.adaln.audio", "prompt_timestep_mod");
+                sd::ggml_graph_cut::mark_graph_cut(av_ca_video_scale_shift_timestep, "ltxav.adaln.av_ca", "video_scale_shift");
+                sd::ggml_graph_cut::mark_graph_cut(av_ca_a2v_gate_noise_timestep, "ltxav.adaln.av_ca", "a2v_gate");
+                sd::ggml_graph_cut::mark_graph_cut(av_ca_audio_scale_shift_timestep, "ltxav.adaln.av_ca", "audio_scale_shift");
+                sd::ggml_graph_cut::mark_graph_cut(av_ca_v2a_gate_noise_timestep, "ltxav.adaln.av_ca", "v2a_gate");
+            }
 
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<BasicAVTransformerBlock>(blocks["transformer_blocks." + std::to_string(i)]);
