@@ -61,6 +61,7 @@ namespace sd {
         bool executing_              = false;
 
         size_t resident_bytes(ggml_backend_t backend) const;
+        size_t backend_limit(ggml_backend_t backend) const;
         uintptr_t owner_id() const { return reinterpret_cast<uintptr_t>(this); }
 
     public:
@@ -91,8 +92,10 @@ namespace sd {
         std::map<uintptr_t, std::unique_ptr<ExecutionSession>> sessions_;
         DeviceResidencyManager* manager_;
         bool warned_probe_allocation_ = false;
+        std::map<ggml_backend_dev_t, size_t> buffer_cache_budgets_;
 
         void sync_residency(ExecutionSession& session);
+        void update_buffer_cache_budget(ggml_backend_t backend);
 
     public:
         explicit ExecutionEngine(DeviceResidencyManager* manager = nullptr)

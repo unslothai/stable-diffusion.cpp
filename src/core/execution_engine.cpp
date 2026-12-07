@@ -781,6 +781,62 @@ namespace sd {
         primary_notice_logged_ = false;
     }
 
+    // The --max-vram limit this session applies on backend (0 = none), as memory_requests() picks it.
+    size_t ExecutionSession::backend_limit(ggml_backend_t backend) const {
+        if (extra_backends_.empty()) {
+            return backend == backend_ ? max_backend_bytes_ : 0;
+        }
+        size_t index = 0;
+        if (backend != backend_) {
+            auto position = std::find(extra_backends_.begin(), extra_backends_.end(), backend);
+            if (position == extra_backends_.end()) {
+                return 0;
+            }
+            index = static_cast<size_t>(position - extra_backends_.begin()) + 1;
+        }
+        return index < backend_limits_.size() ? backend_limits_[index] : max_backend_bytes_;
+    }
+
+    // Cache budget = smallest --max-vram cap among started sessions on the device; no cap = unbounded.
+    void ExecutionEngine::update_buffer_cache_budget(ggml_backend_t backend) {
+        auto device = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+        if (device == nullptr) {
+            return;
+        }
+        size_t budget = 0;
+        auto consider = [&](const ExecutionSession& session, ggml_backend_t candidate) {
+            if (candidate == nullptr || ggml_backend_get_device(candidate) != device) {
+                return;
+            }
+            const size_t limit = session.backend_limit(candidate);
+            if (limit > 0) {
+                budget = budget == 0 ? limit : std::min(budget, limit);
+            }
+        };
+        for (const auto& entry : sessions_) {
+            const auto& session = *entry.second;
+            if (!session.started_) {
+                continue;
+            }
+            consider(session, session.backend_);
+            for (auto extra : session.extra_backends_) {
+                consider(session, extra);
+            }
+        }
+        if (!sd_backend_set_buffer_cache_budget(backend, budget)) {
+            return;
+        }
+        auto previous = buffer_cache_budgets_.find(device);
+        if (previous == buffer_cache_budgets_.end() || previous->second != budget) {
+            buffer_cache_budgets_[device] = budget;
+            if (budget > 0) {
+                LOG_VERBOSE("%s buffer cache budget: %.2f MB (live + cached)", ggml_backend_name(backend), budget / (1024.0 * 1024.0));
+            } else {
+                LOG_VERBOSE("%s buffer cache budget: none", ggml_backend_name(backend));
+            }
+        }
+    }
+
     ExecutionEngine::~ExecutionEngine() {
         for (auto& entry : sessions_) {
             end(*entry.second);
@@ -813,6 +869,10 @@ namespace sd {
             manager->register_runtime_owner(session.owner_id());
         }
         session.started_ = true;
+        update_buffer_cache_budget(session.backend_);
+        for (auto backend : session.extra_backends_) {
+            update_buffer_cache_budget(backend);
+        }
         return true;
     }
 
@@ -839,6 +899,10 @@ namespace sd {
             sd_backend_clear_buffer_cache(backend);
         }
         session.started_ = false;
+        update_buffer_cache_budget(session.backend_);
+        for (auto backend : session.extra_backends_) {
+            update_buffer_cache_budget(backend);
+        }
     }
 
     void ExecutionEngine::sync_residency(ExecutionSession& session) {

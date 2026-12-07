@@ -1,0 +1,138 @@
+ggml-cuda: optional device budget for the reusable buffer cache.
+- The reuse cache keeps freed CUDA buffers (up to 4 GiB, exact-size reuse) and empties itself only when an
+  allocation would leave under 256 MiB free, so on an otherwise empty card a run with a small working set can
+  hold several GiB of idle blocks that other processes on the card cannot get.
+- ggml_backend_cuda_set_buffer_cache_budget(backend, bytes) (proc "ggml_backend_set_buffer_cache_budget") sets a
+  per-device budget for live CUDA buffers plus cached idle blocks. When a block is returned or a new block is
+  allocated, cached blocks are freed oldest first until live + cached + incoming fits the budget; a returned block
+  that alone would not fit is freed at once. Live buffers are never touched.
+- Budget 0 (the default) keeps the old behaviour exactly: only the fixed 4 GiB limit and the low-memory flush apply.
+diff --git a/include/ggml-cuda.h b/include/ggml-cuda.h
+index e149471..e9f7809 100644
+--- a/include/ggml-cuda.h
++++ b/include/ggml-cuda.h
+@@ -33,6 +33,8 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int de
+ GGML_BACKEND_API void ggml_backend_cuda_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled);
+ // Frees only idle cached blocks, without changing whether caching is enabled.
+ GGML_BACKEND_API void ggml_backend_cuda_clear_buffer_cache(ggml_backend_t backend);
++// Keeps live + cached idle bytes on the device within bytes by freeing cached blocks; 0 = no budget.
++GGML_BACKEND_API void ggml_backend_cuda_set_buffer_cache_budget(ggml_backend_t backend, size_t bytes);
+ 
+ // conduct allreduce operation between devices
+ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backends, struct ggml_tensor ** tensors, size_t n_backends);
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index 6a51e03..75262b0 100644
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -793,6 +793,9 @@ struct ggml_cuda_reusable_buffers {
+     std::mutex mutex;
+     std::vector<entry> entries;
+     size_t bytes = 0;
++    // live + cached bytes are kept within budget (0 = none) by freeing cached blocks oldest first.
++    size_t live = 0;
++    size_t budget = 0;
+     int physical_device = -1;
+     bool enabled = false;
+     ~ggml_cuda_reusable_buffers() {
+@@ -805,6 +808,16 @@ struct ggml_cuda_reusable_buffers {
+         entries.clear();
+         bytes = 0;
+     }
++    void trim_to_budget(size_t incoming) {
++        if (budget == 0) {
++            return;
++        }
++        while (!entries.empty() && live + bytes + incoming > budget) {
++            CUDA_CHECK(cudaFree(entries.front().ptr));
++            bytes -= entries.front().size;
++            entries.erase(entries.begin());
++        }
++    }
+ };
+ static ggml_cuda_reusable_buffers & ggml_cuda_reusable_buffer_pool(int device) {
+     static ggml_cuda_reusable_buffers pools[GGML_CUDA_MAX_DEVICES];
+@@ -830,11 +843,22 @@ static void * ggml_cuda_take_reusable_buffer(int device, size_t size) {
+             return ptr;
+         }
+     }
++    pool.trim_to_budget(size);
+     size_t free_bytes, total_bytes;
+     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+     if (size > free_bytes || free_bytes - size < 256ULL * 1024 * 1024) pool.clear();
+     return nullptr;
+ }
++static void ggml_cuda_add_live_bytes(int device, size_t size) {
++    auto & pool = ggml_cuda_reusable_buffer_pool(device);
++    std::lock_guard<std::mutex> lock(pool.mutex);
++    pool.live += size;
++}
++static void ggml_cuda_remove_live_bytes(int device, size_t size) {
++    auto & pool = ggml_cuda_reusable_buffer_pool(device);
++    std::lock_guard<std::mutex> lock(pool.mutex);
++    pool.live -= std::min(pool.live, size);
++}
+ static void ggml_cuda_clear_reusable_buffers(int device) {
+     ggml_cuda_set_device(device);
+     auto & pool = ggml_cuda_reusable_buffer_pool(device);
+@@ -851,6 +875,11 @@ static void ggml_cuda_return_reusable_buffer(int device, void * ptr, size_t size
+         CUDA_CHECK(cudaFree(ptr));
+         return;
+     }
++    if (pool.budget != 0 && pool.live + size > pool.budget) {
++        CUDA_CHECK(cudaFree(ptr));
++        return;
++    }
++    pool.trim_to_budget(size);
+     while (!pool.entries.empty() && pool.bytes + size > pool.limit) {
+         CUDA_CHECK(cudaFree(pool.entries.front().ptr));
+         pool.bytes -= pool.entries.front().size;
+@@ -871,7 +900,11 @@ struct ggml_backend_cuda_buffer_context {
+     }
+ 
+     size_t reusable_size = 0;
++    size_t live_size = 0;
+     ~ggml_backend_cuda_buffer_context() {
++        if (live_size != 0) {
++            ggml_cuda_remove_live_bytes(device, live_size);
++        }
+         if (reusable_size != 0) {
+             ggml_cuda_return_reusable_buffer(device, dev_ptr, reusable_size);
+             return;
+@@ -1041,6 +1074,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+ 
+     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
+     if (reusable) ctx->reusable_size = size;
++    if (size > 0) {
++        ctx->live_size = size;
++        ggml_cuda_add_live_bytes(buft_ctx->device, size);
++    }
+ 
+     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+ }
+@@ -3056,6 +3093,16 @@ void ggml_backend_cuda_clear_buffer_cache(ggml_backend_t backend) {
+     ggml_cuda_clear_reusable_buffers(ctx->device);
+ }
+ 
++void ggml_backend_cuda_set_buffer_cache_budget(ggml_backend_t backend, size_t bytes) {
++    GGML_ASSERT(ggml_backend_is_cuda(backend));
++    auto * ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(ctx->device);
++    auto & pool = ggml_cuda_reusable_buffer_pool(ctx->device);
++    std::lock_guard<std::mutex> lock(pool.mutex);
++    pool.budget = bytes;
++    pool.trim_to_budget(0);
++}
++
+ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+@@ -7104,6 +7151,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_clear_buffer_cache") == 0) {
+         return (void *) ggml_backend_cuda_clear_buffer_cache;
+     }
++    if (strcmp(name, "ggml_backend_set_buffer_cache_budget") == 0) {
++        return (void *) ggml_backend_cuda_set_buffer_cache_budget;
++    }
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_cuda_get_features;
+     }
