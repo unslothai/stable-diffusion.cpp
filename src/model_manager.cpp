@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "core/ggml_extend_backend.h"
+#include "core/host_memory.h"
 #include "core/util.h"
 #include "model/adapter/lora.hpp"
 
@@ -1873,6 +1874,48 @@ size_t ModelManager::release_host_params(const std::set<ModelComponent>& compone
     }
     const size_t after = host_bytes();
     return before > after ? before - after : 0;
+}
+
+void ModelManager::set_host_release_on_pressure(const std::set<ModelComponent>& components, const char* phase) {
+    host_release_on_pressure_ = components;
+    host_release_phase_       = components.empty() ? nullptr : phase;
+}
+
+void ModelManager::prepare_host_compute(size_t compute_bytes, const std::vector<ggml_tensor*>& required_params) {
+    if (host_release_on_pressure_.empty()) {
+        return;
+    }
+    std::vector<TensorState*> states;
+    if (!resolve_required_tensor_states(required_params, states)) {
+        return;
+    }
+    size_t pending = 0;
+    std::unordered_set<const ggml_tensor*> seen;
+    for (TensorState* state : states) {
+        if (state == nullptr || state->tensor == nullptr || state->tensor->view_src != nullptr ||
+            state->loaded_to_params_backend || !seen.insert(state->tensor).second) {
+            continue;
+        }
+        const ggml_backend_t target = state->residency_mode == ResidencyMode::Disk ? state->compute_backend
+                                                                                   : state->params_backend;
+        if (sd_backend_is_cpu(target)) {
+            pending += ggml_nbytes(state->tensor);
+        }
+    }
+    // Graph outputs, inputs and allocator slack come on top of the measured buffer.
+    const int64_t margin    = 512ll * 1024 * 1024;
+    const int64_t need      = (int64_t)pending + (int64_t)compute_bytes + margin;
+    const int64_t available = sd_available_host_memory_bytes();
+    if (available < 0 || need <= available) {
+        return;
+    }
+    const size_t released = release_host_params(host_release_on_pressure_);
+    if (released > 0) {
+        LOG_INFO("released %.2f MB of idle weights from RAM before %s (needs %.2f MB: %.2f MB weights + %.2f MB compute; %.2f MB available; SD_TE_RELEASE=0 keeps them)",
+                 released / (1024.0 * 1024.0), host_release_phase_ != nullptr ? host_release_phase_ : "compute",
+                 need / (1024.0 * 1024.0), pending / (1024.0 * 1024.0), compute_bytes / (1024.0 * 1024.0),
+                 available / (1024.0 * 1024.0));
+    }
 }
 
 WeightResidencyInfo ModelManager::inspect_compute_backend_params(

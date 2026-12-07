@@ -120,6 +120,8 @@ public:
     virtual bool release_credit_holds(ggml_backend_t backend, const DeviceMemoryCapacity& capacity) const { return true; }
     // Last resort under a short free-memory reading: a test allocation of the needed size decides.
     virtual bool probe_device_allocation(ggml_backend_t backend, size_t bytes) const { return false; }
+    // Called before a CPU graph loads required_params and allocates compute_bytes beyond the reusable workspace.
+    virtual void prepare_host_compute(size_t compute_bytes, const std::vector<ggml_tensor*>& required_params) {}
     virtual WeightPrefetchResult prefetch_params(
         uintptr_t owner_id,
         const std::vector<ggml_tensor*>& tensors) = 0;
