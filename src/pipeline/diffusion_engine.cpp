@@ -3323,9 +3323,7 @@ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float
     const bool prefer_temporal_tiling = decode_video && latents.dim() == 5 && latents.shape()[2] > 1 &&
                                         first_stage_model->can_temporal_tile_decode();
     VAERetryTileLimitGuard limit_guard{*first_stage_model};
-    // The denoiser is idle during decode: if the VAE weights plus the decode graph's measured compute
-    // buffer would not fit in host RAM beside it, its CPU-resident weights are released first and
-    // reload on the next denoise. Never released when it fits.
+    // Idle denoiser weights are released only when decode would not fit beside them; they reload on next denoise.
     HostReleaseOnPressureScope host_release{host_weight_release_enabled() ? model_manager.get() : nullptr,
                                             {ModelComponent::Diffusion, ModelComponent::HighNoiseDiffusion},
                                             "VAE decoding"};
