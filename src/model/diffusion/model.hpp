@@ -315,7 +315,8 @@ protected:
             return plan;
         }
         if (store_bytes > 0 && !text_branch_cache_fits_budget(store_bytes > SIZE_MAX - planned_bytes ? SIZE_MAX : store_bytes + planned_bytes)) {
-            LOG_DEBUG("text branch cache: skip %s (%.2f MB does not fit the VRAM budget)", plan.name.c_str(), store_bytes / (1024.0 * 1024.0));
+            LOG_DEBUG("text branch cache: skip %s (%.2f MB; %s)", plan.name.c_str(), store_bytes / (1024.0 * 1024.0),
+                      reusable_compute_buffer_bytes() == 0 ? "first graph, no measured workspace yet" : "does not fit the VRAM budget");
             return plan;
         }
         text_branch_names_.push_back(plan.name);
