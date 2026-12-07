@@ -264,8 +264,10 @@ public:
     ggml_tensor* forward_rows(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t begin, int64_t end) {
         GGML_ASSERT(begin >= 0 && begin < end && end <= out_features);
         const bool sliced = begin != 0 || end != out_features;
-        if (sliced && (ctx->weight_adapter || w4_convrot_kind || params["weight"]->type == GGML_TYPE_I8)) {
-            // Adapter updates, W4 metadata and the INT8 kernels still describe the complete output axis.
+        if (sliced && (ctx->weight_adapter || w4_convrot_kind || params["weight"]->type == GGML_TYPE_I8 ||
+                       (sd_backend_is_cpu(ctx->backend) && sd_weight_may_be_cpu_repacked(params["weight"])))) {
+            // Adapter updates, W4 metadata and the INT8 kernels still describe the complete output axis,
+            // and a CPU-repacked weight is only valid as a whole MUL_MAT operand, never as a row view.
             return ggml_ext_slice(ctx, forward(ctx, x), 0, begin, end, false);
         }
         auto select_rows = [&](ggml_tensor* tensor, int axis) {

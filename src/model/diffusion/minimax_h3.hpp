@@ -24,8 +24,10 @@
 namespace MiniMaxH3 {
 
     constexpr int H3_GRAPH_SIZE = 131072;
-    // Graph nodes each token tile adds per transformer layer, and the node budget for all tiles.
+    // Graph nodes one token tile adds to one layer: 56-65 measured with fused RoPE / modulate, 106-115
+    // without. The tile count is bounded in units of H3_TILE_GRAPH_NODES; graphs are sized from the full estimate.
     constexpr int64_t H3_TILE_GRAPH_NODES         = 80;
+    constexpr int64_t H3_TILE_GRAPH_NODES_UNFUSED = 128;
     constexpr int64_t H3_TILE_GRAPH_BUDGET        = 3 * H3_GRAPH_SIZE / 2;
     constexpr float DEFAULT_ATTN_CHUNK_BUDGET_GIB = 2.f;
     constexpr float FRAME_RESCALE                 = 5.f / 3.f;
@@ -1202,7 +1204,8 @@ namespace MiniMaxH3 {
         }
 
         ggml_tensor* build_rope(GGMLRunnerContext* ctx,
-                                ggml_tensor* position_ids) {
+                                ggml_tensor* position_ids,
+                                bool cut_prelude = false) {
             auto inv            = ggml_reshape_2d(ctx->ggml_ctx,
                                                   params["rope.inv_freq"],
                                                   config.rope_inv_freq_len,
@@ -1225,6 +1228,9 @@ namespace MiniMaxH3 {
             auto pe = ggml_concat(ctx->ggml_ctx, c, ns, 0);
             pe      = ggml_concat(ctx->ggml_ctx, pe, s, 0);
             pe      = ggml_concat(ctx->ggml_ctx, pe, c, 0);
+            if (cut_prelude) {
+                sd::ggml_graph_cut::mark_graph_cut(pe, "minimax_h3.prelude", "rope");
+            }
             return ggml_reshape_4d(ctx->ggml_ctx, pe, 2, 2, angles->ne[0], angles->ne[1]);
         }
 
@@ -1336,6 +1342,11 @@ namespace MiniMaxH3 {
                 }
             }
             GGML_ASSERT(h != nullptr);
+            const bool tiled = token_indices != nullptr;
+            if (tiled) {
+                // Keep input packing out of the first tiled attention workspace.
+                sd::ggml_graph_cut::mark_graph_cut(h, "minimax_h3.prelude", "hidden_states");
+            }
 
             auto t_emb = time_embedding(ctx,
                                         timestep_features,
@@ -1343,13 +1354,40 @@ namespace MiniMaxH3 {
                                         curve_indices,
                                         curve_upper_indices,
                                         curve_fractions);
-            auto pe    = build_rope(ctx, position_ids);
+            if (tiled) {
+                sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.prelude", "t_emb");
+            }
+            auto pe = build_rope(ctx, position_ids, tiled);
+            // Check the room left before each layer, so an undersized graph errors instead of aborting in ggml.
+            size_t layer_bytes = 0;
+            int layer_nodes    = 0;
             for (int64_t i = 0; i < config.num_layers; ++i) {
+                const size_t used_before = tiled ? ggml_used_mem(ctx->ggml_ctx) : 0;
+                const int nodes_before   = tiled ? ggml_graph_n_nodes(ctx->graph) : 0;
+                if (tiled && i > 0) {
+                    constexpr size_t tail   = 8192;  // final layer, unpatchify and runner bookkeeping
+                    const size_t free_bytes = ggml_get_mem_size(ctx->ggml_ctx) - used_before;
+                    const size_t free_nodes = static_cast<size_t>(ggml_graph_size(ctx->graph) - nodes_before);
+                    if (free_bytes < layer_bytes + layer_bytes / 4 + tail * ggml_tensor_overhead() ||
+                        free_nodes < static_cast<size_t>(layer_nodes + layer_nodes / 4) + tail) {
+                        LOG_ERROR(
+                            "MiniMax-H3 token tiling: %lld tokens per tile need more graph space than reserved "
+                            "(layer %lld of %lld, %zu nodes and %.1f MB left, %d nodes and %.1f MB per layer)",
+                            static_cast<long long>(tile_rows), static_cast<long long>(i),
+                            static_cast<long long>(config.num_layers), free_nodes, free_bytes / (1024.0 * 1024.0),
+                            layer_nodes, layer_bytes / (1024.0 * 1024.0));
+                        return {nullptr, nullptr};
+                    }
+                }
                 const auto name = "blocks." + std::to_string(i);
                 auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
                 const auto cut  = "minimax_h3." + name;
                 h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, tile_rows, cut);
                 sd::ggml_graph_cut::mark_graph_cut(h, cut, "hidden_states");
+                if (tiled) {
+                    layer_bytes = std::max(layer_bytes, ggml_used_mem(ctx->ggml_ctx) - used_before);
+                    layer_nodes = std::max(layer_nodes, ggml_graph_n_nodes(ctx->graph) - nodes_before);
+                }
             }
 
             auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
@@ -1621,6 +1659,25 @@ namespace MiniMaxH3 {
         return layout;
     }
 
+    // Graph nodes one token tile adds to one layer on this backend with this adapter.
+    inline int64_t tile_graph_nodes(ggml_backend_t backend, const Config& config, WeightAdapter* adapter) {
+        int64_t nodes = ggml_ext_fused_rope_and_modulate(backend) ? H3_TILE_GRAPH_NODES : H3_TILE_GRAPH_NODES_UNFUSED;
+        if (adapter) {
+            // A packed QKV projection runs twice per tile (K/V, then Q), with up to one adapter update
+            // per Q/K/V slice; a low-rank projection is two Linear calls.
+            const int64_t single = static_cast<int64_t>(adapter->get_linear_graph_nodes(1));
+            const int64_t packed = 2 * static_cast<int64_t>(adapter->get_linear_graph_nodes(3));
+            auto calls           = [](int64_t rank) -> int64_t { return rank > 0 ? 2 : 1; };
+            int64_t extra        = packed + 3 * single;
+            for (const auto& r : config.block_ranks) {
+                const int64_t qkv = r.splits_qkv() ? (calls(r.q) + calls(r.k) + calls(r.v)) * single : packed;
+                extra             = std::max(extra, qkv + (calls(r.out) + calls(r.fc1) + calls(r.fc2)) * single);
+            }
+            nodes += extra;
+        }
+        return nodes;
+    }
+
     struct MiniMaxH3Runner : public DiffusionModelRunner {
         Config config;
         MiniMaxH3Transformer3DModel model;
@@ -1631,6 +1688,20 @@ namespace MiniMaxH3 {
         sd::Tensor<int32_t> curve_upper_index_input_cache;
         sd::Tensor<float> curve_fraction_input_cache;
         sd::Tensor<int32_t> token_index_input_cache;
+        int64_t tile_graph_nodes_ = H3_TILE_GRAPH_NODES;
+
+        int64_t tile_graph_nodes() const {
+            return MiniMaxH3::tile_graph_nodes(runtime_backend, config, weight_adapter.get());
+        }
+
+        size_t tiled_graph_size(const std::vector<TokenModulationSpan>& segments, int64_t tile_rows) const {
+            GGML_ASSERT(tile_rows > 0);
+            int64_t tiles = 0;
+            for (const auto& segment : segments) {
+                tiles += (segment.end - segment.start + tile_rows - 1) / tile_rows;
+            }
+            return H3_GRAPH_SIZE + static_cast<size_t>(tiles * tile_graph_nodes_ * config.num_layers);
+        }
 
         MiniMaxH3Runner(ggml_backend_t backend,
                         const String2TensorStorage& tensors,
@@ -1798,11 +1869,7 @@ namespace MiniMaxH3 {
             ggml_tensor* token_indices = nullptr;
             size_t graph_size          = H3_GRAPH_SIZE;
             if (tile_rows != 0) {
-                int64_t tiles = 0;
-                for (const auto& segment : layout.segments) {
-                    tiles += (segment.end - segment.start + tile_rows - 1) / tile_rows;
-                }
-                graph_size += static_cast<size_t>(tiles * H3_TILE_GRAPH_NODES * config.num_layers);
+                graph_size           = tiled_graph_size(layout.segments, tile_rows);
                 const int64_t tokens = static_cast<int64_t>(layout.positions.size() / 3);
                 if (token_index_input_cache.empty() || token_index_input_cache.numel() != tokens) {
                     std::vector<int32_t> indices(tokens);
@@ -1835,6 +1902,9 @@ namespace MiniMaxH3 {
                                             layout.audio_segment,
                                             sigma_v,
                                             video_sigma_next);
+            if (output.first == nullptr) {
+                return nullptr;
+            }
             // Convert the model's audio velocity to d(c_a) / d(sigma_v).
             if (output.second != nullptr) {
                 output.second = ggml_add(compute_ctx,
@@ -1910,6 +1980,7 @@ namespace MiniMaxH3 {
 
             // Bound the tiled graph metadata as well as the device workspace. Each span can
             // contribute a partial tile independently, and all layers are built before execution.
+            tile_graph_nodes_        = tile_graph_nodes();
             const int64_t max_tiles  = H3_TILE_GRAPH_BUDGET / (H3_TILE_GRAPH_NODES * config.num_layers);
             const int64_t full_tiles = max_tiles - static_cast<int64_t>(layout.segments.size());
             if (full_tiles <= 0) {
@@ -1961,7 +2032,10 @@ namespace MiniMaxH3 {
                     return ggml_backend_supports_op(runtime_backend, ggml_set_rows(c, residual, update, indices));
                 });
             };
-            return restore_trailing_singleton_dims(compute_with_token_tiles(get_graph, supports_tile, shape_key, max_rows, min_rows, n_threads),
+            auto graph_size = [&](int64_t rows) {
+                return tiled_graph_size(layout.segments, rows);
+            };
+            return restore_trailing_singleton_dims(compute_with_token_tiles(get_graph, supports_tile, graph_size, shape_key, max_rows, min_rows, n_threads),
                                                    params.x->dim());
         }
     };

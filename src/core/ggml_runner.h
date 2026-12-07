@@ -66,6 +66,12 @@ struct WeightAdapter {
                                             ForwardParams forward_params) = 0;
 
     virtual size_t get_extra_graph_size() = 0;
+
+    // Upper bound on the graph nodes one adapted Linear forward adds (token tiles size graphs from it);
+    // slices > 1 for a packed projection whose adapter may hold one update per slice.
+    virtual size_t get_linear_graph_nodes(int slices = 1) {
+        return 16 * static_cast<size_t>(std::max(1, slices));
+    }
 };
 
 struct GGMLRunnerContext {
@@ -140,6 +146,7 @@ private:
         int64_t rows  = 0;
     };
     std::optional<TokenTileHint> token_tile_hint_;
+    bool capacity_failure_recoverable_ = false;
 
 protected:
     typedef std::function<ggml_cgraph*()> get_graph_cb_t;
@@ -150,6 +157,9 @@ protected:
 
     ggml_context* compute_ctx = nullptr;
     std::unique_ptr<std::max_align_t[]> compute_ctx_buffer_;
+    size_t compute_ctx_buffer_bytes_ = 0;
+    // Graph size a caller reserves before compute(); zero keeps the default compute_ctx.
+    size_t compute_graph_reserve_ = 0;
     bool graph_active_ = false;
 
     std::shared_ptr<WeightAdapter> weight_adapter = nullptr;
@@ -238,9 +248,11 @@ protected:
 
     // A zero tile size builds the ordinary graph. Builders must be replayable from the
     // original inputs after a failed allocation, including after earlier cuts ran.
+    // graph_size: the new_graph_custom size a tiled build requests; compute_ctx is sized to hold it.
     sd::Tensor<float> compute_with_token_tiles(
         const std::function<ggml_cgraph*(int64_t)>& build_graph,
         const std::function<bool(int64_t)>& supports_tile,
+        const std::function<size_t(int64_t)>& graph_size,
         const std::vector<int64_t>& shape_key,
         int64_t largest_tile,
         int64_t smallest_tile,

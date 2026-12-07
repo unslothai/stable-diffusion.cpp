@@ -1212,6 +1212,27 @@ public:
         }
         return LORA_GRAPH_BASE_SIZE + lora_tensor_num * 10;
     }
+
+    size_t get_linear_graph_nodes(int slices = 1) override {
+        // Per update: LoRA about 6 nodes, low-rank LoKR about 14, LoHa (rebuilt per call) about 35.
+        size_t nodes = 0;
+        for (auto& lora_model : lora_models) {
+            int model_slices = 1;
+            size_t per_slice = 16;
+            for (const auto& [name, tensor] : lora_model->lora_tensors) {
+                if (name.find(".hada_w") != std::string::npos) {
+                    per_slice = 48;
+                }
+                if (name.find(".weight.2.") != std::string::npos) {
+                    model_slices = 3;
+                } else if (name.find(".weight.1.") != std::string::npos) {
+                    model_slices = std::max(model_slices, 2);
+                }
+            }
+            nodes += per_slice * static_cast<size_t>(std::clamp(slices, 1, model_slices));
+        }
+        return std::max<size_t>(16, nodes);
+    }
 };
 
 #endif  // __SD_MODEL_ADAPTER_LORA_HPP__

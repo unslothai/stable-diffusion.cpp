@@ -147,14 +147,20 @@ static bool ggml_ext_is_padded_1d(const ggml_tensor* x) {
            x->nb[3] == x->nb[2] * x->ne[2];
 }
 
+#ifndef SD_USE_UPSTREAM_GGML
+static bool backend_has_fused_modulate(ggml_backend_t backend) {
+    return sd_backend_is_cpu(backend) || sd_backend_is(backend, "CUDA") || sd_backend_is(backend, "ROCm") ||
+           sd_backend_is(backend, "MUSA") || sd_backend_is(backend, "Vulkan");
+}
+#endif
+
 ggml_tensor* ggml_ext_modulate(GGMLRunnerContext* runner_ctx,
                                ggml_tensor* x,
                                ggml_tensor* shift,
                                ggml_tensor* scale) {
 #ifndef SD_USE_UPSTREAM_GGML
     if (x->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 && (!shift || shift->type == GGML_TYPE_F32) &&
-        (sd_backend_is_cpu(runner_ctx->backend) || sd_backend_is(runner_ctx->backend, "CUDA") ||
-         sd_backend_is(runner_ctx->backend, "ROCm") || sd_backend_is(runner_ctx->backend, "MUSA") || sd_backend_is(runner_ctx->backend, "Vulkan"))) {
+        backend_has_fused_modulate(runner_ctx->backend)) {
         ggml_tensor* inputs[] = {x, scale, shift};
         return ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_modulate_op(), inputs, shift ? 3 : 2, nullptr);
     }
@@ -947,18 +953,14 @@ ggml_tensor* ggml_ext_attention_prepared(ggml_context* ctx,
     return kqv;
 }
 
-static GGMLAttentionKV make_tiled_kv(ggml_context* c, int64_t inner, int64_t tokens, int64_t batch) {
-    return {ggml_new_tensor_3d(c, GGML_TYPE_F16, inner, tokens, batch),
-            ggml_new_tensor_3d(c, GGML_TYPE_F16, inner, tokens, batch)};
+// Head-major [head_dim, tokens, heads, batch]: a permuted token-major view strides K/V rows over every head,
+// and Metal's flash_attn_ext_pad copies one row stride per row, reading past the buffer end.
+static GGMLAttentionKV make_tiled_kv(ggml_context* c, int64_t head_dim, int64_t heads, int64_t tokens, int64_t batch) {
+    return {ggml_new_tensor_4d(c, GGML_TYPE_F16, head_dim, tokens, heads, batch),
+            ggml_new_tensor_4d(c, GGML_TYPE_F16, head_dim, tokens, heads, batch)};
 }
 
-static GGMLAttentionKV tiled_kv_views(ggml_context* c, GGMLAttentionKV kv, int64_t head_dim, int64_t heads) {
-    auto view = [&](ggml_tensor* rows) {
-        return ggml_permute(c, ggml_reshape_4d(c, rows, head_dim, heads, rows->ne[1], rows->ne[2]), 0, 2, 1, 3);
-    };
-    return {view(kv.key), view(kv.value)};
-}
-
+// Updates are [head_dim, rows, heads, batch]; one index vector serves every head.
 static GGMLAttentionKV write_tiled_kv(ggml_context* c, GGMLAttentionKV kv, GGMLAttentionKV update, ggml_tensor* indices) {
     return {ggml_set_rows(c, kv.key, update.key, indices), ggml_set_rows(c, kv.value, update.value, indices)};
 }
@@ -987,18 +989,16 @@ bool ggml_ext_supports_tiled_flash_attention(ggml_backend_t backend,
         return false;
     }
 
-    const int64_t inner = heads * head_dim;
-    const auto storage  = make_tiled_kv(c, inner, tokens, batch);
-    const auto kv       = tiled_kv_views(c, storage, head_dim, heads);
+    const auto storage = make_tiled_kv(c, head_dim, heads, tokens, batch);
     for (int64_t rows : tile_lengths) {
         if (rows <= 0 || rows > tokens) {
             return false;
         }
         auto indices   = ggml_new_tensor_1d(c, GGML_TYPE_I32, rows);
-        auto update    = ggml_new_tensor_3d(c, GGML_TYPE_F32, inner, rows, batch);
+        auto update    = ggml_new_tensor_4d(c, GGML_TYPE_F32, head_dim, rows, heads, batch);
         auto written   = write_tiled_kv(c, storage, {update, update}, indices);
         auto q         = ggml_new_tensor_4d(c, GGML_TYPE_F32, head_dim, rows, heads, batch);
-        auto attention = attend_tiled_query(c, q, kv, 1.f);
+        auto attention = attend_tiled_query(c, q, storage, 1.f);
         if (!ggml_backend_supports_op(backend, written.key) || !ggml_backend_supports_op(backend, written.value) ||
             !ggml_backend_supports_op(backend, attention)) {
             return false;
@@ -1043,18 +1043,17 @@ void ggml_ext_flash_attention_tiled(
     };
 
     // Write projection tiles straight into the FP16 K/V that Flash Attention reads.
-    auto storage = make_tiled_kv(c, inner, tokens, batch);
+    auto storage = make_tiled_kv(c, head_dim, heads, tokens, batch);
     for_each_tile([&](const GGMLAttentionTile& tile) {
-        const auto kv        = project_kv(tile);
-        const int64_t length = tile.input->ne[1];
-        auto key             = ggml_cont(c, ggml_permute(c, kv.key, 0, 2, 1, 3));
-        key                  = ggml_reshape_3d(c, key, inner, length, batch);
-        auto value           = ggml_reshape_3d(c, ggml_ext_cont(ctx, kv.value), inner, length, batch);
-        storage = write_tiled_kv(c, storage, {ggml_ext_scale(ctx, key, kv_scale), ggml_ext_scale(ctx, value, kv_scale)}, tile.indices);
+        const auto kv = project_kv(tile);
+        // K arrives as [head_dim, rows, heads, batch]; V as [head_dim, heads, rows, batch].
+        auto key   = ggml_ext_scale(ctx, kv.key, kv_scale);
+        auto value = ggml_ext_scale(ctx, ggml_permute(c, kv.value, 0, 2, 1, 3), kv_scale);
+        storage    = write_tiled_kv(c, storage, {key, value}, tile.indices);
         ctx->expand_graph(storage.key);
         ctx->expand_graph(storage.value);
     });
-    const auto kv = tiled_kv_views(c, storage, head_dim, heads);
+    const auto kv = storage;
 
     for_each_tile([&](const GGMLAttentionTile& tile) {
         auto q      = project_query(tile);
@@ -1273,6 +1272,30 @@ ggml_tensor* ggml_ext_window_attn(GGMLRunnerContext* runner_ctx,
 }
 
 #endif
+
+bool ggml_ext_fused_rope_and_modulate(ggml_backend_t backend) {
+#ifdef SD_USE_UPSTREAM_GGML
+    (void)backend;
+    return false;
+#else
+    if (backend == nullptr || !backend_has_fused_modulate(backend)) {
+        return false;
+    }
+    const std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+        ggml_init({4 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    if (!context) {
+        return false;
+    }
+    // Same shape test as ggml_ext_rope_apply: [head_dim, heads, tokens, batch] with a partial rotation.
+    auto c                = context.get();
+    ggml_tensor* inputs[] = {ggml_new_tensor_4d(c, GGML_TYPE_F32, 128, 4, 8, 1),
+                             ggml_new_tensor_4d(c, GGML_TYPE_F32, 2, 2, 48, 8)};
+    int32_t interleaved   = 0;
+    sd_ggml_register_extensions(backend);
+    auto out = ggml_ext_op_create(c, sd_ggml_rope_op(), inputs, 2, &interleaved);
+    return out != nullptr && ggml_backend_supports_op(backend, out);
+#endif
+}
 
 ggml_tensor* ggml_ext_rope_apply(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* x,

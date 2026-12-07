@@ -28,6 +28,7 @@ namespace sd {
         int n_threads  = 1;
         bool no_return = false;
         std::function<bool()> read_outputs;
+        bool capacity_failure_recoverable = false;
     };
 
     struct ComputeResult {
