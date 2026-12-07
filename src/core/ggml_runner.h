@@ -370,6 +370,8 @@ public:
         execution_session_.set_max_backend_bytes(max_vram_bytes);
     }
 
+    size_t max_graph_vram_bytes() const { return execution_session_.max_backend_bytes(); }
+
     void set_graph_cut_layer_split_enabled(bool enabled);
 
     void set_graph_cut_layer_split_backend_vram_limits(const std::vector<size_t>& limits);
