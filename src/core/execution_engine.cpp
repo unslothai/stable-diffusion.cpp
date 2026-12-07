@@ -613,6 +613,14 @@ namespace sd {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return false;
             }
+            if (manager != nullptr && sd_backend_is_cpu(session_.backend_)) {
+                size_t host_compute_bytes = 0;
+                for (const auto& size : full_measurement.buffers) {
+                    const size_t reusable = session_.workspace_.bytes(size.backend);
+                    host_compute_bytes    = add_bytes(host_compute_bytes, size.bytes > reusable ? size.bytes - reusable : 0);
+                }
+                manager->prepare_host_compute(host_compute_bytes, params);
+            }
             if (can_segment && layer_split) {
                 // Layer split keeps the whole-graph run wherever it can work: segment only when the full graph
                 // does not fit even after the reclamation its own capacity check would do. No planning headroom,

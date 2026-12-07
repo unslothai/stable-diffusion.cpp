@@ -1473,7 +1473,13 @@ jobs:
           if [ "$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || true)" = "true" ]; then
             gh release delete "$TAG" --repo "$REPO" --yes
           fi
-          gh release create "$TAG" --repo "$REPO" --draft \
+          # A draft's tag is created at publish time from target_commitish (default: master as it is then).
+          # With pins the built commit is a local merge GitHub lacks, so only pin-free builds can target it.
+          TARGET_ARGS=()
+          if [ -z "$PINS" ]; then
+            TARGET_ARGS=(--target "$COMMIT")
+          fi
+          gh release create "$TAG" --repo "$REPO" --draft "${TARGET_ARGS[@]}" \
             --title "stable-diffusion.cpp prebuilt $TAG" \
             --notes "$NOTES" \
             dist/*
