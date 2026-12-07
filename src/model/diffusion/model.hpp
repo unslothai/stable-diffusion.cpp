@@ -241,12 +241,17 @@ protected:
 
     // Under a --max-vram cap (set by hand or by auto-fit), a new entry is stored only when the planner's own
     // capacity check still fits with it: this runner's weights, every runtime buffer resident on the device
-    // (the measured compute workspace and the entries already stored), the new entry twice (the storing graph
-    // keeps it as an output while the session copies it) and the planner's 128 MiB headroom.
+    // (the measured compute workspace and the entries already stored), the new entry four times (the storing
+    // graph keeps it live as an output, measured at about 2.6x on a FLUX.3 edit, while the session copies it)
+    // and the planner's 128 MiB headroom. Memory released but not yet reported free is not counted.
     bool text_branch_cache_fits_budget(size_t store_bytes) {
         const size_t cap = max_graph_vram_bytes();
         if (cap == 0) {
             return true;
+        }
+        // A session that cannot segment (layer split, segmentation off) has no fallback for a larger store graph.
+        if (!can_segment_graph()) {
+            return false;
         }
         // The first graph of a run has no measured workspace to charge yet: store from the next graph on.
         if (reusable_compute_buffer_bytes() == 0) {
@@ -268,9 +273,10 @@ protected:
         request.compute_backend = runtime_backend;
         // Owner 0 charges this runner's own resident workspace and stored entries with every other runtime.
         request.owner_id                 = 0;
-        request.pending_allocation_bytes = store_bytes > (SIZE_MAX - planning_headroom) / 2 ? SIZE_MAX : 2 * store_bytes + planning_headroom;
+        request.pending_allocation_bytes = store_bytes > (SIZE_MAX - planning_headroom) / 4 ? SIZE_MAX : 4 * store_bytes + planning_headroom;
         request.max_backend_bytes        = cap;
-        return manager->inspect_compute_backend_capacity(request, params).fits();
+        const auto capacity              = manager->inspect_compute_backend_capacity(request, params);
+        return capacity.fits() && capacity.release_credit_bytes == 0;
     }
 
     // ``extra``: every input the branch reads besides ``context``.
