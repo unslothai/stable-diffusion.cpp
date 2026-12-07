@@ -272,7 +272,7 @@ ggml_tensor* ggml_ext_lokr_weight_diff(GGMLRunnerContext* runner_ctx,
                                        int w2_stored_n_dims) {
     // kron(w1 unsqueezed over w2's kernel dims, w2) = kron([1, uq, up], [K, vq, vp]) in ggml order, the layout
     // of a linear, Conv1d or Conv2d weight. ggml_n_dims drops singleton dims (one output channel, vq == 1), so
-    // the kernel split must fit the model's in and out dims and the stored factor layout; refused if ambiguous.
+    // the kernel split must fit the model's in dim, its out extent and the stored factor layout; refused if ambiguous.
     GGML_ASSERT(model_weight != nullptr && ggml_n_dims(w1) <= 2);
     auto ctx          = runner_ctx->ggml_ctx;
     const int64_t uq  = w1->ne[0];
@@ -317,11 +317,12 @@ ggml_tensor* ggml_ext_lokr_weight_diff(GGMLRunnerContext* runner_ctx,
         for (int d = c + 1; d < 4; d++) {
             out *= model_weight->ne[d];
         }
-        if (in % uq != 0 || out % up != 0) {
+        if (in % uq != 0 || nw2 % (cK * (in / uq)) != 0) {
             continue;
         }
-        int64_t cvq = in / uq, cvp = out / up;
-        if (cK * cvq * cvp != nw2 || !layout_fits(c, cK, cvq)) {
+        // up * vp may be a slice of out: fused weights (q/k/v parts .1, .2) and padded outputs
+        int64_t cvq = in / uq, cvp = nw2 / (cK * cvq);
+        if (up * cvp > out || !layout_fits(c, cK, cvq)) {
             continue;
         }
         if (kd >= 0 && uq > 1 && (cK != K || cvq != vq)) {
