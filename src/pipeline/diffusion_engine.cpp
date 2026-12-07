@@ -3241,6 +3241,23 @@ static bool sd_vae_tile_sizes(VAE& vae,
     return last_w <= 0 || !tiling_params.enabled || tile_size_w < last_w || tile_size_h < last_h;
 }
 
+struct HostReleaseOnPressureScope {
+    ModelManager* manager;
+    HostReleaseOnPressureScope(ModelManager* manager, const std::set<ModelComponent>& components, const char* phase)
+        : manager(manager) {
+        if (manager != nullptr) {
+            manager->set_host_release_on_pressure(components, phase);
+        }
+    }
+    ~HostReleaseOnPressureScope() {
+        if (manager != nullptr) {
+            manager->set_host_release_on_pressure({}, nullptr);
+        }
+    }
+    HostReleaseOnPressureScope(const HostReleaseOnPressureScope&)            = delete;
+    HostReleaseOnPressureScope& operator=(const HostReleaseOnPressureScope&) = delete;
+};
+
 struct VAERetryTileLimitGuard {
     VAE& vae;
     ~VAERetryTileLimitGuard() {
@@ -3306,6 +3323,12 @@ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float
     const bool prefer_temporal_tiling = decode_video && latents.dim() == 5 && latents.shape()[2] > 1 &&
                                         first_stage_model->can_temporal_tile_decode();
     VAERetryTileLimitGuard limit_guard{*first_stage_model};
+    // The denoiser is idle during decode: if the VAE weights plus the decode graph's measured compute
+    // buffer would not fit in host RAM beside it, its CPU-resident weights are released first and
+    // reload on the next denoise. Never released when it fits.
+    HostReleaseOnPressureScope host_release{host_weight_release_enabled() ? model_manager.get() : nullptr,
+                                            {ModelComponent::Diffusion, ModelComponent::HighNoiseDiffusion},
+                                            "VAE decoding"};
     for (int last_w = 0, last_h = 0;;) {
         int tile_size_w;
         int tile_size_h;

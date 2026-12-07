@@ -200,6 +200,9 @@ public:
     size_t pending_host_params_bytes(const std::set<ModelComponent>& components) const;
     // Frees idle CPU-resident weights of these components; they reload from their files on next use.
     size_t release_host_params(const std::set<ModelComponent>& components);
+    // While set, a CPU graph whose weights to load plus measured compute buffer would not fit in
+    // available host RAM first releases these components (release_host_params). Empty clears it.
+    void set_host_release_on_pressure(const std::set<ModelComponent>& components, const char* phase);
 
     void prepare_file_io() { model_loader_.process_model_files(enable_mmap_, writable_mmap_); }
     bool load_float_tensor(const std::string& name, std::vector<float>& data) {
@@ -325,6 +328,11 @@ public:
     bool activate_prefetched_params(uintptr_t owner_id,
                                     const std::vector<ggml_tensor*>& tensors) override;
     void clear_prefetched_params(uintptr_t owner_id) override;
+    void prepare_host_compute(size_t compute_bytes, const std::vector<ggml_tensor*>& required_params) override;
+
+private:
+    std::set<ModelComponent> host_release_on_pressure_;
+    const char* host_release_phase_ = nullptr;
 };
 
 #endif  // __MODEL_MANAGER_H__

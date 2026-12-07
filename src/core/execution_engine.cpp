@@ -535,6 +535,14 @@ namespace sd {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return false;
             }
+            if (manager != nullptr && sd_backend_is_cpu(session_.backend_)) {
+                size_t host_compute_bytes = 0;
+                for (const auto& size : full_measurement.buffers) {
+                    const size_t reusable = session_.workspace_.bytes(size.backend);
+                    host_compute_bytes    = add_bytes(host_compute_bytes, size.bytes > reusable ? size.bytes - reusable : 0);
+                }
+                manager->prepare_host_compute(host_compute_bytes, params);
+            }
             if (can_segment) {
                 // Planning headroom absorbs allocation estimate drift; execution keeps the normal limits.
                 constexpr size_t planning_headroom = 128ULL * 1024ULL * 1024ULL;
