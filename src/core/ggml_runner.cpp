@@ -385,6 +385,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         task.no_return       = no_return;
         task.read_outputs    = read_outputs;
         task.capacity_failure_recoverable = capacity_failure_recoverable_;
+        task.smaller_graph_fallback       = smaller_graph_fallback_;
         auto result          = execution_engine_->execute(execution_session_, task);
         last_compute_status_ = result.status;
         success              = result.status == GGML_STATUS_SUCCESS;

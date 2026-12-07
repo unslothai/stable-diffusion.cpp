@@ -29,6 +29,9 @@ namespace sd {
         bool no_return = false;
         std::function<bool()> read_outputs;
         bool capacity_failure_recoverable = false;
+        // The caller retries with a smaller graph after GGML_STATUS_ALLOC_FAILED (for example without a prefix
+        // cache). A layer-split session then fails fast rather than segmenting, as the whole-graph run would.
+        bool smaller_graph_fallback = false;
     };
 
     struct ComputeResult {
@@ -54,6 +57,7 @@ namespace sd {
         ggml_graph_cut::PlanCache plan_cache_;
         std::unordered_map<const ggml_tensor*, ggml_backend_t> weight_assignments_;
         std::unordered_map<const ggml_tensor*, ggml_backend_t> node_assignments_;
+        std::vector<ggml_backend_t> segment_backends_;
         bool primary_notice_logged_ = false;
         std::map<ggml_backend_t, size_t> logged_compute_bytes_;
         size_t logged_segment_count_ = 0;

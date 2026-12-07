@@ -611,6 +611,12 @@ namespace Qwen {
                     ggml_build_forward_expand(graph, out);
                     return graph;
                 };
+                // A prefix-cache graph that does not fit is retried without the cache (below).
+                struct FallbackScope {
+                    bool& flag;
+                    ~FallbackScope() { flag = false; }
+                } fallback_scope{smaller_graph_fallback_};
+                smaller_graph_fallback_ = active_cache.mode != QwenImage21PrefixCache::Mode::NONE;
                 return restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, false), x.dim());
             };
             auto result = run(cache);

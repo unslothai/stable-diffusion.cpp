@@ -20,6 +20,8 @@ namespace sd {
         std::vector<size_t> first_segment_by_backend;
         std::vector<size_t> last_segment_by_backend;
         std::unordered_map<const ggml_tensor*, ggml_backend_t> node_assignments;
+        // Device that runs each plan segment (a node shared by several segments keeps the first one's device).
+        std::vector<ggml_backend_t> backend_by_segment;
         size_t segment_count          = 0;
         bool has_new_param_assignment = false;
     };
@@ -34,7 +36,8 @@ namespace sd {
                                          size_t primary_backend_vram_limit,
                                          std::unordered_map<const ggml_tensor*, ggml_backend_t>& param_assignments,
                                          const std::function<ggml_tensor*(ggml_tensor*)>& canonical_param_tensor,
-                                         GraphCutLayerSplitAssignment* assignment_out);
+                                         GraphCutLayerSplitAssignment* assignment_out,
+                                         bool can_stream = false);
     void log_graph_cut_layer_split_assignment(const char* desc,
                                               const std::vector<ggml_backend_t>& split_backends,
                                               const GraphCutLayerSplitAssignment& assignment);

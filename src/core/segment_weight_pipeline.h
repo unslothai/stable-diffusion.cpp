@@ -26,6 +26,8 @@ namespace sd {
         ggml_backend_t compute_backend_ = nullptr;
         uintptr_t owner_id_             = 0;
         std::vector<std::vector<ggml_tensor*>> segment_params_;
+        // Device of each segment under layer split; empty = every segment runs on compute_backend_.
+        std::vector<ggml_backend_t> segment_backends_;
         std::vector<ggml_tensor*> queued_params_;
         std::vector<ggml_tensor*> pinned_params_;
         size_t queued_segment_ = SIZE_MAX;
@@ -45,7 +47,8 @@ namespace sd {
             ggml_cgraph* graph,
             const ggml_graph_cut::Plan& plan,
             const std::unordered_set<const ggml_tensor*>& params,
-            bool enabled = true);
+            bool enabled                                 = true,
+            std::vector<ggml_backend_t> segment_backends = {});
         ~SegmentWeightPipeline();
 
         const std::vector<ggml_tensor*>& params(size_t index) const { return segment_params_[index]; }
@@ -53,9 +56,10 @@ namespace sd {
                                      const std::vector<DeviceMemoryRequest>& requests);
         bool segment_start(size_t segment_index, const std::function<bool()>& ensure_capacity);
         void segment_end();
-        // Prefetch is best effort; segment_start falls back to synchronous loading.
+        // Prefetch is best effort; segment_start falls back to synchronous loading. The request for the next
+        // segment's device is picked from requests (the first one when no request names that device).
         void enqueue_next(size_t segment_index,
-                          const DeviceMemoryRequest& request);
+                          const std::vector<DeviceMemoryRequest>& requests);
         void submit_next();
     };
 }

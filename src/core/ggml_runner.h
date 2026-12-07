@@ -165,6 +165,8 @@ protected:
     std::shared_ptr<WeightAdapter> weight_adapter = nullptr;
     std::weak_ptr<DeviceResidencyManager> residency_manager;
     bool params_tensor_set_dirty_ = true;
+    // Set by a model while it computes a graph it would retry smaller on an allocation failure.
+    bool smaller_graph_fallback_ = false;
 
     std::vector<float> one_vec = {1.f};
     ggml_tensor* one_tensor    = nullptr;
