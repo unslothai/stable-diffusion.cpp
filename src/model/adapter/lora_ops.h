@@ -29,6 +29,16 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
                                    ggml_tensor* w2b,  // Inner B (Low rank part 2)
                                    bool is_conv,
                                    WeightAdapter::ForwardParams::conv2d_params_t conv_params,
-                                   float scale);
+                                   float scale,
+                                   const ggml_tensor* model_weight);  // conv: 4D [kw, kh, in, out], gives the kernel size
+
+// LoKR kron(w1, w2) in model_weight's layout, for the immediate merge. w2_stored_ne / w2_stored_n_dims: the
+// stored w2 (or w2b) shape and its file rank (0 if unknown). nullptr if no single layout fits.
+ggml_tensor* ggml_ext_lokr_weight_diff(GGMLRunnerContext* runner_ctx,
+                                       ggml_tensor* w1,
+                                       ggml_tensor* w2,
+                                       const ggml_tensor* model_weight,
+                                       const int64_t* w2_stored_ne,
+                                       int w2_stored_n_dims);
 
 #endif  // __SD_MODEL_ADAPTER_LORA_OPS_H__

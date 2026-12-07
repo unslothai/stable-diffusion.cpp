@@ -21,6 +21,7 @@ struct LoraModel : public GGMLRunner {
     float multiplier     = 1.0f;
     float metadata_alpha = -1.f;
     std::unordered_map<std::string, ggml_tensor*> lora_tensors;
+    std::unordered_map<std::string, int> lora_tensor_n_dims;  // rank in the file; GGUF keeps only ggml_n_dims
     std::map<ggml_tensor*, ggml_tensor*> original_tensor_to_final_tensor;
     std::set<std::string> applied_lora_tensors;
     std::set<std::string> swapped_lora_up_tensors;
@@ -101,7 +102,8 @@ struct LoraModel : public GGMLRunner {
                 continue;
             const bool scalar  = source.nelements() == 1 && (ends_with(name, ".alpha") || ends_with(name, ".scale"));
             auto* tensor       = ggml_new_tensor(params_ctx, scalar ? GGML_TYPE_F32 : source.type, source.n_dims, source.ne);
-            lora_tensors[name] = tensor;
+            lora_tensors[name]       = tensor;
+            lora_tensor_n_dims[name] = source.n_dims;
             if (scalar) {
                 tensor->data  = &scalar_values[tensor];
                 scalars[name] = tensor;
@@ -143,6 +145,7 @@ struct LoraModel : public GGMLRunner {
         free_params_ctx();
         alloc_params_ctx();
         lora_tensors.clear();
+        lora_tensor_n_dims.clear();
         scalar_values.clear();
         original_tensor_to_final_tensor.clear();
         applied_lora_tensors.clear();
@@ -452,7 +455,7 @@ struct LoraModel : public GGMLRunner {
         return updown;
     }
 
-    ggml_tensor* get_lokr_weight_diff(const std::string& model_tensor_name, GGMLRunnerContext* runner_ctx) {
+    ggml_tensor* get_lokr_weight_diff(const std::string& model_tensor_name, GGMLRunnerContext* runner_ctx, ggml_tensor* model_tensor) {
         auto ctx            = runner_ctx->ggml_ctx;
         ggml_tensor* updown = nullptr;
         int index           = 0;
@@ -489,6 +492,8 @@ struct LoraModel : public GGMLRunner {
             }
 
             int64_t rank = 1;
+            std::string w2_stored_name = lokr_w2 ? lokr_w2_name : lokr_w2_b_name;
+            int64_t w2_stored_ne[4]    = {1, 1, 1, 1};
             if (lokr_w1 == nullptr) {
                 iter = lora_tensors.find(lokr_w1_a_name);
                 if (iter != lora_tensors.end()) {
@@ -504,7 +509,7 @@ struct LoraModel : public GGMLRunner {
                     break;
                 }
 
-                rank = lokr_w1_b->ne[ggml_n_dims(lokr_w1_b) - 1];
+                rank = lokr_w1_a->ne[0];  // w1a is [up, rank]; ggml_n_dims(w1b) drops rank 1
 
                 lokr_w1 = ggml_ext_merge_lora(runner_ctx, lokr_w1_b, lokr_w1_a);
             }
@@ -524,9 +529,12 @@ struct LoraModel : public GGMLRunner {
                     break;
                 }
 
-                rank = lokr_w2_b->ne[ggml_n_dims(lokr_w2_b) - 1];
+                rank = lokr_w2_a->ne[0];  // w2a is [vp, rank]; ggml_n_dims(w2b) drops rank 1
+                std::copy(lokr_w2_b->ne, lokr_w2_b->ne + 4, w2_stored_ne);
 
-                lokr_w2 = ggml_ext_merge_lora(runner_ctx, lokr_w2_b, lokr_w2_a);
+                // ggml_ext_merge_lora needs an even ggml_n_dims, which a Conv1d or rank-1 w2b lacks
+                lokr_w2_b = ggml_reshape_2d(ctx, lokr_w2_b, ggml_nelements(lokr_w2_b) / rank, rank);
+                lokr_w2   = ggml_ext_merge_lora(runner_ctx, lokr_w2_b, lokr_w2_a);
             }
 
             if (!lokr_w1_a) {
@@ -551,17 +559,31 @@ struct LoraModel : public GGMLRunner {
                 applied_lora_tensors.insert(alpha_name);
             }
 
-            if (rank == 1) {
+            if (lokr_w1_a == nullptr && lokr_w2_a == nullptr) {  // both factors dense: no rank, scale 1
                 scale_value = 1.0f;
             }
 
             scale_value *= multiplier;
 
-            if (ggml_n_dims(lokr_w2) > 2 && ggml_n_dims(lokr_w1) <= 2) {
-                // conv: kron(w1[:, :, None, None], w2), blocks on the channel dims
-                lokr_w1 = ggml_reshape_4d(ctx, lokr_w1, 1, 1, lokr_w1->ne[0], lokr_w1->ne[1]);
+            if (lokr_w2_a == nullptr) {
+                std::copy(lokr_w2->ne, lokr_w2->ne + 4, w2_stored_ne);
             }
-            auto curr_updown = ggml_ext_kronecker(runner_ctx, lokr_w1, lokr_w2);
+            // a GGUF rank can drop trailing 1s, so only a 4D one is certain there
+            int w2_n_dims = 0;
+            auto nd_iter  = lora_tensor_n_dims.find(w2_stored_name);
+            if (nd_iter != lora_tensor_n_dims.end() && (nd_iter->second == 4 || !ends_with(file_path, ".gguf"))) {
+                w2_n_dims = nd_iter->second;
+            }
+            auto curr_updown = ggml_ext_lokr_weight_diff(runner_ctx, lokr_w1, lokr_w2, model_tensor, w2_stored_ne, w2_n_dims);
+            if (curr_updown == nullptr) {
+                LOG_WARN("skip LoKR |%s|: its factor shapes fit the model weight in no single layout", key.c_str());
+                for (const auto& name : applied_lora_tensors) {
+                    if (starts_with(name, "lora." + model_tensor_name + ".")) {
+                        skipped_incompatible_lora_tensors.insert(name);
+                    }
+                }
+                return nullptr;
+            }
             curr_updown      = ggml_ext_scale(runner_ctx, curr_updown, scale_value, true);
 
             if (updown == nullptr) {
@@ -594,7 +616,7 @@ struct LoraModel : public GGMLRunner {
         }
         // lokr
         if (diff == nullptr && with_lora_and_lokr) {
-            diff = get_lokr_weight_diff(model_tensor_name, runner_ctx);
+            diff = get_lokr_weight_diff(model_tensor_name, runner_ctx, model_tensor);
         }
         if (diff != nullptr) {
             if (ggml_nelements(diff) < ggml_nelements(model_tensor)) {
@@ -705,11 +727,11 @@ struct LoraModel : public GGMLRunner {
                 }
 
                 int rank = 1;
-                if (lokr_w1_b) {
-                    rank = (int)lokr_w1_b->ne[ggml_n_dims(lokr_w1_b) - 1];
+                if (lokr_w1_a) {
+                    rank = (int)lokr_w1_a->ne[0];  // w1a is [up, rank]; ggml_n_dims(w1b) drops rank 1
                 }
-                if (lokr_w2_b) {
-                    rank = (int)lokr_w2_b->ne[ggml_n_dims(lokr_w2_b) - 1];
+                if (lokr_w2_a) {
+                    rank = (int)lokr_w2_a->ne[0];
                 }
 
                 float scale_value = 1.0f;
@@ -719,12 +741,12 @@ struct LoraModel : public GGMLRunner {
                     scale_value = alpha / rank;
                 }
 
-                if (rank == 1) {
+                if (lokr_w1_a == nullptr && lokr_w2_a == nullptr) {  // both factors dense: no rank, scale 1
                     scale_value = 1.0f;
                 }
                 scale_value *= multiplier;
 
-                auto curr_out_diff = ggml_ext_lokr_forward(runner_ctx, x, lokr_w1, lokr_w1_a, lokr_w1_b, lokr_w2, lokr_w2_a, lokr_w2_b, is_conv2d, forward_params.conv2d, scale_value);
+                auto curr_out_diff = ggml_ext_lokr_forward(runner_ctx, x, lokr_w1, lokr_w1_a, lokr_w1_b, lokr_w2, lokr_w2_a, lokr_w2_b, is_conv2d, forward_params.conv2d, scale_value, model_weight);
                 if (out_diff == nullptr) {
                     out_diff = curr_out_diff;
                 } else {
