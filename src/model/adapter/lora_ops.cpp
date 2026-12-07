@@ -1,6 +1,5 @@
 #include "model/adapter/lora_ops.h"
 
-#include <algorithm>
 #include <cmath>
 
 #include "core/ggml_extend.h"
@@ -168,22 +167,11 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
         // 1. Reshape input: [W, H, vq*uq, batch] -> [W, H, vq, uq * batch]
         ggml_tensor* h_split = ggml_reshape_4d(ctx, h, h->ne[0], h->ne[1], vq, uq * batch);
 
-        // ggml_n_dims drops trailing singleton dims, so the kernel size comes from the model weight
-        int64_t kw = 1, kh = 1;
-        if (model_weight != nullptr) {
-            if (model_weight->ne[2] == q_actual) {  // [kw, kh, in, out]; a 2D [in, out] weight is 1x1
-                kw = model_weight->ne[0];
-                kh = model_weight->ne[1];
-            }
-        } else if (w2 != nullptr) {
-            if (w2->ne[2] == vq) {
-                kw = w2->ne[0];
-                kh = w2->ne[1];
-            }
-        } else {
-            int64_t kk = ggml_nelements(w2b) / ((int64_t)vq * w2a->ne[0]);
-            kw = kh = (int64_t)std::lround(std::sqrt((double)kk));
-        }
+        // ggml_n_dims drops trailing singleton dims, so the kernel size comes from the 4D [kw, kh, in, out]
+        // model weight (every OP_CONV2D caller passes one)
+        GGML_ASSERT(model_weight != nullptr && model_weight->ne[2] == q_actual && "LoKR conv needs the 4D model weight");
+        const int64_t kw = model_weight->ne[0];
+        const int64_t kh = model_weight->ne[1];
         // conv factor -> [kw, kh, vq, n] from 4D, flat 2D [vq*kh*kw, n] or [1, 1, vq*kh*kw, n] storage
         auto as_conv_kernel = [&](ggml_tensor* t) -> ggml_tensor* {
             if (t->ne[0] == kw && t->ne[1] == kh && t->ne[2] == vq) {
@@ -279,50 +267,80 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
 ggml_tensor* ggml_ext_lokr_weight_diff(GGMLRunnerContext* runner_ctx,
                                        ggml_tensor* w1,
                                        ggml_tensor* w2,
-                                       const ggml_tensor* model_weight) {
-    auto ctx = runner_ctx->ggml_ctx;
+                                       const ggml_tensor* model_weight,
+                                       const int64_t* w2_stored_ne,
+                                       int w2_stored_n_dims) {
     // kron(w1 unsqueezed over w2's kernel dims, w2) = kron([1, uq, up], [K, vq, vp]) in ggml order, the layout
-    // of a linear, Conv1d or Conv2d weight. K comes from the model weight: ggml_n_dims(w2) drops singleton dims.
-    if (model_weight != nullptr && ggml_n_dims(w1) <= 2) {
-        const int64_t uq  = w1->ne[0];
-        const int64_t up  = w1->ne[1];
-        const int64_t nw2 = ggml_nelements(w2);
-        int nd            = std::max(2, ggml_n_dims(model_weight));
-        int natural       = std::min(nd - 2, 2);
-        int order[3]      = {natural, natural == 0 ? 1 : 0, natural == 2 ? 1 : 2};
-        // A single output channel also hides a kernel dim, so first take only the split w2 is laid out as
-        // (flat [K*vq, vp] or [k..., vq, vp]), then any split the element counts allow.
-        for (bool need_layout : {true, false}) {
-            for (int kd : order) {
-                int64_t in = model_weight->ne[kd];
-                int64_t K  = 1;
-                for (int d = 0; d < kd; d++) {
-                    K *= model_weight->ne[d];
-                }
-                if (in % uq != 0 || nw2 % (K * (in / uq)) != 0) {
-                    continue;
-                }
-                int64_t vq = in / uq;
-                int64_t vp = nw2 / (K * vq);
-                int64_t k2 = 1;
-                for (int d = 0; d < kd; d++) {
-                    k2 *= w2->ne[d];
-                }
-                bool flat = w2->ne[0] == K * vq && w2->ne[1] == vp;
-                if (need_layout && !flat && !(k2 == K && w2->ne[kd] == vq && w2->ne[kd + 1] == vp)) {
-                    continue;
-                }
-                if (kd == 0 && flat) {
-                    return ggml_ext_kronecker(runner_ctx, w1, w2);  // linear: [uq, up] x [vq, vp]
-                }
-                return ggml_ext_kronecker(runner_ctx,
-                                          ggml_reshape_4d(ctx, w1, 1, uq, up, 1),
-                                          ggml_reshape_4d(ctx, w2, K, vq, vp, 1));
+    // of a linear, Conv1d or Conv2d weight. ggml_n_dims drops singleton dims (one output channel, vq == 1), so
+    // the kernel split must fit the model's in and out dims and the stored factor layout; refused if ambiguous.
+    GGML_ASSERT(model_weight != nullptr && ggml_n_dims(w1) <= 2);
+    auto ctx          = runner_ctx->ggml_ctx;
+    const int64_t uq  = w1->ne[0];
+    const int64_t up  = w1->ne[1];
+    const int64_t nw2 = ggml_nelements(w2);
+    const int64_t* s  = w2_stored_ne;
+    const int nd      = w2_stored_n_dims;  // 0: unknown
+
+    auto layout_fits = [&](int kd, int64_t K, int64_t vq) {
+        // flat [n, vq*K] (torch), only for a 2D or unknown rank
+        if ((nd == 0 || nd == 2) && s[0] == K * vq && s[2] == 1 && s[3] == 1) {
+            return true;
+        }
+        // torch [n, vq*K, 1, 1]
+        if ((nd == 0 || nd == 4) && kd == 2 && s[0] == 1 && s[1] == 1 && s[2] == K * vq) {
+            return true;
+        }
+        // torch [n, vq, k...] with the model's kernel dims
+        if (nd != 0 && nd != kd + 2) {
+            return false;
+        }
+        for (int d = 0; d < kd; d++) {
+            if (s[d] != model_weight->ne[d]) {
+                return false;
             }
         }
+        for (int d = kd + 2; d < 4; d++) {
+            if (s[d] != 1) {
+                return false;
+            }
+        }
+        return s[kd] == vq;
+    };
+
+    int64_t K = 0, vq = 0, vp = 0;
+    int kd = -1;
+    for (int c = 0; c <= 2; c++) {
+        int64_t cK = 1, out = 1, in = model_weight->ne[c];
+        for (int d = 0; d < c; d++) {
+            cK *= model_weight->ne[d];
+        }
+        for (int d = c + 1; d < 4; d++) {
+            out *= model_weight->ne[d];
+        }
+        if (in % uq != 0 || out % up != 0) {
+            continue;
+        }
+        int64_t cvq = in / uq, cvp = out / up;
+        if (cK * cvq * cvp != nw2 || !layout_fits(c, cK, cvq)) {
+            continue;
+        }
+        if (kd >= 0 && uq > 1 && (cK != K || cvq != vq)) {
+            return nullptr;  // two kernel splits fit with different layouts
+        }
+        if (kd < 0) {
+            kd = c, K = cK, vq = cvq, vp = cvp;
+        }
     }
-    if (ggml_n_dims(w2) > 2 && ggml_n_dims(w1) <= 2) {
-        w1 = ggml_reshape_4d(ctx, w1, 1, 1, w1->ne[0], w1->ne[1]);
+    if (kd < 0) {
+        return nullptr;
     }
-    return ggml_ext_kronecker(runner_ctx, w1, w2);
+    if (kd == 0) {
+        if (w2->ne[0] != vq || w2->ne[1] != vp) {
+            w2 = ggml_reshape_2d(ctx, w2, vq, vp);
+        }
+        return ggml_ext_kronecker(runner_ctx, w1, w2);  // linear: [uq, up] x [vq, vp]
+    }
+    return ggml_ext_kronecker(runner_ctx,
+                              ggml_reshape_4d(ctx, w1, 1, uq, up, 1),
+                              ggml_reshape_4d(ctx, w2, K, vq, vp, 1));
 }
