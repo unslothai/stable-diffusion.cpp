@@ -53,9 +53,9 @@ namespace sd {
         return r;
     }
 
-    // Contiguous ranges sized in proportion to `shares` with no capacity limit: the layout for weights that do not fit
-    // the devices and are streamed per segment. A device with no share takes no segment (the first device keeps any
-    // weightless segments ahead of the first weights).
+    // Contiguous ranges sized in proportion to `shares` (device budgets): the layout for weights that do not fit the
+    // devices and are streamed per segment. Each segment must fit its device's budget on its own. A device with no
+    // share takes no segment (the first device keeps any weightless segments ahead of the first weights).
     inline LayerSplitRangesResult plan_layer_split_ranges_streamed(const std::vector<int64_t>& segment_bytes,
                                                                    const std::vector<int64_t>& shares) {
         LayerSplitRangesResult r;
@@ -85,6 +85,16 @@ namespace sd {
             if (bytes > 0) {
                 while (dev + 1 < shares.size() && consumed + bytes * 0.5 > boundary[dev]) {
                     dev++;
+                }
+                // A segment whose weights alone exceed a device's budget can only run on a later device.
+                while (dev + 1 < shares.size() && bytes > shares[dev]) {
+                    dev++;
+                }
+                if (bytes > shares[dev]) {
+                    r.failed_segment = s;
+                    r.failed_device  = dev;
+                    r.failed_need    = bytes;
+                    return r;
                 }
             }
             consumed += (double)(bytes > 0 ? bytes : 0);

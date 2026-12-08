@@ -247,7 +247,7 @@ namespace sd {
                           ranges.failed_segment,
                           ranges.failed_need / (1024.0 * 1024.0),
                           layer_split_backend_device_display_name(split_backends[ranges.failed_device]).c_str(),
-                          backend_capacities[ranges.failed_device] / (1024.0 * 1024.0));
+                          (streamed ? backend_bounds : backend_capacities)[ranges.failed_device] / (1024.0 * 1024.0));
                 return false;
             }
             for (size_t i = 0; i < split_backends.size(); i++) {
