@@ -1,11 +1,7 @@
 ggml-alloc: plan a graph afresh when a tensor's output flag differs from the planned graph.
-- ggml_gallocr_alloc_graph reuses the previous plan whenever the node and leaf counts match and every tensor
-  still fits. Output flags were not compared, so a graph that marks a tensor as an output, where the planned
-  graph did not, kept offsets that free that tensor after its last reader and let later nodes overwrite it.
-- sd.cpp hit this with runner cache entries (the FLUX.3 txt / image_cond stream cache): a storing graph with the
-  same nodes as the graph before it captured overwritten data.
-- tensor_alloc records whether the tensor was an output when planned; a mismatch makes the allocation re-plan.
-  Graphs whose output flags do not change keep the old fast path.
+- ggml_gallocr_alloc_graph reused a plan whenever node / leaf counts matched and every tensor fit, ignoring output
+  flags, so a graph newly flagging a tensor as an output (sd.cpp's FLUX.3 stream cache store) kept offsets that
+  let later nodes overwrite it.
 diff --git a/src/ggml-alloc.c b/src/ggml-alloc.c
 index 5b463ed..64b308a 100644
 --- a/src/ggml-alloc.c
@@ -14,7 +10,7 @@ index 5b463ed..64b308a 100644
      struct buffer_address addr;
      size_t size_max; // 0 = pre-allocated, unused, or view
      bool skipped;
-+    bool output; // planned with GGML_TENSOR_FLAG_OUTPUT: kept live to the end of the graph
++    bool output;
  };
  
  struct leaf_alloc {
@@ -46,7 +42,7 @@ index 5b463ed..64b308a 100644
      if (skipped) {
          return true;
      }
-+    // A tensor that is an output now but was not when the graph was planned may share memory with later nodes.
++    // false = re-plan: a tensor newly flagged as an output may share memory with later nodes in the old plan.
 +    if (((node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) != talloc->output) {
 +        return false;
 +    }
