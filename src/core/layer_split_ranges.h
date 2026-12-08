@@ -83,7 +83,8 @@ namespace sd {
         for (size_t s = 0; s < segment_bytes.size(); s++) {
             const int64_t bytes = segment_bytes[s];
             if (bytes > 0) {
-                while (dev + 1 < shares.size() && consumed + bytes * 0.5 > boundary[dev]) {
+                // Cross a range boundary only onto a device whose budget holds this segment's weights.
+                while (dev + 1 < shares.size() && consumed + bytes * 0.5 > boundary[dev] && bytes <= shares[dev + 1]) {
                     dev++;
                 }
                 // A segment whose weights alone exceed a device's budget can only run on a later device.
