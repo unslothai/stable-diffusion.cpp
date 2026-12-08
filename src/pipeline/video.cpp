@@ -2002,6 +2002,9 @@ namespace sd::pipeline {
             LOG_VERBOSE("sample(high noise) %dx%dx%d", W, H, T);
 
             int64_t sampling_start = ggml_time_ms();
+            // Wan2.2 A14B: the idle low-noise expert (resident from an earlier request) is released only if
+            // the high-noise expert would not fit beside it.
+            HostReleaseOnPressureScope host_release{sd->host_release_manager(), {ModelComponent::Diffusion}, "high-noise sampling"};
             std::vector<float> high_noise_sigmas(plan.sigmas.begin(), plan.sigmas.begin() + plan.high_noise_sample_steps + 1);
             plan.sigmas = std::vector<float>(plan.sigmas.begin() + plan.high_noise_sample_steps, plan.sigmas.end());
 
@@ -2047,6 +2050,12 @@ namespace sd::pipeline {
             return false;
         }
         LOG_VERBOSE("sample %dx%dx%d", W, H, T);
+        // At the expert switch the high-noise expert's weights are released only if the low-noise expert
+        // would not fit beside them; they reload on the next request.
+        std::optional<HostReleaseOnPressureScope> host_release;
+        if (sd->high_noise_diffusion_model) {
+            host_release.emplace(sd->host_release_manager(), std::set<ModelComponent>{ModelComponent::HighNoiseDiffusion}, "low-noise sampling");
+        }
         int64_t sampling_start         = ggml_time_ms();
         sd::Tensor<float> final_latent = sd->sample(sd->diffusion_model,
                                                     true,
@@ -2074,6 +2083,7 @@ namespace sd::pipeline {
                                                     request.cache_params,
                                                     plan.high_noise_sample_steps <= 0,
                                                     latents.video_positions);
+        host_release.reset();
 
         int64_t sampling_end = ggml_time_ms();
         if (final_latent.empty()) {

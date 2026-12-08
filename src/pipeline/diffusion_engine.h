@@ -46,6 +46,25 @@ static inline bool sd_version_supports_ref_latent_img_cfg(SDVersion version) {
            sd_version_is_boogu_image(version);
 }
 
+// While alive, a CPU graph that would not fit in available host RAM first releases the idle weights of
+// `components` (ModelManager::prepare_host_compute); they reload lazily on next use. Null manager = no-op.
+struct HostReleaseOnPressureScope {
+    ModelManager* manager;
+    HostReleaseOnPressureScope(ModelManager* manager, const std::set<ModelComponent>& components, const char* phase)
+        : manager(manager) {
+        if (manager != nullptr) {
+            manager->set_host_release_on_pressure(components, phase);
+        }
+    }
+    ~HostReleaseOnPressureScope() {
+        if (manager != nullptr) {
+            manager->set_host_release_on_pressure({}, nullptr);
+        }
+    }
+    HostReleaseOnPressureScope(const HostReleaseOnPressureScope&)            = delete;
+    HostReleaseOnPressureScope& operator=(const HostReleaseOnPressureScope&) = delete;
+};
+
 class StableDiffusionGGML {
 public:
     SDBackendManager backend_manager;
@@ -394,6 +413,9 @@ public:
     std::vector<ModelManager::LoraSpec> conditioning_relevant_loras(const std::vector<ModelManager::LoraSpec>& loras);
 
     SDCondition get_learned_condition(const ConditionerParams& params);
+
+    // model_manager unless SD_TE_RELEASE=0, for HostReleaseOnPressureScope.
+    ModelManager* host_release_manager() const;
 
     // Frees idle CPU-resident weights of `release` when loading `next` would not fit in available RAM.
     void release_host_weights_if_needed(const std::set<ModelComponent>& release,

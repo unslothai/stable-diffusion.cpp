@@ -1971,6 +1971,10 @@ static bool host_weight_release_enabled() {
     return enabled;
 }
 
+ModelManager* StableDiffusionGGML::host_release_manager() const {
+    return host_weight_release_enabled() ? model_manager.get() : nullptr;
+}
+
 void StableDiffusionGGML::release_host_weights_if_needed(const std::set<ModelComponent>& release,
                                                          const std::set<ModelComponent>& next,
                                                          const char* next_phase) {
@@ -3241,23 +3245,6 @@ static bool sd_vae_tile_sizes(VAE& vae,
     return last_w <= 0 || !tiling_params.enabled || tile_size_w < last_w || tile_size_h < last_h;
 }
 
-struct HostReleaseOnPressureScope {
-    ModelManager* manager;
-    HostReleaseOnPressureScope(ModelManager* manager, const std::set<ModelComponent>& components, const char* phase)
-        : manager(manager) {
-        if (manager != nullptr) {
-            manager->set_host_release_on_pressure(components, phase);
-        }
-    }
-    ~HostReleaseOnPressureScope() {
-        if (manager != nullptr) {
-            manager->set_host_release_on_pressure({}, nullptr);
-        }
-    }
-    HostReleaseOnPressureScope(const HostReleaseOnPressureScope&)            = delete;
-    HostReleaseOnPressureScope& operator=(const HostReleaseOnPressureScope&) = delete;
-};
-
 struct VAERetryTileLimitGuard {
     VAE& vae;
     ~VAERetryTileLimitGuard() {
@@ -3324,7 +3311,7 @@ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float
                                         first_stage_model->can_temporal_tile_decode();
     VAERetryTileLimitGuard limit_guard{*first_stage_model};
     // Idle denoiser weights are released only when decode would not fit beside them; they reload on next denoise.
-    HostReleaseOnPressureScope host_release{host_weight_release_enabled() ? model_manager.get() : nullptr,
+    HostReleaseOnPressureScope host_release{host_release_manager(),
                                             {ModelComponent::Diffusion, ModelComponent::HighNoiseDiffusion},
                                             "VAE decoding"};
     for (int last_w = 0, last_h = 0;;) {
