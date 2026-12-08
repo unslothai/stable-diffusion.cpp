@@ -246,6 +246,10 @@ protected:
         if (cap == 0) {
             return true;
         }
+#ifndef SD_GGML_ALLOC_OUTPUT_REPLAN
+        // The storing graph below matches the skipped one; an unpatched allocator would reuse its plan (ggml patch 0078).
+        return false;
+#endif
         // A session that cannot segment (layer split, segmentation off) has no fallback for a larger store graph.
         if (!can_segment_graph()) {
             return false;

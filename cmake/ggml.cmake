@@ -52,6 +52,23 @@ if(sd_ggml_h3_fused_ops AND sd_ggml_rope_pe_interleaved)
     target_compile_definitions(${SD_LIB} PUBLIC SD_GGML_FUSED_ROPE_ATTN)
 endif()
 
+# Patch 0078: the allocator re-plans a graph whose output flags changed. Without it, runner caches that store from a
+# graph matching the previous one (FLUX.3 under --max-vram) keep the old plan and capture overwritten tensors.
+if(sd_ggml_ops_imported)
+    set(sd_ggml_alloc_src "${SD_GGML_SOURCE_DIR}/src/ggml-alloc.c")
+else()
+    set(sd_ggml_alloc_src "${sd_ggml_ops_src}/ggml-alloc.c")
+endif()
+if(EXISTS "${sd_ggml_alloc_src}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${sd_ggml_alloc_src}")
+    file(STRINGS "${sd_ggml_alloc_src}" sd_ggml_alloc_output_replan REGEX "talloc->output")
+endif()
+if(sd_ggml_alloc_output_replan)
+    target_compile_definitions(${SD_LIB} PUBLIC SD_GGML_ALLOC_OUTPUT_REPLAN)
+else()
+    message(STATUS "ggml lacks the allocator output-flag patch: the text branch cache stays off under --max-vram")
+endif()
+
 if(SD_USE_UPSTREAM_GGML)
     target_compile_definitions(${SD_LIB} PUBLIC SD_USE_UPSTREAM_GGML)
     message(WARNING "Using upstream GGML: INT8 tensorwise/convrot is disabled and FP8 weights are converted to F16 at load time. Some operators may be unsupported and performance may be lower than with patched GGML.")
