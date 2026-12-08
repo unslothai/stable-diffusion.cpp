@@ -237,6 +237,12 @@ protected:
     // Stored tensors live in the session cache, which runner_end() clears after every sampling run.
     static constexpr size_t TEXT_BRANCH_CACHE_MAX_ENTRIES = 4;
     std::vector<std::string> text_branch_names_;
+    // ggml patch 0078. Without it a storing graph matching the skipped one keeps its plan and captures overwritten data.
+#ifdef SD_GGML_ALLOC_OUTPUT_REPLAN
+    static constexpr bool ALLOC_REPLANS_ON_OUTPUT_FLAG = true;
+#else
+    static constexpr bool ALLOC_REPLANS_ON_OUTPUT_FLAG = false;
+#endif
     const WeightAdapter* text_branch_adapter_ = nullptr;
 
     // Charges runner weights, all resident runtime buffers, 4x the entry (the storing graph holds ~2.6x, #126)
@@ -246,10 +252,9 @@ protected:
         if (cap == 0) {
             return true;
         }
-#ifndef SD_GGML_ALLOC_OUTPUT_REPLAN
-        // The storing graph below matches the skipped one; an unpatched allocator would reuse its plan (ggml patch 0078).
-        return false;
-#endif
+        if (!ALLOC_REPLANS_ON_OUTPUT_FLAG) {
+            return false;
+        }
         // A session that cannot segment (layer split, segmentation off) has no fallback for a larger store graph.
         if (!can_segment_graph()) {
             return false;
@@ -316,7 +321,9 @@ protected:
         }
         if (store_bytes > 0 && !text_branch_cache_fits_budget(store_bytes > SIZE_MAX - planned_bytes ? SIZE_MAX : store_bytes + planned_bytes)) {
             LOG_DEBUG("text branch cache: skip %s (%.2f MB; %s)", plan.name.c_str(), store_bytes / (1024.0 * 1024.0),
-                      reusable_compute_buffer_bytes() == 0 ? "first graph, no measured workspace yet" : "does not fit the VRAM budget");
+                      !ALLOC_REPLANS_ON_OUTPUT_FLAG          ? "ggml lacks the allocator output-flag patch"
+                      : reusable_compute_buffer_bytes() == 0 ? "first graph, no measured workspace yet"
+                                                             : "does not fit the VRAM budget");
             return plan;
         }
         text_branch_names_.push_back(plan.name);
