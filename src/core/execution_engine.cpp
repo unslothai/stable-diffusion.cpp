@@ -479,10 +479,6 @@ namespace sd {
             return params.empty();
         }
         for (const auto& request : requests) {
-            const auto capacity = manager->inspect_compute_backend_capacity(request, params);
-            if (!capacity.valid) {
-                return false;
-            }
             size_t reclaimable = 0;
             for (const auto& block : manager->evictable_compute_backend_blocks(request.compute_backend, params)) {
                 reclaimable = add_bytes(reclaimable, block.bytes);
@@ -498,10 +494,19 @@ namespace sd {
                     reclaimable = add_bytes(reclaimable, held - size.bytes);
                 }
             }
+            // Raising the cap by the reclaimable bytes pays off residency already above the cap first;
+            // adding them to the clamped available budget would not.
+            auto relaxed = request;
+            if (relaxed.max_backend_bytes > 0) {
+                relaxed.max_backend_bytes = add_bytes(relaxed.max_backend_bytes, reclaimable);
+            }
+            const auto capacity = manager->inspect_compute_backend_capacity(relaxed, params);
+            if (!capacity.valid) {
+                return false;
+            }
             const bool device_fits = capacity.available_device_bytes == SIZE_MAX ||
                                      capacity.required_device_bytes <= add_bytes(capacity.available_device_bytes, reclaimable);
-            const bool budget_fits = capacity.available_budget_bytes == SIZE_MAX ||
-                                     capacity.required_budget_bytes <= add_bytes(capacity.available_budget_bytes, reclaimable);
+            const bool budget_fits = capacity.required_budget_bytes <= capacity.available_budget_bytes;
             if (!device_fits || !budget_fits) {
                 return false;
             }
