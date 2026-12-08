@@ -1,6 +1,7 @@
 #ifndef __SD_CORE_RUNNER_CACHE_H__
 #define __SD_CORE_RUNNER_CACHE_H__
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -50,12 +51,24 @@ namespace sd {
     };
 
     class GraphCutTensorCache {
+    public:
+        // Backend that produces a cut tensor (layer split runs segments on several devices). A cut is kept on
+        // the device that produced it; a consumer on another device reads it through the scheduler's input copy.
+        using Placement = std::function<ggml_backend_t(const ggml_tensor*)>;
+
+    private:
         ggml_backend_t backend_;
         CachedTensors tensors_;
+        Placement placement_;
+
+        ggml_backend_t target_backend(const ggml_tensor* tensor) const;
 
     public:
+
         explicit GraphCutTensorCache(ggml_backend_t backend)
             : backend_(backend) {}
+        // Empty or null-returning placement = the session's backend.
+        void set_placement(Placement placement) { placement_ = std::move(placement); }
         ggml_tensor* get(const std::string& name) const;
         size_t resident_bytes(ggml_backend_dev_t device) const;
         size_t estimate_output_bytes(ggml_cgraph* graph,

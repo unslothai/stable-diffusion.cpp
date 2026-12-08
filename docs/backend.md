@@ -88,10 +88,20 @@ with `--params-backend diffusion=disk`, released directly from) its own device;
 an explicit assignment such as `te=cpu` keeps the parameters on that backend
 and stages each range to its device on demand.
 
-Layer split uses the fixed graph-cut plan to assign blocks across devices, but
-single-device segmented execution and next-segment prefetch are disabled for
-the split module. `--max-vram` can still provide the per-device limits used by
-layer split and auto-fit.
+Layer split uses the fixed graph-cut plan to assign blocks across devices.
+When a device's share of the graph does not fit its free memory or its
+`--max-vram` budget, even after evicting the weights the graph does not use,
+the split module runs segmented like a single device (a graph the model can
+retry smaller, such as a Qwen-Image-2.1 prefix-cache graph, is retried first):
+each segment runs on the device that holds its blocks, keeps its graph-cut
+outputs on that device (a segment on the other device reads them through the
+scheduler's cross-device copy), and the next segment's weights are prefetched
+to the device that runs it. If the weights do not fit the devices' capacities
+at all, the ranges are split in proportion to the device budgets instead of
+failing, and each device streams the weights it cannot keep, as single-device
+segmented execution does. `--disable-segmented-compute` restores the whole-graph
+behaviour (and the capacity error). `--max-vram` also provides the per-device
+limits used by layer split and auto-fit.
 
 Use `--list-devices` to see the device names available on the system.
 

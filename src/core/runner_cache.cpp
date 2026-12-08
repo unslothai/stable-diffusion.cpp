@@ -168,10 +168,15 @@ namespace sd {
                ggml_is_contiguous(tensor) && ggml_backend_supports_op(backend, tensor);
     }
 
+    ggml_backend_t GraphCutTensorCache::target_backend(const ggml_tensor* tensor) const {
+        ggml_backend_t backend = placement_ ? placement_(tensor) : nullptr;
+        return backend != nullptr ? backend : backend_;
+    }
+
     bool GraphCutTensorCache::bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs) {
         for (const ggml_tensor* output : outputs) {
             auto tensor = const_cast<ggml_tensor*>(output);
-            auto entry  = CachedTensor::allocate(backend_, tensor->name, tensor);
+            auto entry  = CachedTensor::allocate(target_backend(tensor), tensor->name, tensor);
             if (entry == nullptr) {
                 return false;
             }
@@ -186,13 +191,7 @@ namespace sd {
     size_t GraphCutTensorCache::estimate_output_bytes(
         ggml_cgraph* graph,
         const ggml_graph_cut::Segment& segment) const {
-        ggml_backend_buffer_type_t buffer_type =
-            ggml_backend_get_default_buffer_type(backend_);
-        if (buffer_type == nullptr) {
-            return SIZE_MAX;
-        }
-        const size_t alignment = ggml_backend_buft_get_alignment(buffer_type);
-        size_t total_size      = 0;
+        size_t total_size = 0;
         for (size_t output_idx = 0; output_idx < segment.output_node_indices.size(); ++output_idx) {
             ggml_tensor* output = ggml_graph_cut::output_tensor(graph, segment, output_idx);
             if (output == nullptr || !ggml_graph_cut::is_graph_cut_tensor(output) ||
@@ -203,6 +202,11 @@ namespace sd {
             if (cached != nullptr && output->buffer == cached->buffer && output->data == cached->data) {
                 continue;
             }
+            ggml_backend_buffer_type_t buffer_type = ggml_backend_get_default_buffer_type(target_backend(output));
+            if (buffer_type == nullptr) {
+                return SIZE_MAX;
+            }
+            const size_t alignment   = ggml_backend_buft_get_alignment(buffer_type);
             ggml_tensor* source      = ggml_graph_cut::cache_source_tensor(output);
             const size_t tensor_size = GGML_PAD(
                 ggml_backend_buft_get_alloc_size(buffer_type, source), alignment);
@@ -233,7 +237,8 @@ namespace sd {
                 continue;
             }
             ggml_status status;
-            auto entry = CachedTensor::copy(backend_, output->name, ggml_graph_cut::cache_source_tensor(output), status);
+            ggml_backend_t target = target_backend(output);
+            auto entry            = CachedTensor::copy(target, output->name, ggml_graph_cut::cache_source_tensor(output), status);
             if (entry == nullptr) {
                 LOG_ERROR("%s failed to capture graph cut tensor: %s", log_desc, output->name);
                 return status;
@@ -242,6 +247,9 @@ namespace sd {
             copied_bytes      = size > SIZE_MAX - copied_bytes ? SIZE_MAX : copied_bytes + size;
             ++copied_count;
             tensors_[output->name] = std::move(entry);
+            if (target != backend_) {
+                ggml_backend_synchronize(target);
+            }
         }
         ggml_backend_synchronize(backend_);
         if (copied_count > 0) {

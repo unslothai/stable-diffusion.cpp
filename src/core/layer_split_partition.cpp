@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <unordered_set>
 #include <utility>
 
@@ -79,8 +80,12 @@ namespace sd {
 
     static std::vector<int64_t> graph_cut_layer_split_backend_capacities(const std::vector<ggml_backend_t>& backends,
                                                                          const std::vector<size_t>& backend_vram_limits,
-                                                                         size_t primary_backend_vram_limit) {
+                                                                         size_t primary_backend_vram_limit,
+                                                                         std::vector<int64_t>* bounds_out = nullptr) {
         std::vector<int64_t> capacities(backends.size(), graph_cut_layer_split_unknown_capacity);
+        if (bounds_out != nullptr) {
+            bounds_out->assign(backends.size(), -1);
+        }
         constexpr int64_t compute_headroom_bytes = 2ll * 1024 * 1024 * 1024;
         for (size_t i = 0; i < backends.size(); i++) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backends[i]);
@@ -102,6 +107,9 @@ namespace sd {
             }
             if (bound >= 0) {
                 capacities[i] = std::max<int64_t>(bound - compute_headroom_bytes, 0);
+            }
+            if (bounds_out != nullptr) {
+                (*bounds_out)[i] = bound;
             }
         }
         return capacities;
@@ -166,7 +174,8 @@ namespace sd {
                                          size_t primary_backend_vram_limit,
                                          std::unordered_map<const ggml_tensor*, ggml_backend_t>& param_assignments,
                                          const std::function<ggml_tensor*(ggml_tensor*)>& canonical_param_tensor,
-                                         GraphCutLayerSplitAssignment* assignment_out) {
+                                         GraphCutLayerSplitAssignment* assignment_out,
+                                         bool can_stream) {
         GGML_ASSERT(gf != nullptr);
         GGML_ASSERT(assignment_out != nullptr);
         GGML_ASSERT(canonical_param_tensor != nullptr);
@@ -203,9 +212,11 @@ namespace sd {
             return false;
         }
 
+        std::vector<int64_t> backend_bounds;
         std::vector<int64_t> backend_capacities = graph_cut_layer_split_backend_capacities(split_backends,
                                                                                            backend_vram_limits,
-                                                                                           primary_backend_vram_limit);
+                                                                                           primary_backend_vram_limit,
+                                                                                           &backend_bounds);
         // Existing placements may already occupy the reported free VRAM. Reuse
         // them; execution checks missing weights and reclaims memory as needed.
         const bool reuse_assignments = std::all_of(seen_params.begin(), seen_params.end(), [&](ggml_tensor* param) {
@@ -215,13 +226,28 @@ namespace sd {
         LayerSplitRangesResult ranges;
         if (!reuse_assignments) {
             ranges = plan_layer_split_ranges(segment_param_bytes, backend_capacities);
+            const bool bounds_known = std::all_of(backend_bounds.begin(), backend_bounds.end(), [](int64_t bound) {
+                return bound > 0;
+            });
+            const bool streamed = !ranges.ok && can_stream && plan.segments.size() > 1 && bounds_known;
+            if (streamed) {
+                // The weights do not fit next to the compute headroom, but segmented execution stages each
+                // segment's weights on its device and evicts others under pressure. Split the ranges in
+                // proportion to the device budgets; execution then streams what a device cannot keep.
+                ranges = plan_layer_split_ranges_streamed(segment_param_bytes, backend_bounds);
+                LOG_INFO("%s graph-cut layer split: %.1f MB of weights exceed the %.1f MB the devices can keep; "
+                         "streaming segment weights in ranges proportional to the device budgets",
+                         desc,
+                         total_param_bytes / (1024.0 * 1024.0),
+                         std::accumulate(backend_capacities.begin(), backend_capacities.end(), 0.0) / (1024.0 * 1024.0));
+            }
             if (!ranges.ok) {
                 LOG_ERROR("%s graph-cut layer split: segment %zu needs %.1f MB on %s, but only %.1f MB is available under current VRAM limits",
                           desc,
                           ranges.failed_segment,
                           ranges.failed_need / (1024.0 * 1024.0),
                           layer_split_backend_device_display_name(split_backends[ranges.failed_device]).c_str(),
-                          backend_capacities[ranges.failed_device] / (1024.0 * 1024.0));
+                          (streamed ? backend_bounds : backend_capacities)[ranges.failed_device] / (1024.0 * 1024.0));
                 return false;
             }
             for (size_t i = 0; i < split_backends.size(); i++) {
@@ -229,7 +255,9 @@ namespace sd {
                          desc,
                          layer_split_backend_device_display_name(split_backends[i]).c_str(),
                          backend_capacities[i] / (1024.0 * 1024.0),
-                         ranges.used_fill_first ? "fill-first plan, proportional plan did not fit" : "proportional plan");
+                         streamed                 ? "streamed plan, weights exceed the capacities"
+                         : ranges.used_fill_first ? "fill-first plan, proportional plan did not fit"
+                                                  : "proportional plan");
             }
         }
 
@@ -293,7 +321,8 @@ namespace sd {
             }
         }
 
-        *assignment_out = std::move(assignment);
+        assignment.backend_by_segment = std::move(backend_by_segment);
+        *assignment_out               = std::move(assignment);
         return true;
     }
 

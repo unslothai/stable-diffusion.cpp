@@ -43,11 +43,23 @@ namespace sd {
         const GraphCutPlan& resolve_graph_cut_plan(ggml_cgraph* graph);
         bool assign_graph_cut_layer_split_backends(ggml_cgraph* graph);
         ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr);
-        std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes) const;
+        // pending_cache_bytes is charged to the session's backend, cut_bytes to cut_backend (null = the session's backend).
+        std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes,
+                                                         ggml_backend_t cut_backend = nullptr, size_t cut_bytes = 0) const;
+        std::vector<BackendBufferSize> empty_buffer_sizes() const;
         bool fits(const std::vector<DeviceMemoryRequest>& requests, const std::vector<ggml_tensor*>& params) const;
-        bool execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute);
+        bool whole_graph_fits_after_reclamation(const std::vector<BackendBufferSize>& sizes,
+                                                const std::vector<DeviceMemoryRequest>& requests,
+                                                const std::vector<ggml_tensor*>& params) const;
+        bool execute_segment(ggml_cgraph* graph, ggml_backend_t device, int n_threads, const std::function<void()>& on_before_compute);
         bool execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
         bool is_multi_device() const { return !session_.extra_backends_.empty(); }
+        // Layer split pins every node of a segment to one device; other sessions run on the session's backend.
+        ggml_backend_t node_backend(const ggml_tensor* tensor) const {
+            auto found = session_.node_assignments_.find(tensor);
+            return found == session_.node_assignments_.end() ? session_.backend_ : found->second;
+        }
+
         size_t retained_runtime_buffer_bytes(ggml_backend_t backend) const { return session_.resident_bytes(backend); }
         void sync_runtime_residency() { engine_.sync_residency(session_); }
 
@@ -281,6 +293,7 @@ namespace sd {
 
     bool GraphExecution::assign_graph_cut_layer_split_backends(ggml_cgraph* gf) {
         session_.node_assignments_.clear();
+        session_.segment_backends_.clear();
         if (!session_.layer_split_enabled_) {
             return true;
         }
@@ -350,6 +363,8 @@ namespace sd {
         auto canonicalize_param = [this](ggml_tensor* tensor) {
             return canonical_param_tensor(tensor);
         };
+        // Segmented execution can stream the weights a device cannot hold (see execute_graph).
+        const bool can_stream = manager->segmented_compute_enabled() && !sd_backend_is_cpu(session_.backend_);
         if (!sd::partition_graph_cut_layer_split(task_.description.c_str(),
                                                  gf,
                                                  plan,
@@ -358,7 +373,8 @@ namespace sd {
                                                  session_.max_backend_bytes_,
                                                  session_.weight_assignments_,
                                                  canonicalize_param,
-                                                 &assignment)) {
+                                                 &assignment,
+                                                 can_stream)) {
             return false;
         }
 
@@ -375,6 +391,7 @@ namespace sd {
         }
 
         session_.node_assignments_ = std::move(assignment.node_assignments);
+        session_.segment_backends_ = std::move(assignment.backend_by_segment);
         sd::log_graph_cut_layer_split_assignment(task_.description.c_str(), split_backends, assignment);
 
         return true;
@@ -383,7 +400,7 @@ namespace sd {
     ComputeWorkspace::Measurement GraphExecution::measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs) {
         auto external_backend = [&](const ggml_tensor* tensor) -> ggml_backend_t {
             if (external_outputs != nullptr && external_outputs->count(tensor)) {
-                return session_.backend_;
+                return node_backend(tensor);
             }
             if (!params_tensor_set_.count(tensor)) {
                 return nullptr;
@@ -397,14 +414,28 @@ namespace sd {
         return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device());
     }
 
+    std::vector<BackendBufferSize> GraphExecution::empty_buffer_sizes() const {
+        std::vector<BackendBufferSize> sizes{{session_.backend_, 0}};
+        for (ggml_backend_t backend : session_.extra_backends_) {
+            sizes.push_back({backend, 0});
+        }
+        return sizes;
+    }
+
     std::vector<DeviceMemoryRequest> GraphExecution::memory_requests(
         const std::vector<BackendBufferSize>& sizes,
-        size_t pending_cache_bytes) const {
+        size_t pending_cache_bytes,
+        ggml_backend_t cut_backend,
+        size_t cut_bytes) const {
+        if (cut_backend == nullptr) {
+            cut_backend = session_.backend_;
+        }
         std::vector<DeviceMemoryRequest> requests;
         for (const auto& size : sizes) {
             const size_t retained    = retained_runtime_buffer_bytes(size.backend);
             const size_t reusable    = session_.workspace_.bytes(size.backend);
-            const size_t cache_bytes = size.backend == session_.backend_ ? pending_cache_bytes : 0;
+            const size_t cache_bytes = add_bytes(size.backend == session_.backend_ ? pending_cache_bytes : 0,
+                                                 size.backend == cut_backend ? cut_bytes : 0);
             const size_t pending     = add_bytes(size.bytes > reusable ? size.bytes - reusable : 0, cache_bytes);
             size_t limit             = session_.max_backend_bytes_;
             if (is_multi_device()) {
@@ -437,7 +468,53 @@ namespace sd {
         return true;
     }
 
-    bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute) {
+    // Read-only estimate of ExecutionEngine::ensure_capacity: memory counts as available when it is free, or held
+    // by weights this graph does not use (evictable), by other sessions' idle workspaces (released first) or by
+    // this session's workspace beyond the graph's measured size (release_excess).
+    bool GraphExecution::whole_graph_fits_after_reclamation(const std::vector<BackendBufferSize>& sizes,
+                                                            const std::vector<DeviceMemoryRequest>& requests,
+                                                            const std::vector<ggml_tensor*>& params) const {
+        auto manager = manager_;
+        if (manager == nullptr) {
+            return params.empty();
+        }
+        for (const auto& request : requests) {
+            size_t reclaimable = 0;
+            for (const auto& block : manager->evictable_compute_backend_blocks(request.compute_backend, params)) {
+                reclaimable = add_bytes(reclaimable, block.bytes);
+            }
+            for (const auto& entry : engine_.sessions_) {
+                if (entry.first != session_.owner_id()) {
+                    reclaimable = add_bytes(reclaimable, entry.second->workspace_.bytes(request.compute_backend));
+                }
+            }
+            for (const auto& size : sizes) {
+                const size_t held = session_.workspace_.bytes(size.backend);
+                if (size.backend == request.compute_backend && held > size.bytes) {
+                    reclaimable = add_bytes(reclaimable, held - size.bytes);
+                }
+            }
+            // Raising the cap by the reclaimable bytes pays off residency already above the cap first;
+            // adding them to the clamped available budget would not.
+            auto relaxed = request;
+            if (relaxed.max_backend_bytes > 0) {
+                relaxed.max_backend_bytes = add_bytes(relaxed.max_backend_bytes, reclaimable);
+            }
+            const auto capacity = manager->inspect_compute_backend_capacity(relaxed, params);
+            if (!capacity.valid) {
+                return false;
+            }
+            const bool device_fits = capacity.available_device_bytes == SIZE_MAX ||
+                                     capacity.required_device_bytes <= add_bytes(capacity.available_device_bytes, reclaimable);
+            const bool budget_fits = capacity.required_budget_bytes <= capacity.available_budget_bytes;
+            if (!device_fits || !budget_fits) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool GraphExecution::execute_segment(ggml_cgraph* graph, ggml_backend_t device, int n_threads, const std::function<void()>& on_before_compute) {
         if (sd_backend_is_cpu(session_.backend_)) {
             sd_backend_cpu_set_n_threads(session_.backend_, n_threads);
         }
@@ -453,7 +530,7 @@ namespace sd {
             ggml_backend_t backend;
             const std::function<void()>& callback;
             bool invoked = false;
-        } before_compute{session_.backend_, on_before_compute};
+        } before_compute{device, on_before_compute};
         ggml_backend_sched_set_compute_callback(
             scheduler, [](ggml_backend_t backend, void* data) {
                 auto& hook = *static_cast<BeforeComputeCallback*>(data);
@@ -466,6 +543,7 @@ namespace sd {
         const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
         ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
 #else
+        (void)device;
         on_before_compute();
         const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
 #endif
@@ -523,11 +601,16 @@ namespace sd {
         const auto params       = collect_used_param_tensors(graph);
         const auto& cached_plan = resolve_graph_cut_plan(graph);
         auto manager            = manager_;
-        const bool can_segment  = !is_multi_device() && !sd_backend_is_cpu(session_.backend_) &&
+        // A layer-split session segments too: the partition gives every segment one device, so each segment
+        // runs, caches its cuts and stages its weights on that device.
+        const bool layer_split  = is_multi_device() && session_.layer_split_enabled_ && !session_.node_assignments_.empty() &&
+                                  session_.segment_backends_.size() == cached_plan.segments.size();
+        const bool can_segment  = (!is_multi_device() || layer_split) && !sd_backend_is_cpu(session_.backend_) &&
                                   manager != nullptr && manager->segmented_compute_enabled() &&
                                   cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
-        // An empty workspace request is a lower bound on the full graph's memory demand.
-        bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params);
+        // An empty workspace request is a lower bound on the full graph's memory demand. A layer-split session
+        // skips it: its whole-graph run may still fit after reclamation (see below).
+        bool segmented = can_segment && !layer_split && !fits(memory_requests(empty_buffer_sizes(), 0), params);
         ComputeWorkspace::Measurement full_measurement;
         if (!segmented) {
             full_measurement = measure(graph);
@@ -543,7 +626,19 @@ namespace sd {
                 }
                 manager->prepare_host_compute(host_compute_bytes, params);
             }
-            if (can_segment) {
+            if (can_segment && layer_split) {
+                // Layer split keeps the whole-graph run wherever it can work: segment only when the full graph
+                // does not fit even after the reclamation its own capacity check would do. No planning headroom,
+                // so a run that fit before keeps its path.
+                segmented = !whole_graph_fits_after_reclamation(
+                    full_measurement.buffers, memory_requests(full_measurement.buffers, session_.cache_.pending_bytes(graph)), params);
+                if (segmented && task_.smaller_graph_fallback) {
+                    // The whole-graph run would fail its capacity check here and the caller would retry smaller.
+                    LOG_INFO("%s does not fit as a whole graph; letting the caller retry with a smaller graph", task_.description.c_str());
+                    last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+                    return false;
+                }
+            } else if (can_segment) {
                 // Planning headroom absorbs allocation estimate drift; execution keeps the normal limits.
                 constexpr size_t planning_headroom = 128ULL * 1024ULL * 1024ULL;
                 auto requests                      = memory_requests(full_measurement.buffers, session_.cache_.pending_bytes(graph));
@@ -581,9 +676,23 @@ namespace sd {
                         plan.segments.size(), plan.segments.size() == 1 ? "" : "s");
         }
         SegmentGraphBindings bindings(session_.cut_cache_, plan, graph);
+        // Shared nodes (views of an earlier cut) keep the first segment's device, so a segment's device comes
+        // from the partition, not from its nodes.
+        std::vector<ggml_backend_t> segment_backends;
+        if (segmented && layer_split) {
+            segment_backends = session_.segment_backends_;
+        }
         SegmentWeightPipeline weights(manager, session_.backend_, session_.owner_id(),
                                       graph, plan, params_tensor_set_,
-                                      segmented && manager != nullptr && manager->prefetch_enabled());
+                                      segmented && manager != nullptr && manager->prefetch_enabled(),
+                                      segment_backends);
+        struct CutPlacement {
+            GraphCutTensorCache& cache;
+            ~CutPlacement() { cache.set_placement(nullptr); }
+        } cut_placement{session_.cut_cache_};
+        if (!segment_backends.empty()) {
+            session_.cut_cache_.set_placement([this](const ggml_tensor* tensor) { return node_backend(tensor); });
+        }
 
         std::map<ggml_backend_t, size_t> peak_compute_bytes;
         auto track_compute_buffer = [&](ggml_backend_t backend) {
@@ -593,8 +702,9 @@ namespace sd {
             }
         };
         for (size_t index = 0; index < plan.segments.size(); ++index) {
-            const auto& segment = plan.segments[index];
-            const bool last     = index + 1 == plan.segments.size();
+            const auto& segment         = plan.segments[index];
+            const bool last             = index + 1 == plan.segments.size();
+            const ggml_backend_t device = segment_backends.empty() ? session_.backend_ : segment_backends[index];
             auto fail_segment   = [&](const char* phase) {
                 if (task_.capacity_failure_recoverable && last_compute_status_ == GGML_STATUS_ALLOC_FAILED) {
                     LOG_INFO("%s segment %zu/%zu (%s) does not fit during %s; retrying with a smaller graph",
@@ -635,7 +745,7 @@ namespace sd {
                 for (int output_index : segment.output_node_indices) {
                     auto tensor = ggml_graph_node(graph, output_index);
                     if (ggml_graph_cut::is_graph_cut_tensor(tensor) && segment.future_cut_names.count(tensor->name) &&
-                        GraphCutTensorCache::can_bind_output(session_.backend_, tensor)) {
+                        GraphCutTensorCache::can_bind_output(node_backend(tensor), tensor)) {
                         cache_outputs.insert(tensor);
                     }
                 }
@@ -645,17 +755,17 @@ namespace sd {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return fail_segment("workspace preparation");
             }
-            const size_t cut_bytes = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
-            size_t new_cache_bytes = add_bytes(cut_bytes, session_.cache_.pending_bytes(segment_graph));
-            auto ensure_capacity   = [&]() {
+            size_t cut_bytes         = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
+            size_t runner_bytes      = session_.cache_.pending_bytes(segment_graph);
+            auto ensure_capacity     = [&]() {
                 sync_runtime_residency();
-                auto requests = memory_requests(measurement.buffers, new_cache_bytes);
+                auto requests = memory_requests(measurement.buffers, runner_bytes, device, cut_bytes);
                 if (fits(requests, weights.params(index))) {
                     return true;
                 }
                 if (session_.workspace_.release_excess(measurement)) {
                     sync_runtime_residency();
-                    requests = memory_requests(measurement.buffers, new_cache_bytes);
+                    requests = memory_requests(measurement.buffers, runner_bytes, device, cut_bytes);
                 }
                 const bool ready = weights.ensure_segment_capacity(index, requests);
                 if (!ready && manager != nullptr) {
@@ -678,7 +788,8 @@ namespace sd {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return fail_segment("output cache allocation");
             }
-            new_cache_bytes = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
+            cut_bytes    = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
+            runner_bytes = session_.cache_.pending_bytes(segment_graph);
             if (!session_.workspace_.allocate(segment_graph, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) {
                     pin_multi_device_nodes(scheduler, current);
                 })) {
@@ -695,13 +806,13 @@ namespace sd {
                 return fail_segment("allocated capacity check");
             }
             copy_data_to_backend_tensor(segment_graph);
-            auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes);
+            auto prefetch_requests = memory_requests(measurement.buffers, runner_bytes, device, cut_bytes);
             if (!prefetch_requests.empty()) {
-                weights.enqueue_next(index, prefetch_requests.front());
+                weights.enqueue_next(index, prefetch_requests);
             }
             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
                       index + 1, plan.segments.size(), segment.group_name.c_str());
-            if (!execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); })) {
+            if (!execute_segment(segment_graph, device, n_threads, [&]() { weights.submit_next(); })) {
                 return fail_segment("execution");
             }
             auto cache_status = session_.cache_.capture(segment_graph);
@@ -751,11 +862,11 @@ namespace sd {
 
     size_t ExecutionSession::resident_bytes(ggml_backend_t backend) const {
         size_t bytes = workspace_.bytes(backend);
-        if (backend == backend_) {
-            const auto add = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
-            bytes          = add(bytes, cache_.resident_bytes(ggml_backend_get_device(backend)));
-            bytes          = add(bytes, cut_cache_.resident_bytes(ggml_backend_get_device(backend)));
-        }
+        // The caches report per device: under layer split, cuts also live on the extra devices.
+        const auto add    = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
+        const auto device = ggml_backend_get_device(backend);
+        bytes             = add(bytes, cache_.resident_bytes(device));
+        bytes             = add(bytes, cut_cache_.resident_bytes(device));
         return bytes;
     }
 
@@ -764,6 +875,7 @@ namespace sd {
         if (!enabled) {
             weight_assignments_.clear();
             node_assignments_.clear();
+            segment_backends_.clear();
             primary_notice_logged_ = false;
         }
     }
@@ -772,6 +884,7 @@ namespace sd {
         backend_limits_ = limits;
         weight_assignments_.clear();
         node_assignments_.clear();
+        segment_backends_.clear();
         primary_notice_logged_ = false;
     }
 
@@ -786,6 +899,7 @@ namespace sd {
         workspace_.set_extra_backends(extra_backends_);
         weight_assignments_.clear();
         node_assignments_.clear();
+        segment_backends_.clear();
         primary_notice_logged_ = false;
     }
 

@@ -1,5 +1,6 @@
 #include "core/segment_weight_pipeline.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "core/ggml_graph_cut.h"
@@ -24,11 +25,14 @@ namespace sd {
         ggml_cgraph* graph,
         const ggml_graph_cut::Plan& plan,
         const std::unordered_set<const ggml_tensor*>& params,
-        bool enabled)
+        bool enabled,
+        std::vector<ggml_backend_t> segment_backends)
         : residency_manager_(residency_manager),
           compute_backend_(compute_backend),
           owner_id_(owner_id),
+          segment_backends_(std::move(segment_backends)),
           enabled_(enabled && residency_manager != nullptr) {
+        GGML_ASSERT(segment_backends_.empty() || segment_backends_.size() == plan.segments.size());
         segment_params_.resize(plan.segments.size());
         for (size_t segment_index = 0; segment_index < plan.segments.size(); ++segment_index) {
             std::unordered_set<ggml_tensor*> seen;
@@ -127,8 +131,8 @@ namespace sd {
 
     void SegmentWeightPipeline::enqueue_next(
         size_t segment_index,
-        const DeviceMemoryRequest& request) {
-        if (!enabled_ || queued_segment_ != SIZE_MAX) {
+        const std::vector<DeviceMemoryRequest>& requests) {
+        if (!enabled_ || queued_segment_ != SIZE_MAX || requests.empty()) {
             return;
         }
 
@@ -166,8 +170,13 @@ namespace sd {
             return;
         }
 
-        DeviceMemoryRequest backend_request        = request;
-        backend_request.compute_backend            = compute_backend_;
+        const ggml_backend_t next_backend =
+            segment_backends_.empty() ? compute_backend_ : segment_backends_[next_segment];
+        auto request = std::find_if(requests.begin(), requests.end(), [&](const DeviceMemoryRequest& candidate) {
+            return candidate.compute_backend == next_backend;
+        });
+        DeviceMemoryRequest backend_request        = request != requests.end() ? *request : requests.front();
+        backend_request.compute_backend            = next_backend;
         backend_request.owner_id                   = owner_id_;
         std::vector<ggml_tensor*> protected_params = segment_params_[segment_index];
         protected_params.insert(protected_params.end(), params.begin(), params.end());
