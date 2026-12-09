@@ -59,8 +59,18 @@ namespace sd_metal_im2col {
             return false;
         const int64_t IC = input->ne[2], OW = node->ne[1], OH = node->ne[2], N = input->ne[3];
         return node->ne[0] == IC * kernel->ne[0] * kernel->ne[1] && node->ne[3] == N && input->ne[0] <= INT_MAX &&
-               input->ne[1] <= INT_MAX && IC <= INT_MAX && OH <= INT_MAX && N <= INT_MAX && OW * IC <= UINT32_MAX - 1024 &&
+               input->ne[1] <= INT_MAX && IC <= INT_MAX && OW <= INT_MAX && OH <= INT_MAX && N <= INT_MAX && OW * IC <= UINT32_MAX - 1024 &&
                OH * N <= INT_MAX;
+    }
+
+    static constexpr int64_t min_elements = 1 << 16;
+
+    // Only consulted when ggml's own Metal IM2COL supports the node. The fork's ggml patch 0019 gives ggml a coalesced
+    // kernel for KH * KW <= 4, and every extension node splits the native graph, so those and small outputs stay on
+    // ggml (as small copies do in copy.mm). Both write the same values.
+    static bool preferred(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+        const auto* kernel = node->src[0];
+        return kernel->ne[0] * kernel->ne[1] > 4 && ggml_nelements(node) >= min_elements;
     }
 
     static bool bind_tensor(Kernels* kernels, const ggml_tensor* tensor, ggml_ext_metal_buffer& result) {
@@ -163,6 +173,7 @@ void sd_ggml_register_metal_im2col(ggml_backend_dev_t device) {
         desc.op                   = GGML_OP_IM2COL;
         desc.priority             = 100;
         desc.supports             = supports;
+        desc.preferred            = preferred;
         desc.execute              = execute;
         desc.user_data            = kernels.get();
         GGML_ASSERT(ggml_ext_register_kernel(device, &desc));

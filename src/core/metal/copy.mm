@@ -81,7 +81,7 @@ namespace sd_metal_copy {
             case LINEAR:
                 return ggml_nelements(src) <= int64_t(UINT32_MAX) * 1024;
             case ROWS:
-                return src->ne[1] <= UINT32_MAX && src->ne[2] * src->ne[3] <= UINT32_MAX;
+                return src->ne[0] <= UINT32_MAX && src->ne[1] <= UINT32_MAX && src->ne[2] * src->ne[3] <= UINT32_MAX;
             case TRANSPOSE: {
                 int k, p, q;
                 transpose_dims(src, k, p, q);
@@ -208,7 +208,10 @@ void sd_ggml_register_metal_copy(ggml_backend_dev_t device) {
                     NSString* name                 = [NSString stringWithFormat:@"sd_copy_%s_%s_%s", kinds[kind], types[s], types[d]];
                     id<MTLFunction> function       = [library newFunctionWithName:name];
                     kernels->pipelines[kind][s][d] = function ? [metal newComputePipelineStateWithFunction:function error:&error] : nil;
-                    complete                       = complete && kernels->pipelines[kind][s][d];
+                    // The transpose kernel always runs 32 x 8 threads per threadgroup, and the LINEAR bound in
+                    // supports() assumes 256 threads per threadgroup; leave copies to ggml on a GPU that allows fewer.
+                    complete = complete && kernels->pipelines[kind][s][d] &&
+                               kernels->pipelines[kind][s][d].maxTotalThreadsPerThreadgroup >= 256;
                     [function release];
                 }
             }
