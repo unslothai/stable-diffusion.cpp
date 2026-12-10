@@ -65,7 +65,8 @@ namespace sd_cpu {
         const bool a4  = op.kind == SDW4Kind::W4A4;
         // A few rows cannot amortize the per-worker unpack / dequant of whole
         // column blocks; keep the per-output loop there.
-        if ((!a4 && !simd::has_w4a8_panel()) || e.rows < 8) {
+        // Fewer than 8 output columns would leave W4A8 panel lanes idle.
+        if ((!a4 && (!simd::has_w4a8_panel() || op.weight->ne[1] < 8)) || e.rows < 8) {
             multiply_w4_scalar(dst, ith, nth, data);
             return;
         }

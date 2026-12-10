@@ -18,13 +18,19 @@ namespace sd_cpu::simd {
     struct TileGrid {
         int64_t rows, n, row_block, col_block, row_blocks, tiles;
         // Every worker builds the same grid from the same arguments. Column blocks
-        // shrink (down to col_align) until there is a tile for each of nth workers.
+        // shrink (down to col_align), then row blocks (down to 4), until there is a
+        // tile for each of nth workers.
         TileGrid(int64_t rows_, int64_t n_, int64_t k, int64_t row_block_, int nth, int64_t col_align = 2) : rows(rows_), n(n_), row_block(row_block_) {
             col_block  = col_block_for(k, col_align);
             row_blocks = (rows + row_block - 1) / row_block;
             while (count() < nth && col_block > col_align) {
                 col_block = col_block / 2 - (col_block / 2) % col_align;
                 col_block = col_block < col_align ? col_align : col_block;
+            }
+            // Then split rows (down to 4 per tile), so narrow outputs still use every worker.
+            while (count() < nth && row_block > 4) {
+                row_block  = row_block / 2 < 4 ? 4 : row_block / 2;
+                row_blocks = (rows + row_block - 1) / row_block;
             }
             tiles = count();
         }
