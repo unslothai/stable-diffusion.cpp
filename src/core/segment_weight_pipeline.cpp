@@ -145,7 +145,12 @@ namespace sd {
                 continue;
             }
             ++segments;
-            if (manager.schedule_param_reads(params) == WeightReadResult::Full) {
+            size_t bytes      = 0;
+            const auto result = manager.schedule_param_reads(params, &bytes);
+            if (result == WeightReadResult::Scheduled) {
+                read_ahead_bytes_ += bytes;
+                ++read_ahead_segments_;
+            } else if (result == WeightReadResult::Full) {
                 return;
             }
         }

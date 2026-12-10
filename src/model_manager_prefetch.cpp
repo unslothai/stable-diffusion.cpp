@@ -444,7 +444,10 @@ bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states) {
     return ok;
 }
 
-WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tensor*>& tensors) {
+WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tensor*>& tensors, size_t* scheduled_bytes) {
+    if (scheduled_bytes != nullptr) {
+        *scheduled_bytes = 0;
+    }
     // imatrix collection updates the statistics weight conversion reads; keep reads on demand then.
     if (prefetch_disabled_ || enable_mmap_ || tensors.empty() || sd_get_backend_eval_callback() != nullptr) {
         return WeightReadResult::Nothing;
@@ -544,6 +547,9 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
     // No logging on the worker: a log callback may dispatch to the thread waiting on this read.
     raw->ticket = file_read_queue_->enqueue([this, read_states]() { return load_tensors(read_states, false); });
     file_read_jobs_.push_back(std::move(job));
+    if (scheduled_bytes != nullptr) {
+        *scheduled_bytes = bytes;
+    }
     LOG_DEBUG("model manager queued a background read of %zu tensors (%6.2f MB)",
               raw->states.size(), bytes / (1024.f * 1024.f));
     return WeightReadResult::Scheduled;

@@ -32,6 +32,8 @@ namespace sd {
         std::vector<ggml_tensor*> pinned_params_;
         size_t queued_segment_ = SIZE_MAX;
         bool enabled_          = true;
+        size_t read_ahead_bytes_    = 0;
+        size_t read_ahead_segments_ = 0;
 
         // Parameter-bearing segments whose file reads may run ahead of the current one.
         static constexpr size_t READ_AHEAD_SEGMENTS = 8;
@@ -56,6 +58,9 @@ namespace sd {
         ~SegmentWeightPipeline();
 
         const std::vector<ggml_tensor*>& params(size_t index) const { return segment_params_[index]; }
+        // Weights this graph run queued for background reads, and for how many segments.
+        size_t read_ahead_bytes() const { return read_ahead_bytes_; }
+        size_t read_ahead_segments() const { return read_ahead_segments_; }
         bool ensure_segment_capacity(size_t segment_index,
                                      const std::vector<DeviceMemoryRequest>& requests);
         bool segment_start(size_t segment_index, const std::function<bool()>& ensure_capacity);

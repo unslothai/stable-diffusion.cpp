@@ -139,7 +139,9 @@ public:
     virtual void submit_prefetched_params(uintptr_t owner_id) {}
     // Starts reading these weights from their files into host memory in the background, so a later
     // segment finds them loaded. Best effort: an unread weight still loads synchronously on use.
-    virtual WeightReadResult schedule_param_reads(const std::vector<ggml_tensor*>& tensors) {
+    // scheduled_bytes (optional) receives the bytes queued by this call.
+    virtual WeightReadResult schedule_param_reads(const std::vector<ggml_tensor*>& tensors,
+                                                  size_t* scheduled_bytes = nullptr) {
         return WeightReadResult::Nothing;
     }
     virtual bool activate_prefetched_params(uintptr_t owner_id,

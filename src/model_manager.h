@@ -344,7 +344,8 @@ public:
     WeightPrefetchResult prefetch_params(
         uintptr_t owner_id,
         const std::vector<ggml_tensor*>& tensors) override;
-    WeightReadResult schedule_param_reads(const std::vector<ggml_tensor*>& tensors) override;
+    WeightReadResult schedule_param_reads(const std::vector<ggml_tensor*>& tensors,
+                                          size_t* scheduled_bytes = nullptr) override;
     WeightPrefetchResult prepare_prefetch_params(
         uintptr_t owner_id,
         const std::vector<ggml_tensor*>& tensors) override;
