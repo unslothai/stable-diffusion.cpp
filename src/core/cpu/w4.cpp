@@ -1,8 +1,10 @@
 #include "core/cpu/registration.h"
+#include "core/cpu/simd.h"
 #include "core/ggml_extensions.h"
 
 #ifndef SD_USE_UPSTREAM_GGML
 #include <cstring>
+#include <vector>
 
 namespace sd_cpu {
     struct W4Execution {
@@ -11,7 +13,7 @@ namespace sd_cpu {
         int64_t rows;
     };
 
-    static void multiply_w4(ggml_tensor*, int ith, int nth, void* data) {
+    static void multiply_w4_scalar(ggml_tensor*, int ith, int nth, void* data) {
         auto& e         = *static_cast<W4Execution*>(data);
         const auto& op  = e.op;
         const int64_t k = op.input->ne[0], n = op.weight->ne[1];
@@ -51,6 +53,100 @@ namespace sd_cpu {
                 value = sum * xs[row];
             }
             e.output[index] = value + (bias ? bias[col] : 0.f);
+        }
+    }
+
+    // Tiled version: W4A4 unpacks a column block to int8 and reuses the exact int8
+    // dot kernel; W4A8 dequantizes 8-column float panels (same products as the
+    // scalar loop) and keeps each output's in-order float sum in one vector lane.
+    static void multiply_w4(ggml_tensor* dst, int ith, int nth, void* data) {
+        auto& e        = *static_cast<W4Execution*>(data);
+        const auto& op = e.op;
+        const bool a4  = op.kind == SDW4Kind::W4A4;
+        if (!a4 && !simd::has_w4a8_panel()) {
+            multiply_w4_scalar(dst, ith, nth, data);
+            return;
+        }
+        const int64_t k = op.input->ne[0], n = op.weight->ne[1];
+        const auto* w       = static_cast<const uint8_t*>(op.weight->data);
+        const auto* x       = static_cast<const int8_t*>(op.input->data);
+        const auto* xs      = reinterpret_cast<const float*>(x + k * ((e.rows + 3) / 4 * 4));
+        const auto* ws      = static_cast<const float*>(op.weight_scale->data);
+        const auto* bias    = op.bias ? static_cast<const float*>(op.bias->data) : nullptr;
+        const auto* sc      = op.s_channel ? static_cast<const float*>(op.s_channel->data) : nullptr;
+        const auto* sr      = op.s_rel ? static_cast<const uint8_t*>(op.s_rel->data) : nullptr;
+        const auto to_float = ggml_get_type_traits(GGML_TYPE_F8_E4M3)->to_float;
+        constexpr int64_t row_block = 64;
+        const simd::TileGrid grid(e.rows, n, a4 ? k : k * 4, row_block, a4 ? 2 : 8);
+        // The scalar W4A8 loop only visits whole 16-element groups.
+        const int64_t groups = k / 16, kk = groups * 16;
+        std::vector<int8_t> unpacked;
+        std::vector<float> panels;
+        std::vector<uint32_t> isums;
+        std::vector<float> fsums;
+        if (a4) {
+            unpacked.resize(size_t(grid.col_block * k));
+            isums.resize(size_t(row_block * grid.col_block));
+        } else {
+            panels.resize(size_t(grid.col_block * kk));
+            fsums.resize(size_t(row_block * 8));
+        }
+        int64_t begin, end, loaded = -1;
+        grid.range(ith, nth, &begin, &end);
+        for (int64_t t = begin; t < end; ++t) {
+            int64_t r0, rr, c0, cc;
+            grid.tile(t, &r0, &rr, &c0, &cc);
+            if (c0 != loaded) {
+                loaded = c0;
+                for (int64_t c = 0; c < (a4 ? cc : (cc + 7) / 8 * 8); ++c) {
+                    const int64_t col  = c0 + c;
+                    const auto* packed = w + col * (k / 2);
+                    if (a4) {
+                        for (int64_t i = 0; i < k; ++i) {
+                            const int nibble       = (packed[i / 2] >> (4 * (i % 2))) & 15;
+                            unpacked[c * k + i] = int8_t((nibble ^ 8) - 8);
+                        }
+                        continue;
+                    }
+                    float* panel = panels.data() + (c / 8) * kk * 8 + c % 8;
+                    if (col >= n) {
+                        for (int64_t i = 0; i < kk; ++i)
+                            panel[i * 8] = 0.f;
+                        continue;
+                    }
+                    for (int64_t g = 0; g < groups; ++g) {
+                        float relative;
+                        to_float(sr + col * groups + g, &relative, 1);
+                        const float scale = sc[col] * relative;
+                        for (int j = 0; j < 16; ++j) {
+                            const int64_t i  = g * 16 + j;
+                            const int code   = (packed[i / 2] >> (4 * (i % 2))) & 15;
+                            panel[i * 8]     = ws[code] * scale;
+                        }
+                    }
+                }
+            }
+            if (a4) {
+                simd::i8_dot_block(x + r0 * k, k, rr, unpacked.data(), k, cc, k, isums.data(), cc);
+                for (int64_t r = 0; r < rr; ++r)
+                    for (int64_t c = 0; c < cc; ++c) {
+                        const int64_t row = r0 + r, col = c0 + c;
+                        int32_t signed_sum;
+                        std::memcpy(&signed_sum, &isums[r * cc + c], sizeof(signed_sum));
+                        const float value      = float(signed_sum) * xs[row] * ws[col];
+                        e.output[row * n + col] = value + (bias ? bias[col] : 0.f);
+                    }
+                continue;
+            }
+            for (int64_t p = 0; p < cc; p += 8) {
+                simd::w4a8_dot_panel(panels.data() + (p / 8) * kk * 8, x + r0 * k, k, rr, kk, fsums.data(), 8);
+                for (int64_t r = 0; r < rr; ++r)
+                    for (int64_t c = p; c < cc && c < p + 8; ++c) {
+                        const int64_t row = r0 + r, col = c0 + c;
+                        const float value      = fsums[r * 8 + (c - p)] * xs[row];
+                        e.output[row * n + col] = value + (bias ? bias[col] : 0.f);
+                    }
+            }
         }
     }
 

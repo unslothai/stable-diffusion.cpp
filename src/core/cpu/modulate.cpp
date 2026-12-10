@@ -1,4 +1,5 @@
 #include "core/cpu/registration.h"
+#include "core/cpu/simd.h"
 #include "core/ggml_extensions.h"
 
 #ifndef SD_USE_UPSTREAM_GGML
@@ -18,17 +19,36 @@ namespace sd_cpu {
     }
 
     static void modulate_compute(ggml_tensor* dst, int ith, int nth, void*) {
-        auto* output       = static_cast<float*>(dst->data);
-        const int64_t rows = ggml_nrows(dst);
+        auto* output        = static_cast<float*>(dst->data);
+        const int64_t width = dst->ne[0];
+        const int64_t rows  = ggml_nrows(dst);
+        const auto* x       = dst->src[0];
+        const auto* scale   = dst->src[1];
+        const auto* shift   = dst->src[2];
+        // Contiguous rows (or one broadcast value per row) go to the vector kernel;
+        // other layouts keep the per-element index path.
+        auto row_ok = [&](const ggml_tensor* t) {
+            return !t || (t->ne[0] == width && t->nb[0] == sizeof(float)) || t->ne[0] == 1;
+        };
+        const bool fast = x->nb[0] == sizeof(float) && row_ok(scale) && row_ok(shift);
+        auto row_data   = [](const ggml_tensor* t, const int64_t* index) {
+            return reinterpret_cast<const float*>(static_cast<const char*>(t->data) + (index[1] % t->ne[1]) * t->nb[1] +
+                                                  (index[2] % t->ne[2]) * t->nb[2] + (index[3] % t->ne[3]) * t->nb[3]);
+        };
         for (int64_t row = ith; row < rows; row += nth) {
             int64_t index[] = {0, row % dst->ne[1], (row / dst->ne[1]) % dst->ne[2], row / (dst->ne[1] * dst->ne[2])};
-            for (int64_t col = 0; col < dst->ne[0]; ++col) {
+            if (fast) {
+                simd::modulate_row(output + row * width, row_data(x, index), row_data(scale, index), scale->ne[0] == 1,
+                                   shift ? row_data(shift, index) : nullptr, shift && shift->ne[0] == 1, width);
+                continue;
+            }
+            for (int64_t col = 0; col < width; ++col) {
                 index[0]      = col;
-                const float x = modulate_value(dst->src[0], index);
+                const float v = modulate_value(x, index);
                 // Match separate ggml MUL/ADD rounding even with contraction enabled.
-                volatile float product         = x * modulate_value(dst->src[1], index);
-                volatile float scaled          = x + product;
-                output[row * dst->ne[0] + col] = dst->src[2] ? scaled + modulate_value(dst->src[2], index) : scaled;
+                volatile float product = v * modulate_value(scale, index);
+                volatile float scaled  = v + product;
+                output[row * width + col] = shift ? scaled + modulate_value(shift, index) : scaled;
             }
         }
     }
