@@ -1,7 +1,6 @@
 #include "model_manager.h"
 
 #include <algorithm>
-#include <iterator>
 #include <unordered_set>
 #include <utility>
 
@@ -389,56 +388,56 @@ static size_t add_bytes(size_t a, size_t b) {
     return b > SIZE_MAX - a ? SIZE_MAX : a + b;
 }
 
-bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states) {
+bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states, bool free_failed) {
     if (file_read_jobs_.empty()) {
         return true;
     }
-    bool ok = true;
+    // Detach first: freeing failed blocks below re-enters through free_params_storage_block.
+    std::vector<std::unique_ptr<FileReadJob>> done;
     for (auto it = file_read_jobs_.begin(); it != file_read_jobs_.end();) {
-        FileReadJob& job = **it;
-        bool wanted      = states == nullptr;
-        if (!wanted) {
-            for (TensorState* state : *states) {
-                auto found = file_read_states_.find(state);
-                if (found != file_read_states_.end() && found->second == &job) {
-                    wanted = true;
-                    break;
-                }
-            }
+        bool wanted = states == nullptr;
+        for (size_t i = 0; !wanted && i < states->size(); ++i) {
+            auto found = file_read_states_.find((*states)[i]);
+            wanted     = found != file_read_states_.end() && found->second == it->get();
         }
-        if (!wanted) {
+        if (wanted) {
+            done.push_back(std::move(*it));
+            it = file_read_jobs_.erase(it);
+        } else {
             ++it;
-            continue;
         }
+    }
+    bool ok = true;
+    std::vector<ParamsStorageBlock*> failed_blocks;
+    for (auto& job : done) {
         bool read = false;
         try {
-            read = job.ticket.wait();
+            read = job->ticket.wait();
         } catch (const std::exception& e) {
             LOG_WARN("model manager background weight read failed: %s", e.what());
         } catch (...) {
             LOG_WARN("model manager background weight read failed");
         }
-        job.ticket.reset();
-        for (TensorState* state : job.states) {
+        job->ticket.reset();
+        for (TensorState* state : job->states) {
             file_read_states_.erase(state);
             if (read && state != nullptr) {
                 state->loaded_to_params_backend = true;
             }
         }
-        std::vector<ParamsStorageBlock*> failed_blocks;
         if (!read) {
-            // Free the speculative buffers; the next use reads these weights synchronously.
-            LOG_WARN("model manager background read of %zu tensors failed; they will load on use", job.states.size());
-            failed_blocks = job.storage_blocks;
-            ok            = false;
-        }
-        it = file_read_jobs_.erase(it);
-        for (ParamsStorageBlock* block : failed_blocks) {
-            if (std::any_of(params_storage_blocks_.begin(), params_storage_blocks_.end(),
-                            [&](const auto& owned) { return owned.get() == block; })) {
-                free_params_storage_block(*block);
-                erase_params_storage_block(block);
+            LOG_WARN("model manager background read of %zu tensors failed; they will load on use", job->states.size());
+            ok = false;
+            if (free_failed) {
+                failed_blocks.insert(failed_blocks.end(), job->storage_blocks.begin(), job->storage_blocks.end());
             }
+        }
+    }
+    for (ParamsStorageBlock* block : failed_blocks) {
+        if (std::any_of(params_storage_blocks_.begin(), params_storage_blocks_.end(),
+                        [&](const auto& owned) { return owned.get() == block; })) {
+            free_params_storage_block(*block);
+            erase_params_storage_block(block);
         }
     }
     return ok;
@@ -453,13 +452,14 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
         return WeightReadResult::Nothing;
     }
     // Commit reads that already finished so the window counts only bytes still in flight.
-    for (auto it = file_read_jobs_.begin(); it != file_read_jobs_.end();) {
-        auto next = std::next(it);
-        if (!(*it)->ticket.pending()) {
-            std::vector<TensorState*> done = (*it)->states;
-            finish_file_reads(&done);
+    std::vector<TensorState*> done;
+    for (const auto& job : file_read_jobs_) {
+        if (!job->ticket.pending()) {
+            done.insert(done.end(), job->states.begin(), job->states.end());
         }
-        it = next;
+    }
+    if (!done.empty()) {
+        finish_file_reads(&done);
     }
 
     std::vector<TensorState*> required_states;
@@ -528,9 +528,12 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
     }
 
     {
-        // Build the loader's file table here so the worker only ever reads it.
-        std::lock_guard<std::recursive_mutex> lock(file_read_mutex_);
-        model_loader_.process_model_files(enable_mmap_, writable_mmap_);
+        // Build the loader's file table here so the worker only reads it. A busy worker means it is
+        // already built: loader changes drain the queue first.
+        std::unique_lock<std::recursive_mutex> lock(file_read_mutex_, std::try_to_lock);
+        if (lock.owns_lock()) {
+            model_loader_.process_model_files(enable_mmap_, writable_mmap_);
+        }
     }
     auto job            = std::make_unique<FileReadJob>();
     job->states         = std::move(states);

@@ -1344,8 +1344,8 @@ void ModelManager::release_compute_staging_blocks(bool force,
 }
 
 void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
-    // The file read thread may still be writing into this buffer.
-    finish_file_reads(&block.states);
+    // The file read thread may still be writing into this buffer; the caller owns the blocks.
+    finish_file_reads(&block.states, false);
     if (block.buffer != nullptr) {
         note_device_release(block.buffer);
         ggml_backend_buffer_free(block.buffer);

@@ -151,8 +151,8 @@ private:
     void clear_all_prefetched_params();
     void release_prefetch();
     // Waits for queued host reads of these states (all when null) and marks the read weights loaded.
-    // Returns false when a read failed; the failed states stay unloaded and reload synchronously.
-    bool finish_file_reads(const std::vector<TensorState*>* states = nullptr);
+    // A failed read leaves its states unloaded (they reload on use) and frees its blocks if free_failed.
+    bool finish_file_reads(const std::vector<TensorState*>* states = nullptr, bool free_failed = true);
 
     bool resolve_required_tensor_states(const std::vector<ggml_tensor*>& tensors,
                                         std::vector<TensorState*>& required_states,
@@ -233,6 +233,7 @@ public:
     }
 
     void set_n_threads(int n_threads) {
+        std::lock_guard<std::recursive_mutex> lock(file_read_mutex_);
         n_threads_ = n_threads;
         model_loader_.set_n_threads(n_threads);
     }
