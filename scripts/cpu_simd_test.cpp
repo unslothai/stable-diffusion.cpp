@@ -1,6 +1,7 @@
 // Standalone check of the CPU custom-op vector kernels against the scalar loops
 // they replace (bytewise), plus a single-thread timing mode:
-//   g++ -std=c++17 -O3 -I src scripts/cpu_simd_test.cpp src/core/cpu/simd.cpp && ./a.out [--bench]
+//   g++ -std=c++17 -O3 -ffp-contract=off -I src scripts/cpu_simd_test.cpp src/core/cpu/simd.cpp && ./a.out [--bench]
+// (-ffp-contract=off matches the CMake build of these files; Clang also gets it from a pragma.)
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -153,7 +154,7 @@ static void test_grid() {
             for (int64_t k : {16, 3072, 12288, 1 << 20})
                 for (int64_t align : {2, 8})
                     for (int nth : {1, 3, 8, 48}) {
-                        const TileGrid grid(rows, n, k, 32, align);
+                        const TileGrid grid(rows, n, k, 32, nth, align);
                         std::vector<int> seen(rows * n, 0);
                         for (int ith = 0; ith < nth; ++ith) {
                             int64_t begin, end;
@@ -193,7 +194,7 @@ static void bench() {
         for (int64_t index = 0; index < rows * n; ++index)
             ref[index] = i8_reference(&a[(index / n) * k], &w[(index % n) * k], k);
     }, 1);
-    const TileGrid grid(rows, n, k, 32);
+    const TileGrid grid(rows, n, k, 32, 1);
     const double vec = seconds([&] {
         uint32_t sums[32 * 64];
         for (int64_t t = 0; t < grid.tiles; ++t) {

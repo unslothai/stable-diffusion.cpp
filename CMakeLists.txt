@@ -325,6 +325,18 @@ if(MSVC)
     target_compile_options(${SD_LIB} PRIVATE $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/EHsc->)
 endif()
 
+# The CPU custom-op kernels match the scalar ggml MUL / ADD rounding bit for bit,
+# so the compiler must not fuse their multiplies and adds (GCC defaults to
+# -ffp-contract=fast and fuses even vector intrinsics when FMA is available).
+if(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(
+        src/core/cpu/simd.cpp
+        src/core/cpu/modulate.cpp
+        src/core/cpu/int8.cpp
+        src/core/cpu/w4.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+
 if(APPLE)
     sd_set_macos_rpaths(${SD_LIB})
 endif()

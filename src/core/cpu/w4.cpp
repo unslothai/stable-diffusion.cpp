@@ -77,9 +77,13 @@ namespace sd_cpu {
         const auto* sr      = op.s_rel ? static_cast<const uint8_t*>(op.s_rel->data) : nullptr;
         const auto to_float = ggml_get_type_traits(GGML_TYPE_F8_E4M3)->to_float;
         constexpr int64_t row_block = 64;
-        const simd::TileGrid grid(e.rows, n, a4 ? k : k * 4, row_block, a4 ? 2 : 8);
+        const simd::TileGrid grid(e.rows, n, a4 ? k : k * 4, row_block, nth, a4 ? 2 : 8);
         // The scalar W4A8 loop only visits whole 16-element groups.
         const int64_t groups = k / 16, kk = groups * 16;
+        int64_t begin, end, loaded = -1;
+        grid.range(ith, nth, &begin, &end);
+        if (begin >= end)
+            return;
         std::vector<int8_t> unpacked;
         std::vector<float> panels;
         std::vector<uint32_t> isums;
@@ -91,17 +95,15 @@ namespace sd_cpu {
             panels.resize(size_t(grid.col_block * kk));
             fsums.resize(size_t(row_block * 8));
         }
-        int64_t begin, end, loaded = -1;
-        grid.range(ith, nth, &begin, &end);
         for (int64_t t = begin; t < end; ++t) {
             int64_t r0, rr, c0, cc;
             grid.tile(t, &r0, &rr, &c0, &cc);
             if (c0 != loaded) {
                 loaded = c0;
                 for (int64_t c = 0; c < (a4 ? cc : (cc + 7) / 8 * 8); ++c) {
-                    const int64_t col  = c0 + c;
-                    const auto* packed = w + col * (k / 2);
+                    const int64_t col = c0 + c;
                     if (a4) {
+                        const auto* packed = w + col * (k / 2);
                         for (int64_t i = 0; i < k; ++i) {
                             const int nibble       = (packed[i / 2] >> (4 * (i % 2))) & 15;
                             unpacked[c * k + i] = int8_t((nibble ^ 8) - 8);
@@ -114,6 +116,7 @@ namespace sd_cpu {
                             panel[i * 8] = 0.f;
                         continue;
                     }
+                    const auto* packed = w + col * (k / 2);
                     for (int64_t g = 0; g < groups; ++g) {
                         float relative;
                         to_float(sr + col * groups + g, &relative, 1);

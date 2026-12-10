@@ -1,5 +1,13 @@
 #include "core/cpu/simd.h"
 
+// Vector multiply and add must stay separate instructions to match the scalar
+// rounding. Clang honours this pragma; GCC builds get -ffp-contract=off from
+// CMakeLists.txt (GCC may otherwise fuse even intrinsic mul + add); MSVC does
+// not contract unless /fp:contract is given.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+
 #include <cstdlib>
 #include <cstring>
 
@@ -11,6 +19,7 @@
 #define SD_TARGET_AVX2
 #define SD_TARGET_AVX
 #else
+#include <cpuid.h>
 #define SD_TARGET_AVX2 __attribute__((target("avx2")))
 #define SD_TARGET_AVX __attribute__((target("avx")))
 #endif
@@ -52,24 +61,39 @@ namespace sd_cpu::simd {
 
 #if defined(SD_SIMD_X86)
         bool cpu_has_avx2() {
+            unsigned regs[4] = {};
+            auto cpuid       = [&](unsigned leaf, unsigned sub) {
 #if defined(_MSC_VER) && !defined(__clang__)
-            int info[4];
-            __cpuid(info, 0);
-            if (info[0] < 7) {
-                return false;
-            }
-            __cpuid(info, 1);
-            const bool osxsave = (info[2] & (1 << 27)) != 0;
-            const bool avx     = (info[2] & (1 << 28)) != 0;
-            if (!osxsave || !avx || (_xgetbv(0) & 6) != 6) {
-                return false;
-            }
-            __cpuidex(info, 7, 0);
-            return (info[1] & (1 << 5)) != 0;
+                int info[4];
+                __cpuidex(info, int(leaf), int(sub));
+                for (int i = 0; i < 4; ++i)
+                    regs[i] = unsigned(info[i]);
 #else
-            __builtin_cpu_init();
-            return __builtin_cpu_supports("avx2");
+                __cpuid_count(leaf, sub, regs[0], regs[1], regs[2], regs[3]);
 #endif
+            };
+            cpuid(0, 0);
+            if (regs[0] < 7) {
+                return false;
+            }
+            cpuid(1, 0);
+            const bool osxsave = (regs[2] & (1u << 27)) != 0;
+            const bool avx     = (regs[2] & (1u << 28)) != 0;
+            if (!osxsave || !avx) {
+                return false;
+            }
+#if defined(_MSC_VER) && !defined(__clang__)
+            const unsigned long long xcr0 = _xgetbv(0);
+#else
+            unsigned xcr0_lo, xcr0_hi;
+            __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            const unsigned long long xcr0 = (static_cast<unsigned long long>(xcr0_hi) << 32) | xcr0_lo;
+#endif
+            if ((xcr0 & 6) != 6) {
+                return false;
+            }
+            cpuid(7, 0);
+            return (regs[1] & (1u << 5)) != 0;
         }
 
         // ---- SSE2 (x86-64 baseline) ----
@@ -283,11 +307,9 @@ namespace sd_cpu::simd {
                 k.name     = "avx2";
                 k.modulate = modulate_avx;
                 SD_SIMD_FILL_TILES(k, i8_tile_avx2);
-#if !defined(__FMA__)
-                // The scalar W4A8 loop in this build cannot be contracted (no FMA
-                // in the baseline ISA), so separate vector mul + add match it.
+                // w4.cpp is built with -ffp-contract=off, so its scalar W4A8 loop
+                // rounds each multiply and add separately, like this kernel.
                 k.w4a8 = w4a8_panel_avx2;
-#endif
             } else {
                 k.name     = "sse2";
                 k.modulate = modulate_sse2;

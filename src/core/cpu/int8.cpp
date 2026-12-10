@@ -59,7 +59,7 @@ namespace sd_cpu {
         const auto* ws   = op.weight_scale ? static_cast<const float*>(op.weight_scale->data) : nullptr;
         const auto* bias = op.bias ? static_cast<const float*>(op.bias->data) : nullptr;
         constexpr int64_t row_block = 32;
-        const simd::TileGrid grid(e.rows, n, k, row_block);
+        const simd::TileGrid grid(e.rows, n, k, row_block, nth);
         uint32_t sums[row_block * 64];
         int64_t begin, end;
         grid.range(ith, nth, &begin, &end);
