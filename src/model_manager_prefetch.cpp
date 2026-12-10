@@ -425,18 +425,28 @@ bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states) {
                 state->loaded_to_params_backend = true;
             }
         }
+        std::vector<ParamsStorageBlock*> failed_blocks;
         if (!read) {
-            // The buffers stay allocated; the next use reads these weights synchronously.
+            // Free the speculative buffers; the next use reads these weights synchronously.
             LOG_WARN("model manager background read of %zu tensors failed; they will load on use", job.states.size());
-            ok = false;
+            failed_blocks = job.storage_blocks;
+            ok            = false;
         }
         it = file_read_jobs_.erase(it);
+        for (ParamsStorageBlock* block : failed_blocks) {
+            if (std::any_of(params_storage_blocks_.begin(), params_storage_blocks_.end(),
+                            [&](const auto& owned) { return owned.get() == block; })) {
+                free_params_storage_block(*block);
+                erase_params_storage_block(block);
+            }
+        }
     }
     return ok;
 }
 
 WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tensor*>& tensors) {
-    if (prefetch_disabled_ || enable_mmap_ || tensors.empty()) {
+    // imatrix collection updates the statistics weight conversion reads; keep reads on demand then.
+    if (prefetch_disabled_ || enable_mmap_ || tensors.empty() || sd_get_backend_eval_callback() != nullptr) {
         return WeightReadResult::Nothing;
     }
     // Commit reads that already finished so the window counts only bytes still in flight.
@@ -497,8 +507,9 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
     if (in_flight > 0 && add_bytes(in_flight, bytes) > FILE_READ_AHEAD_BYTES) {
         return WeightReadResult::Full;
     }
+    // Buffers of reads still in flight are allocated but may not be resident yet.
     const int64_t available = sd_available_host_memory_bytes();
-    if (available >= 0 && (int64_t)bytes + FILE_READ_HOST_MARGIN > available) {
+    if (available >= 0 && (int64_t)add_bytes(in_flight, bytes) + FILE_READ_HOST_MARGIN > available) {
         return WeightReadResult::Full;
     }
 
@@ -513,6 +524,11 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
         return WeightReadResult::Full;
     }
 
+    {
+        // Build the loader's file table here so the worker only ever reads it.
+        std::lock_guard<std::recursive_mutex> lock(file_read_mutex_);
+        model_loader_.process_model_files(enable_mmap_, writable_mmap_);
+    }
     auto job            = std::make_unique<FileReadJob>();
     job->states         = std::move(states);
     job->storage_blocks = std::move(created_storage_blocks);
@@ -525,12 +541,8 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
         file_read_queue_ = std::make_unique<sd::weights::FileReadQueue>();
     }
     std::vector<TensorState*> read_states = raw->states;
-    raw->ticket                           = file_read_queue_->enqueue([this, read_states]() {
-        const int64_t t0 = ggml_time_ms();
-        const bool ok    = load_tensors(read_states, false);
-        LOG_DEBUG("model manager read %zu tensors ahead in %.2fs", read_states.size(), (ggml_time_ms() - t0) / 1000.f);
-        return ok;
-    });
+    // No logging on the worker: a log callback may dispatch to the thread waiting on this read.
+    raw->ticket = file_read_queue_->enqueue([this, read_states]() { return load_tensors(read_states, false); });
     file_read_jobs_.push_back(std::move(job));
     LOG_DEBUG("model manager queued a background read of %zu tensors (%6.2f MB)",
               raw->states.size(), bytes / (1024.f * 1024.f));
