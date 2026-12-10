@@ -25,7 +25,7 @@
 #define SD_TARGET_AVX2 __attribute__((target("avx2")))
 #define SD_TARGET_AVX __attribute__((target("avx")))
 #endif
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif (defined(__aarch64__) && defined(__ARM_NEON)) || defined(_M_ARM64)
 #define SD_SIMD_NEON 1
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <arm64_neon.h>
@@ -199,7 +199,7 @@ namespace sd_cpu::simd {
         modulate_scalar(out, x, scale, scale_broadcast, shift, shift_broadcast, end, n);
     }
 
-#if !defined(__FMA__)
+#if !defined(__FMA__) && !defined(__FMA4__)
     // Each lane adds its products in the scalar order.
     template <int R>
     SD_TARGET_AVX2 static void w4a8_rows_avx2(const float* panel, const int8_t* x, int64_t ldx, int64_t k, float* sums, int64_t lds) {
@@ -305,7 +305,7 @@ namespace sd_cpu::simd {
             k.name     = "avx2";
             k.modulate = modulate_avx;
             SD_SIMD_FILL_TILES(k, i8_tile_avx2);
-#if !defined(__FMA__)
+#if !defined(__FMA__) && !defined(__FMA4__)
             // Only builds without FMA: there the scalar W4A8 loop cannot be contracted either.
             k.w4a8 = w4a8_panel_avx2;
 #endif
