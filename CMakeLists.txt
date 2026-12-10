@@ -325,12 +325,8 @@ if(MSVC)
     target_compile_options(${SD_LIB} PRIVATE $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/EHsc->)
 endif()
 
-# The CPU custom-op kernels match the scalar rounding bit for bit, so the compiler
-# must not fuse their multiplies and adds (GCC defaults to -ffp-contract=fast and
-# fuses even vector intrinsics when FMA is available). The scalar loops they
-# replace never fused here (volatile stores in modulate, branches in the INT8
-# epilogue). w4.cpp is left alone: its unchanged W4A8 loop must keep the build's
-# own contraction behaviour.
+# Bit-identical CPU kernels: no fused multiply-add. w4.cpp keeps the build's
+# contraction for its unchanged scalar W4A8 loop.
 set(SD_CPU_NO_CONTRACT_SOURCES src/core/cpu/simd.cpp src/core/cpu/modulate.cpp src/core/cpu/int8.cpp)
 if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set_source_files_properties(${SD_CPU_NO_CONTRACT_SOURCES} PROPERTIES COMPILE_OPTIONS "/clang:-ffp-contract=off")

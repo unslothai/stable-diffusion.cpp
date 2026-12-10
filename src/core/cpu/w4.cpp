@@ -56,16 +56,10 @@ namespace sd_cpu {
         }
     }
 
-    // Tiled version: W4A4 unpacks a column block to int8 and reuses the exact int8
-    // dot kernel; W4A8 dequantizes 8-column float panels (same products as the
-    // scalar loop) and keeps each output's in-order float sum in one vector lane.
     static void multiply_w4(ggml_tensor* dst, int ith, int nth, void* data) {
         auto& e        = *static_cast<W4Execution*>(data);
         const auto& op = e.op;
         const bool a4  = op.kind == SDW4Kind::W4A4;
-        // A few rows cannot amortize the per-worker unpack / dequant of whole
-        // column blocks; keep the per-output loop there.
-        // Fewer than 8 output columns would leave W4A8 panel lanes idle.
         if ((!a4 && (!simd::has_w4a8_panel() || op.weight->ne[1] < 8)) || e.rows < 8) {
             multiply_w4_scalar(dst, ith, nth, data);
             return;
@@ -82,7 +76,6 @@ namespace sd_cpu {
         constexpr int64_t row_block = 64;
         const simd::TileGrid grid(e.rows, n, a4 ? k : k * 4, row_block, nth, a4 ? 2 : 8);
         if (grid.tiles < nth) {
-            // Too few tiles to occupy every worker: the per-output loop spreads better.
             multiply_w4_scalar(dst, ith, nth, data);
             return;
         }
@@ -144,8 +137,7 @@ namespace sd_cpu {
                         const int64_t row = r0 + r, col = c0 + c;
                         int32_t signed_sum;
                         std::memcpy(&signed_sum, &isums[r * cc + c], sizeof(signed_sum));
-                        // volatile: the scalar loop joins this with the W4A8 branch before the
-                        // bias add, so compilers do not fuse it there; do not fuse it here either.
+                        // volatile: the scalar loop never fuses this with the bias add.
                         volatile float value    = float(signed_sum) * xs[row] * ws[col];
                         e.output[row * n + col] = value + (bias ? bias[col] : 0.f);
                     }

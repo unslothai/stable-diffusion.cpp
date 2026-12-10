@@ -71,7 +71,6 @@ namespace sd_cpu {
             e.output[row * n + column] = value;
         };
         if (grid.tiles < nth) {
-            // Too few tiles to occupy every worker: spread single outputs like the scalar loop.
             for (int64_t index = ith; index < e.rows * n; index += nth) {
                 const int64_t row = index / n, column = index % n;
                 uint32_t sum;
@@ -86,7 +85,6 @@ namespace sd_cpu {
         for (int64_t t = begin; t < end; ++t) {
             int64_t r0, rr, c0, cc;
             grid.tile(t, &r0, &rr, &c0, &cc);
-            // Integer sums wrap like the scalar uint32_t loop, so any order gives the same bits.
             simd::i8_dot_block(e.quant + r0 * k, k, rr, w + c0 * k, k, cc, k, sums, cc);
             for (int64_t r = 0; r < rr; ++r)
                 for (int64_t c = 0; c < cc; ++c)

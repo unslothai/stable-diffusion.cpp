@@ -25,8 +25,6 @@ namespace sd_cpu {
         const auto* x       = dst->src[0];
         const auto* scale   = dst->src[1];
         const auto* shift   = dst->src[2];
-        // Contiguous rows (or one broadcast value per row) go to the vector kernel;
-        // other layouts keep the per-element index path.
         auto row_ok = [&](const ggml_tensor* t) {
             return !t || (t->ne[0] == width && t->nb[0] == sizeof(float)) || t->ne[0] == 1;
         };
