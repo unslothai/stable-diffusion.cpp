@@ -63,8 +63,8 @@ namespace sd_cpu::simd {
                       const int8_t* w, int64_t ldw, int64_t cols,
                       int64_t k, uint32_t* sums, int64_t lds);
 
-    // True when w4a8_dot_panel has a vector path (AVX2); otherwise callers keep
-    // their scalar loop.
+    // True when w4a8_dot_panel has a vector path (AVX2, in builds whose ISA has no
+    // FMA); otherwise callers keep their scalar loop.
     bool has_w4a8_panel();
 
     // panel holds k x 8 dequantized weights, panel[i * 8 + c] for 8 columns.

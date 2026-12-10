@@ -80,6 +80,11 @@ namespace sd_cpu {
         const auto to_float = ggml_get_type_traits(GGML_TYPE_F8_E4M3)->to_float;
         constexpr int64_t row_block = 64;
         const simd::TileGrid grid(e.rows, n, a4 ? k : k * 4, row_block, nth, a4 ? 2 : 8);
+        if (grid.tiles < nth) {
+            // Too few tiles to occupy every worker: the per-output loop spreads better.
+            multiply_w4_scalar(dst, ith, nth, data);
+            return;
+        }
         // The scalar W4A8 loop only visits whole 16-element groups.
         const int64_t groups = k / 16, kk = groups * 16;
         int64_t begin, end, loaded = -1;
@@ -138,7 +143,9 @@ namespace sd_cpu {
                         const int64_t row = r0 + r, col = c0 + c;
                         int32_t signed_sum;
                         std::memcpy(&signed_sum, &isums[r * cc + c], sizeof(signed_sum));
-                        const float value      = float(signed_sum) * xs[row] * ws[col];
+                        // volatile: the scalar loop joins this with the W4A8 branch before the
+                        // bias add, so compilers do not fuse it there; do not fuse it here either.
+                        volatile float value    = float(signed_sum) * xs[row] * ws[col];
                         e.output[row * n + col] = value + (bias ? bias[col] : 0.f);
                     }
                 continue;

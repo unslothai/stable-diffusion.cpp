@@ -14,6 +14,12 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #define SD_SIMD_X86 1
 #include <immintrin.h>
+#if defined(_MSC_VER) && defined(__clang__)
+// clang-cl before 19 declares AVX / AVX2 intrinsics in <immintrin.h> only when the
+// whole translation unit targets them; the target attributes below need them anyway.
+#include <avxintrin.h>
+#include <avx2intrin.h>
+#endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #define SD_TARGET_AVX2
@@ -311,9 +317,12 @@ namespace sd_cpu::simd {
                 k.name     = "avx2";
                 k.modulate = modulate_avx;
                 SD_SIMD_FILL_TILES(k, i8_tile_avx2);
-                // w4.cpp is built with -ffp-contract=off, so its scalar W4A8 loop
-                // rounds each multiply and add separately, like this kernel.
+#if !defined(__FMA__)
+                // Without FMA in the build's ISA the scalar W4A8 loop cannot be
+                // contracted, so this kernel's separate multiply + add match it.
+                // FMA builds keep that loop (it is the unchanged base code).
                 k.w4a8 = w4a8_panel_avx2;
+#endif
             } else {
                 k.name     = "sse2";
                 k.modulate = modulate_sse2;

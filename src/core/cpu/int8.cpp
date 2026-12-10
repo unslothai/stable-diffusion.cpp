@@ -60,6 +60,26 @@ namespace sd_cpu {
         const auto* bias = op.bias ? static_cast<const float*>(op.bias->data) : nullptr;
         constexpr int64_t row_block = 32;
         const simd::TileGrid grid(e.rows, n, k, row_block, nth);
+        auto finish = [&](int64_t row, int64_t column, uint32_t sum) {
+            int32_t signed_sum;
+            std::memcpy(&signed_sum, &sum, sizeof(signed_sum));
+            float value = float(signed_sum) * e.scales[row];
+            if (ws)
+                value *= ws[column];
+            if (bias)
+                value += bias[column];
+            e.output[row * n + column] = value;
+        };
+        if (grid.tiles < nth) {
+            // Too few tiles to occupy every worker: spread single outputs like the scalar loop.
+            for (int64_t index = ith; index < e.rows * n; index += nth) {
+                const int64_t row = index / n, column = index % n;
+                uint32_t sum;
+                simd::i8_dot_block(e.quant + row * k, k, 1, w + column * k, k, 1, k, &sum, 1);
+                finish(row, column, sum);
+            }
+            return;
+        }
         uint32_t sums[row_block * 64];
         int64_t begin, end;
         grid.range(ith, nth, &begin, &end);
@@ -68,20 +88,9 @@ namespace sd_cpu {
             grid.tile(t, &r0, &rr, &c0, &cc);
             // Integer sums wrap like the scalar uint32_t loop, so any order gives the same bits.
             simd::i8_dot_block(e.quant + r0 * k, k, rr, w + c0 * k, k, cc, k, sums, cc);
-            for (int64_t r = 0; r < rr; ++r) {
-                const int64_t row = r0 + r;
-                for (int64_t c = 0; c < cc; ++c) {
-                    const int64_t column = c0 + c;
-                    int32_t signed_sum;
-                    std::memcpy(&signed_sum, &sums[r * cc + c], sizeof(signed_sum));
-                    float value = float(signed_sum) * e.scales[row];
-                    if (ws)
-                        value *= ws[column];
-                    if (bias)
-                        value += bias[column];
-                    e.output[row * n + column] = value;
-                }
-            }
+            for (int64_t r = 0; r < rr; ++r)
+                for (int64_t c = 0; c < cc; ++c)
+                    finish(r0 + r, c0 + c, sums[r * cc + c]);
         }
     }
     static bool overlaps(const ggml_tensor* dst, const ggml_tensor* src) {
