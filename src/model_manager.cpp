@@ -106,6 +106,7 @@ static bool device_supports_param_op(ggml_backend_dev_t device,
 }
 
 ModelManager::~ModelManager() {
+    finish_file_reads();
     release_all();
     release_prefetch();
 }
@@ -443,6 +444,8 @@ bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tenso
 }
 
 bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states) {
+    // Weights read ahead on the file read thread; a failed read reloads below.
+    finish_file_reads(&states);
     std::vector<TensorState*> need_load;
     need_load.reserve(states.size());
     for (TensorState* state : states) {
@@ -1102,7 +1105,9 @@ bool ModelManager::load_tensor_parts(TensorState& state) {
     return true;
 }
 
-bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
+bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool mark_loaded) {
+    // The file read thread and this thread share model_loader_.
+    std::lock_guard<std::recursive_mutex> file_lock(file_read_mutex_);
     using ReadGroup = std::pair<ModelLoader::FileId, SDVersion>;
     using ReadBatch = std::map<std::string, std::vector<ggml_tensor*>>;
     std::map<ReadGroup, std::vector<ReadBatch>> groups;
@@ -1182,7 +1187,8 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
                 return true;
             };
             const auto file = group.first.first;
-            bool success    = file == 0 ? model_loader_.load_tensors(callback, enable_mmap_, &names)
+            // Background reads stay quiet: their progress would interleave with the sampler's.
+            bool success    = file == 0 ? model_loader_.load_tensors(callback, enable_mmap_, &names, mark_loaded)
                                         : source_loader(file).load_file_tensors(file, group.first.second, callback, names, enable_mmap_);
             if (!success || loaded != names)
                 return false;
@@ -1195,9 +1201,11 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
             }
         }
     }
-    for (auto* state : states) {
-        if (state != nullptr)
-            state->loaded_to_params_backend = true;
+    if (mark_loaded) {
+        for (auto* state : states) {
+            if (state != nullptr)
+                state->loaded_to_params_backend = true;
+        }
     }
     return true;
 }
@@ -1334,6 +1342,8 @@ void ModelManager::release_compute_staging_blocks(bool force,
 }
 
 void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
+    // The file read thread may still be writing into this buffer.
+    finish_file_reads(&block.states);
     if (block.buffer != nullptr) {
         note_device_release(block.buffer);
         ggml_backend_buffer_free(block.buffer);

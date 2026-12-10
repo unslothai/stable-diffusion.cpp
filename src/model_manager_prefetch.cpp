@@ -1,9 +1,12 @@
 #include "model_manager.h"
 
 #include <algorithm>
+#include <iterator>
+#include <unordered_set>
 #include <utility>
 
 #include "core/ggml_extend_backend.h"
+#include "core/host_memory.h"
 #include "core/util.h"
 
 ggml_backend_t ModelManager::prefetch_backend_for(ggml_backend_t compute_backend) {
@@ -374,4 +377,162 @@ void ModelManager::release_prefetch() {
         }
     }
     prefetch_backends_.clear();
+}
+
+// Ported from leejet/stable-diffusion.cpp #2553 (multi-segment weight prefetch): a segmented graph reads
+// the weights of the next few segments from their files on a background thread while the current segment
+// computes, so the first pass over a streamed model no longer waits for each segment's file read in turn.
+static constexpr size_t FILE_READ_AHEAD_BYTES   = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+static constexpr int64_t FILE_READ_HOST_MARGIN = 2LL * 1024LL * 1024LL * 1024LL;
+
+static size_t add_bytes(size_t a, size_t b) {
+    return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+}
+
+bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states) {
+    if (file_read_jobs_.empty()) {
+        return true;
+    }
+    bool ok = true;
+    for (auto it = file_read_jobs_.begin(); it != file_read_jobs_.end();) {
+        FileReadJob& job = **it;
+        bool wanted      = states == nullptr;
+        if (!wanted) {
+            for (TensorState* state : *states) {
+                auto found = file_read_states_.find(state);
+                if (found != file_read_states_.end() && found->second == &job) {
+                    wanted = true;
+                    break;
+                }
+            }
+        }
+        if (!wanted) {
+            ++it;
+            continue;
+        }
+        bool read = false;
+        try {
+            read = job.ticket.wait();
+        } catch (const std::exception& e) {
+            LOG_WARN("model manager background weight read failed: %s", e.what());
+        } catch (...) {
+            LOG_WARN("model manager background weight read failed");
+        }
+        job.ticket.reset();
+        for (TensorState* state : job.states) {
+            file_read_states_.erase(state);
+            if (read && state != nullptr) {
+                state->loaded_to_params_backend = true;
+            }
+        }
+        if (!read) {
+            // The buffers stay allocated; the next use reads these weights synchronously.
+            LOG_WARN("model manager background read of %zu tensors failed; they will load on use", job.states.size());
+            ok = false;
+        }
+        it = file_read_jobs_.erase(it);
+    }
+    return ok;
+}
+
+WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tensor*>& tensors) {
+    if (prefetch_disabled_ || enable_mmap_ || tensors.empty()) {
+        return WeightReadResult::Nothing;
+    }
+    // Commit reads that already finished so the window counts only bytes still in flight.
+    for (auto it = file_read_jobs_.begin(); it != file_read_jobs_.end();) {
+        auto next = std::next(it);
+        if (!(*it)->ticket.pending()) {
+            std::vector<TensorState*> done = (*it)->states;
+            finish_file_reads(&done);
+        }
+        it = next;
+    }
+
+    std::vector<TensorState*> required_states;
+    if (!resolve_required_tensor_states(tensors, required_states)) {
+        return WeightReadResult::Nothing;
+    }
+    std::vector<TensorState*> states;
+    std::unordered_set<const ggml_tensor*> seen;
+    size_t bytes = 0;
+    for (TensorState* state : required_states) {
+        if (state == nullptr || state->tensor == nullptr || should_ignore(*state) ||
+            is_optional_missing_tensor(state->name)) {
+            continue;
+        }
+        if (state->loaded_to_params_backend || file_read_states_.count(state) != 0 ||
+            state->residency_mode != ResidencyMode::ParamBackend || state->params_follow_compute_backend ||
+            state->split_buffer_type != nullptr || state->tensor->view_src != nullptr ||
+            state->tensor->data != nullptr || state->tensor->buffer != nullptr || state->pin_count > 0 ||
+            state->compute_backend == nullptr || state->compute_backend == state->params_backend ||
+            sd_backend_is_cpu(state->compute_backend) || state->usage_op == GGML_OP_CUSTOM) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = params_buffer_type_for(*state);
+        if (buft == nullptr || !ggml_backend_buft_is_host(buft)) {
+            continue;
+        }
+        if (!state->metadata_validated) {
+            if (!validate_tensor(*state)) {
+                continue;
+            }
+            state->metadata_validated = true;
+        }
+        if (!seen.insert(state->tensor).second) {
+            continue;
+        }
+        states.push_back(state);
+        bytes = add_bytes(bytes, ggml_nbytes(state->tensor));
+    }
+    if (states.empty()) {
+        return WeightReadResult::Nothing;
+    }
+
+    size_t in_flight = 0;
+    for (const auto& job : file_read_jobs_) {
+        in_flight = add_bytes(in_flight, job->bytes);
+    }
+    // The nearest segment is always admitted; later ones wait while the window is full.
+    if (in_flight > 0 && add_bytes(in_flight, bytes) > FILE_READ_AHEAD_BYTES) {
+        return WeightReadResult::Full;
+    }
+    const int64_t available = sd_available_host_memory_bytes();
+    if (available >= 0 && (int64_t)bytes + FILE_READ_HOST_MARGIN > available) {
+        return WeightReadResult::Full;
+    }
+
+    std::vector<ParamsStorageBlock*> created_storage_blocks;
+    if (!alloc_params_buffers(states, created_storage_blocks)) {
+        for (ParamsStorageBlock* block : created_storage_blocks) {
+            if (block != nullptr) {
+                free_params_storage_block(*block);
+                erase_params_storage_block(block);
+            }
+        }
+        return WeightReadResult::Full;
+    }
+
+    auto job            = std::make_unique<FileReadJob>();
+    job->states         = std::move(states);
+    job->storage_blocks = std::move(created_storage_blocks);
+    job->bytes          = bytes;
+    FileReadJob* raw    = job.get();
+    for (TensorState* state : raw->states) {
+        file_read_states_[state] = raw;
+    }
+    if (file_read_queue_ == nullptr) {
+        file_read_queue_ = std::make_unique<sd::weights::FileReadQueue>();
+    }
+    std::vector<TensorState*> read_states = raw->states;
+    raw->ticket                           = file_read_queue_->enqueue([this, read_states]() {
+        const int64_t t0 = ggml_time_ms();
+        const bool ok    = load_tensors(read_states, false);
+        LOG_DEBUG("model manager read %zu tensors ahead in %.2fs", read_states.size(), (ggml_time_ms() - t0) / 1000.f);
+        return ok;
+    });
+    file_read_jobs_.push_back(std::move(job));
+    LOG_DEBUG("model manager queued a background read of %zu tensors (%6.2f MB)",
+              raw->states.size(), bytes / (1024.f * 1024.f));
+    return WeightReadResult::Scheduled;
 }

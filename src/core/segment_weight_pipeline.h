@@ -33,7 +33,11 @@ namespace sd {
         size_t queued_segment_ = SIZE_MAX;
         bool enabled_          = true;
 
+        // Parameter-bearing segments whose file reads may run ahead of the current one.
+        static constexpr size_t READ_AHEAD_SEGMENTS = 8;
+
         size_t next_parameter_segment(size_t segment_index) const;
+        void read_ahead(size_t segment_index, DeviceResidencyManager& manager);
         std::vector<std::vector<ggml_tensor*>> preferred_eviction_order() const;
         void disable();
         void activate(size_t segment_index);
