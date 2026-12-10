@@ -27,6 +27,29 @@ static int failures = 0;
     } while (0)
 
 static std::mt19937 rng(1234);
+static int nan_payload_diffs = 0;
+
+// Bytewise float comparison. Lanes where both sides are NaN but the payloads differ are
+// counted separately (which NaN operand propagates is not fixed by the scalar code either:
+// a compiler may commute the operands of a multiply), every other difference is a failure.
+static bool same_floats(const float* a, const float* b, size_t n, const char* what) {
+    bool ok = true;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t x, y;
+        std::memcpy(&x, &a[i], 4);
+        std::memcpy(&y, &b[i], 4);
+        if (x == y)
+            continue;
+        if (std::isnan(a[i]) && std::isnan(b[i])) {
+            nan_payload_diffs++;
+            continue;
+        }
+        if (ok)
+            std::fprintf(stderr, "%s: index %zu expected %08x got %08x\n", what, i, x, y);
+        ok = false;
+    }
+    return ok;
+}
 
 // Scalar loops copied from the pre-vector sources.
 static void modulate_reference(float* out, const float* x, const float* scale, bool sb, const float* shift, bool hb, int64_t n) {
@@ -81,7 +104,7 @@ static void test_modulate() {
                     const bool hb   = shift_mode == 2;
                     modulate_reference(a.data(), x.data(), scale.data(), sb, sh, hb, n);
                     sd_cpu::simd::modulate_row(b.data(), x.data(), scale.data(), sb, sh, hb, n);
-                    CHECK(std::memcmp(a.data(), b.data(), (n + 1) * sizeof(float)) == 0, "modulate n=%lld sb=%d shift=%d specials=%d",
+                    CHECK(same_floats(a.data(), b.data(), n + 1, "modulate"), "modulate n=%lld sb=%d shift=%d specials=%d",
                           (long long)n, sb, shift_mode, specials);
                 }
 }
@@ -142,7 +165,7 @@ static void test_w4a8() {
                 for (int64_t r = 0; r < rows; ++r)
                     for (int64_t c = 0; c < 8; ++c) {
                         const float expected = w4a8_reference(&weights[c * k], &x[r * ldx], k);
-                        CHECK(std::memcmp(&expected, &sums[r * 8 + c], sizeof(float)) == 0, "w4a8 k=%lld rows=%lld r=%lld c=%lld",
+                        CHECK(same_floats(&expected, &sums[r * 8 + c], 1, "w4a8"), "w4a8 k=%lld rows=%lld r=%lld c=%lld",
                               (long long)k, (long long)rows, (long long)r, (long long)c);
                     }
             }
@@ -253,6 +276,8 @@ int main(int argc, char** argv) {
     test_grid();
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0)
         bench();
+    if (nan_payload_diffs)
+        std::printf("NaN payload differences (both sides NaN, not counted as failures): %d\n", nan_payload_diffs);
     if (failures) {
         std::printf("FAILED: %d\n", failures);
         return 1;
