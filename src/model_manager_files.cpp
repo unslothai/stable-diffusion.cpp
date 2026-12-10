@@ -36,6 +36,7 @@ std::vector<TensorStorage> ModelManager::find_tensor_sources(const TensorState& 
 }
 
 void ModelManager::invalidate_sources(const std::unordered_set<TensorState*>& states) {
+    finish_file_reads();
     auto affected = states;
     for (const auto& block : params_storage_blocks_) {
         if (std::any_of(block->states.begin(), block->states.end(), [&](TensorState* state) { return states.count(state) != 0; })) {
@@ -74,6 +75,7 @@ void ModelManager::invalidate_sources(const std::unordered_set<TensorState*>& st
 }
 
 bool ModelManager::set_loader(ModelLoader loader) {
+    finish_file_reads();
     if (!runtime_owners_.empty() || std::any_of(tensor_states_.begin(), tensor_states_.end(), [](const auto& state) {
             return state->pin_count != 0;
         })) {
@@ -121,6 +123,7 @@ bool ModelManager::set_loader(ModelLoader loader) {
 }
 
 bool ModelManager::add_file(const std::string& path, const std::string& prefix, ModelLoader::FileId* id, bool force) {
+    finish_file_reads();
     ModelLoader candidate = model_loader_;
     ModelLoader::FileId added_id;
     if (!candidate.add_file(path, prefix, &added_id, force) || !set_loader(std::move(candidate))) {
@@ -133,11 +136,13 @@ bool ModelManager::add_file(const std::string& path, const std::string& prefix, 
 }
 
 bool ModelManager::del_file(ModelLoader::FileId id) {
+    finish_file_reads();
     ModelLoader candidate = model_loader_;
     return candidate.del_file(id) && set_loader(std::move(candidate));
 }
 
 bool ModelManager::refresh_files() {
+    finish_file_reads();
     ModelLoader candidate = model_loader_;
     return candidate.refresh_files() && set_loader(std::move(candidate));
 }
@@ -179,6 +184,7 @@ const ModelLoader& ModelManager::source_loader(ModelLoader::FileId file) const {
 }
 
 ModelLoader::FileId ModelManager::register_model_source(ModelLoader loader) {
+    finish_file_reads();
     const auto versions = loader.file_versions();
     if (versions.size() != 1) {
         LOG_ERROR("a model source must contain exactly one root model file");
@@ -195,6 +201,7 @@ ModelLoader::FileId ModelManager::register_model_source(ModelLoader loader) {
 }
 
 bool ModelManager::unregister_model_source(ModelLoader::FileId file) {
+    finish_file_reads();
     if (std::any_of(tensor_states_.begin(), tensor_states_.end(), [file](const auto& state) {
             return state->source_file == file;
         })) {

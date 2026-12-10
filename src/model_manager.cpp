@@ -106,6 +106,7 @@ static bool device_supports_param_op(ggml_backend_dev_t device,
 }
 
 ModelManager::~ModelManager() {
+    finish_file_reads();
     release_all();
     release_prefetch();
 }
@@ -115,6 +116,7 @@ void ModelManager::set_common_ignore_tensors(std::set<std::string> ignore_tensor
 }
 
 bool ModelManager::prepare_lora_sources(std::vector<LoraSpec>& loras) {
+    finish_file_reads();
     ModelLoader candidate = model_loader_;
     std::vector<LoraSpec> resolved;
     std::set<ModelLoader::FileId> sources;
@@ -443,6 +445,7 @@ bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tenso
 }
 
 bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states) {
+    finish_file_reads(&states);
     std::vector<TensorState*> need_load;
     need_load.reserve(states.size());
     for (TensorState* state : states) {
@@ -914,6 +917,7 @@ void ModelManager::sync_cpu_repack_tag(TensorState& state) const {
 }
 
 void ModelManager::set_enable_mmap(bool enable_mmap) {
+    finish_file_reads();
     enable_mmap_ = enable_mmap;
     for (auto& state : tensor_states_) {
         sync_cpu_repack_tag(*state);
@@ -1102,7 +1106,9 @@ bool ModelManager::load_tensor_parts(TensorState& state) {
     return true;
 }
 
-bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
+bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool mark_loaded) {
+    // The file read thread and this thread share model_loader_.
+    std::lock_guard<std::recursive_mutex> file_lock(file_read_mutex_);
     using ReadGroup = std::pair<ModelLoader::FileId, SDVersion>;
     using ReadBatch = std::map<std::string, std::vector<ggml_tensor*>>;
     std::map<ReadGroup, std::vector<ReadBatch>> groups;
@@ -1182,7 +1188,7 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
                 return true;
             };
             const auto file = group.first.first;
-            bool success    = file == 0 ? model_loader_.load_tensors(callback, enable_mmap_, &names)
+            bool success    = file == 0 ? model_loader_.load_tensors(callback, enable_mmap_, &names, mark_loaded)
                                         : source_loader(file).load_file_tensors(file, group.first.second, callback, names, enable_mmap_);
             if (!success || loaded != names)
                 return false;
@@ -1195,9 +1201,11 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
             }
         }
     }
-    for (auto* state : states) {
-        if (state != nullptr)
-            state->loaded_to_params_backend = true;
+    if (mark_loaded) {
+        for (auto* state : states) {
+            if (state != nullptr)
+                state->loaded_to_params_backend = true;
+        }
     }
     return true;
 }
@@ -1334,6 +1342,8 @@ void ModelManager::release_compute_staging_blocks(bool force,
 }
 
 void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
+    // The file read thread may still be writing into this buffer; the caller owns the blocks.
+    finish_file_reads(&block.states, false);
     if (block.buffer != nullptr) {
         note_device_release(block.buffer);
         ggml_backend_buffer_free(block.buffer);
@@ -1620,8 +1630,9 @@ size_t ModelManager::compute_backend_resident_bytes(ggml_backend_t compute_backe
         total_size               = buffer_size > SIZE_MAX - total_size ? SIZE_MAX : total_size + buffer_size;
     };
 
-    // The loader may retain device mappings after their parameter blocks are released.
-    for (ggml_backend_buffer_t buffer : model_loader_.get_device_mmap_buffers()) {
+    // Loader mappings outlive their blocks; without mmap there are none, and the file read thread may be using the loader.
+    for (ggml_backend_buffer_t buffer : enable_mmap_ ? model_loader_.get_device_mmap_buffers()
+                                                     : std::vector<ggml_backend_buffer_t>{}) {
         add_buffer(buffer);
     }
     for (const auto& block : params_storage_blocks_) {
@@ -1832,6 +1843,7 @@ size_t ModelManager::pending_host_params_bytes(const std::set<ModelComponent>& c
 }
 
 size_t ModelManager::release_host_params(const std::set<ModelComponent>& components) {
+    finish_file_reads();
     // Mapped blocks keep their mapping after release (see ensure_compute_backend_capacity).
     std::unordered_set<TensorState*> mapped_states;
     for (const auto& block : params_storage_blocks_) {

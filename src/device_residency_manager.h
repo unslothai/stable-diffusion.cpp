@@ -21,6 +21,12 @@ enum class WeightPrefetchResult {
     Failed,
 };
 
+enum class WeightReadResult {
+    Scheduled,
+    Nothing,
+    Full,  // no room for these reads now; try again after the next segment
+};
+
 struct WeightResidencyInfo {
     bool async_prefetch_supported = false;
     size_t missing_bytes          = 0;
@@ -131,6 +137,11 @@ public:
         return prefetch_params(owner_id, tensors);
     }
     virtual void submit_prefetched_params(uintptr_t owner_id) {}
+    // Best effort background host reads for a later segment; an unread weight still loads synchronously on use.
+    virtual WeightReadResult schedule_param_reads(const std::vector<ggml_tensor*>& tensors,
+                                                  size_t* scheduled_bytes = nullptr) {
+        return WeightReadResult::Nothing;
+    }
     virtual bool activate_prefetched_params(uintptr_t owner_id,
                                             const std::vector<ggml_tensor*>& tensors) = 0;
     virtual void clear_prefetched_params(uintptr_t owner_id)                          = 0;

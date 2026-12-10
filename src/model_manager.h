@@ -5,12 +5,15 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "core/device_release_credit.h"
+#include "core/file_read_queue.h"
 #include "device_residency_manager.h"
 #include "model_component.h"
 #include "model_loader.h"
@@ -82,6 +85,13 @@ private:
         std::vector<std::unique_ptr<ComputeStagingBlock>> staging_blocks;
     };
 
+    struct FileReadJob {
+        std::vector<TensorState*> states;
+        std::vector<ParamsStorageBlock*> storage_blocks;
+        size_t bytes = 0;
+        sd::weights::FileReadQueue::Ticket ticket;
+    };
+
     struct RuntimeResidency {
         ggml_backend_t compute_backend = nullptr;
         size_t resident_bytes          = 0;
@@ -107,6 +117,11 @@ private:
     std::map<ggml_backend_buffer_type_t, std::vector<std::pair<ggml_backend_t, size_t>>> split_buffer_devices_;
     std::map<uintptr_t, std::unique_ptr<PrefetchBlock>> prefetch_blocks_;
     std::map<ggml_backend_t, ggml_backend_t> prefetch_backends_;
+    // Declared before the queue so the worker stops (and lets go of the loader) before these go away.
+    std::recursive_mutex file_read_mutex_;
+    std::list<std::unique_ptr<FileReadJob>> file_read_jobs_;
+    std::unordered_map<const TensorState*, FileReadJob*> file_read_states_;
+    std::unique_ptr<sd::weights::FileReadQueue> file_read_queue_;
     std::map<std::pair<uintptr_t, ggml_backend_t>, RuntimeResidency> runtime_residencies_;
     std::unordered_set<uintptr_t> runtime_owners_;
     bool warned_split_lora_skip_ = false;
@@ -134,6 +149,8 @@ private:
     void free_prefetch_block(PrefetchBlock& block);
     void clear_all_prefetched_params();
     void release_prefetch();
+    // Waits for queued reads of these states (all if null); failed ones reload on use and free blocks if free_failed.
+    bool finish_file_reads(const std::vector<TensorState*>* states = nullptr, bool free_failed = true);
 
     bool resolve_required_tensor_states(const std::vector<ggml_tensor*>& tensors,
                                         std::vector<TensorState*>& required_states,
@@ -154,7 +171,7 @@ private:
     void sync_cpu_repack_tag(TensorState& state) const;
     bool alloc_params_buffers(const std::vector<TensorState*>& states,
                               std::vector<ParamsStorageBlock*>& created_storage_blocks);
-    bool load_tensors(const std::vector<TensorState*>& states);
+    bool load_tensors(const std::vector<TensorState*>& states, bool mark_loaded = true);
     bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states);
     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
                                       bool missing_only) const;
@@ -204,12 +221,17 @@ public:
     // available host RAM first releases these components (release_host_params). Empty clears it.
     void set_host_release_on_pressure(const std::set<ModelComponent>& components, const char* phase);
 
-    void prepare_file_io() { model_loader_.process_model_files(enable_mmap_, writable_mmap_); }
+    void prepare_file_io() {
+        std::lock_guard<std::recursive_mutex> lock(file_read_mutex_);
+        model_loader_.process_model_files(enable_mmap_, writable_mmap_);
+    }
     bool load_float_tensor(const std::string& name, std::vector<float>& data) {
+        std::lock_guard<std::recursive_mutex> lock(file_read_mutex_);
         return model_loader_.load_float_tensor(name, data, n_threads_, enable_mmap_);
     }
 
     void set_n_threads(int n_threads) {
+        std::lock_guard<std::recursive_mutex> lock(file_read_mutex_);
         n_threads_ = n_threads;
         model_loader_.set_n_threads(n_threads);
     }
@@ -321,6 +343,8 @@ public:
     WeightPrefetchResult prefetch_params(
         uintptr_t owner_id,
         const std::vector<ggml_tensor*>& tensors) override;
+    WeightReadResult schedule_param_reads(const std::vector<ggml_tensor*>& tensors,
+                                          size_t* scheduled_bytes = nullptr) override;
     WeightPrefetchResult prepare_prefetch_params(
         uintptr_t owner_id,
         const std::vector<ggml_tensor*>& tensors) override;
