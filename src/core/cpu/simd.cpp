@@ -25,7 +25,11 @@
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define SD_SIMD_NEON 1
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
 #include <arm_neon.h>
+#endif
 #endif
 
 namespace sd_cpu::simd {
