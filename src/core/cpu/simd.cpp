@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 #define SD_SIMD_X86 1
 #include <immintrin.h>
 #if defined(_MSC_VER) && defined(__clang__)

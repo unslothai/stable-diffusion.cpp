@@ -3,6 +3,7 @@
 #include "core/ggml_extensions.h"
 
 #ifndef SD_USE_UPSTREAM_GGML
+#include <cfloat>
 #include <cstring>
 #include <vector>
 
@@ -60,7 +61,8 @@ namespace sd_cpu {
         auto& e        = *static_cast<W4Execution*>(data);
         const auto& op = e.op;
         const bool a4  = op.kind == SDW4Kind::W4A4;
-        if ((!a4 && (!simd::has_w4a8_panel() || op.weight->ne[1] < 8)) || e.rows < 8) {
+        // FLT_EVAL_METHOD != 0 (x87): the scalar epilogue keeps excess precision through the bias add.
+        if ((!a4 && (!simd::has_w4a8_panel() || op.weight->ne[1] < 8)) || e.rows < 8 || FLT_EVAL_METHOD != 0) {
             multiply_w4_scalar(dst, ith, nth, data);
             return;
         }
