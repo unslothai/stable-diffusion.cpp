@@ -85,7 +85,6 @@ private:
         std::vector<std::unique_ptr<ComputeStagingBlock>> staging_blocks;
     };
 
-    // Host reads of weights a later graph segment uses, run on the file read thread.
     struct FileReadJob {
         std::vector<TensorState*> states;
         std::vector<ParamsStorageBlock*> storage_blocks;
@@ -119,7 +118,7 @@ private:
     std::map<uintptr_t, std::unique_ptr<PrefetchBlock>> prefetch_blocks_;
     std::map<ggml_backend_t, ggml_backend_t> prefetch_backends_;
     // Declared before the queue so the worker stops (and lets go of the loader) before these go away.
-    std::recursive_mutex file_read_mutex_;  // serializes model_loader_ reads with the file read thread
+    std::recursive_mutex file_read_mutex_;
     std::list<std::unique_ptr<FileReadJob>> file_read_jobs_;
     std::unordered_map<const TensorState*, FileReadJob*> file_read_states_;
     std::unique_ptr<sd::weights::FileReadQueue> file_read_queue_;
@@ -150,8 +149,7 @@ private:
     void free_prefetch_block(PrefetchBlock& block);
     void clear_all_prefetched_params();
     void release_prefetch();
-    // Waits for queued host reads of these states (all when null) and marks the read weights loaded.
-    // A failed read leaves its states unloaded (they reload on use) and frees its blocks if free_failed.
+    // Waits for queued reads of these states (all if null); failed ones reload on use and free blocks if free_failed.
     bool finish_file_reads(const std::vector<TensorState*>* states = nullptr, bool free_failed = true);
 
     bool resolve_required_tensor_states(const std::vector<ggml_tensor*>& tensors,

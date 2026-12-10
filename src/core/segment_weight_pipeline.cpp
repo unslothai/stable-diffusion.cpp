@@ -130,7 +130,6 @@ namespace sd {
     }
 
     void SegmentWeightPipeline::read_ahead(size_t segment_index, DeviceResidencyManager& manager) {
-        // Upcoming segments in order, each weight once; the manager bounds the bytes in flight.
         std::unordered_set<ggml_tensor*> seen(segment_params_[segment_index].begin(),
                                               segment_params_[segment_index].end());
         size_t segments = 0;

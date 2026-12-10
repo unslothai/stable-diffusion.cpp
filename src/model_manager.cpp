@@ -445,7 +445,6 @@ bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tenso
 }
 
 bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states) {
-    // Weights read ahead on the file read thread; a failed read reloads below.
     finish_file_reads(&states);
     std::vector<TensorState*> need_load;
     need_load.reserve(states.size());
@@ -1189,7 +1188,6 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool ma
                 return true;
             };
             const auto file = group.first.first;
-            // Background reads stay quiet: their progress would interleave with the sampler's.
             bool success    = file == 0 ? model_loader_.load_tensors(callback, enable_mmap_, &names, mark_loaded)
                                         : source_loader(file).load_file_tensors(file, group.first.second, callback, names, enable_mmap_);
             if (!success || loaded != names)
@@ -1632,8 +1630,7 @@ size_t ModelManager::compute_backend_resident_bytes(ggml_backend_t compute_backe
         total_size               = buffer_size > SIZE_MAX - total_size ? SIZE_MAX : total_size + buffer_size;
     };
 
-    // The loader may retain device mappings after their parameter blocks are released. Without mmap there
-    // are none, and the file read thread may be using the loader.
+    // Loader mappings outlive their blocks; without mmap there are none, and the file read thread may be using the loader.
     for (ggml_backend_buffer_t buffer : enable_mmap_ ? model_loader_.get_device_mmap_buffers()
                                                      : std::vector<ggml_backend_buffer_t>{}) {
         add_buffer(buffer);
@@ -1846,7 +1843,6 @@ size_t ModelManager::pending_host_params_bytes(const std::set<ModelComponent>& c
 }
 
 size_t ModelManager::release_host_params(const std::set<ModelComponent>& components) {
-    // Reads still in flight become releasable once they land.
     finish_file_reads();
     // Mapped blocks keep their mapping after release (see ensure_compute_backend_capacity).
     std::unordered_set<TensorState*> mapped_states;

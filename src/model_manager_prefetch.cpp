@@ -378,9 +378,7 @@ void ModelManager::release_prefetch() {
     prefetch_backends_.clear();
 }
 
-// Ported from leejet/stable-diffusion.cpp #2553 (multi-segment weight prefetch): a segmented graph reads
-// the weights of the next few segments from their files on a background thread while the current segment
-// computes, so the first pass over a streamed model no longer waits for each segment's file read in turn.
+// Ported from leejet/stable-diffusion.cpp #2553 (multi-segment weight prefetch).
 static constexpr size_t FILE_READ_AHEAD_BYTES   = 8ULL * 1024ULL * 1024ULL * 1024ULL;
 static constexpr int64_t FILE_READ_HOST_MARGIN = 2LL * 1024LL * 1024LL * 1024LL;
 
@@ -451,7 +449,6 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
     if (prefetch_disabled_ || enable_mmap_ || tensors.empty() || sd_get_backend_eval_callback() != nullptr) {
         return WeightReadResult::Nothing;
     }
-    // Commit reads that already finished so the window counts only bytes still in flight.
     std::vector<TensorState*> done;
     for (const auto& job : file_read_jobs_) {
         if (!job->ticket.pending()) {
@@ -506,7 +503,7 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
     for (const auto& job : file_read_jobs_) {
         in_flight = add_bytes(in_flight, job->bytes);
     }
-    // The nearest segment is always admitted; later ones wait while the window is full.
+    // With nothing in flight, admit a read even if it alone exceeds the window.
     if (in_flight > 0 && add_bytes(in_flight, bytes) > FILE_READ_AHEAD_BYTES) {
         return WeightReadResult::Full;
     }

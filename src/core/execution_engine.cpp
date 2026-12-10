@@ -843,7 +843,6 @@ namespace sd {
             session_.cut_cache_.prune(segment.future_cut_names);
         }
         if (weights.read_ahead_segments() > 0) {
-            // Logged from this thread; the read thread itself never logs.
             LOG_INFO("%s read %.2f MB of weights for %zu upcoming segments in the background",
                      task_.description.c_str(), weights.read_ahead_bytes() / (1024.0 * 1024.0),
                      weights.read_ahead_segments());

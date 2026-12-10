@@ -58,7 +58,6 @@ namespace sd {
         ~SegmentWeightPipeline();
 
         const std::vector<ggml_tensor*>& params(size_t index) const { return segment_params_[index]; }
-        // Weights this graph run queued for background reads, and for how many segments.
         size_t read_ahead_bytes() const { return read_ahead_bytes_; }
         size_t read_ahead_segments() const { return read_ahead_segments_; }
         bool ensure_segment_capacity(size_t segment_index,
