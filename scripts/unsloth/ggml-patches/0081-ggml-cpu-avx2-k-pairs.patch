@@ -1,0 +1,293 @@
+Pair partial dots before scaling AVX2 Q4_K, Q5_K and Q6_K tiles.
+Set GGML_CPU_AVX2_K_PAIRS=1 at process start. No change to the GGUF format.
+Build scripts/unsloth/test-k-pairs.cpp against the resulting tiled-kernel.cpp.
+
+diff --git a/src/ggml-cpu/tiled/tiled-kernel.cpp b/src/ggml-cpu/tiled/tiled-kernel.cpp
+index 5819ac07ca31..e0acf69aa1fd 100644
+--- a/src/ggml-cpu/tiled/tiled-kernel.cpp
++++ b/src/ggml-cpu/tiled/tiled-kernel.cpp
+@@ -4,6 +4,7 @@
+
+ #include "ggml.h"
+
++#include <cstdlib>
+ #include <cstring>
+
+ #if defined(__AVX512VNNI__) || defined(__AVX2__) || defined(__AVX__)
+@@ -207,6 +208,19 @@
+ #endif // __AVX512VNNI__ && __AVX512VL__
+
+ #if defined(__AVX2__)
++
++// The same decision must hold across both packing calls and all consumers.
++static bool tiled_pair_k_avx2() {
++#if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
++    return false;
++#else
++    static const bool enabled = [] {
++        const char * value = std::getenv("GGML_CPU_AVX2_K_PAIRS");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++#endif
++}
+
+ // AVX2 kernel.
+ // We're effectively applying the existing vec_dot algorithms to an 8x16 block here.
+@@ -223,7 +237,7 @@
+ //     Fits only when the debiased weight magnitude Wmax <= 64 (2*255*Wmax < 32767).
+ //   else (iq4_xs, Wmax = 127): the signed-int8 sign trick, ax = |w|, sy = q1*sign(w),
+ //     one maddubs (2*127*127 < 32767) so it always fits.
+-template <int SUBBLK, bool HAS_MIN, int BIAS, int NK, bool ACTBIAS>
++template <int SUBBLK, bool HAS_MIN, int BIAS, int NK, bool ACTBIAS, bool PAIRS = false>
+ static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                      int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
+     constexpr int NB = TILED_TILE_K / SUBBLK;
+@@ -267,7 +281,25 @@
+                 acc[t] = _mm256_setzero_si256();
+             }
+
+-            if constexpr (SUBBLK == 32) {
++            if constexpr (PAIRS && SUBBLK == 32) {
++                static_assert(BIAS == 0 && NK == 1 && !ACTBIAS && HAS_MIN, "Q4_K or Q5_K only");
++                // Each 128-bit half holds one subblock. Four products per i16 lane are
++                // bounded by 4 * 31 * 128 = 15872 before the common scale is applied.
++                for (int s = 0; s < NB; s += 2) {
++                    const __m256i w0 = _mm256_load_si256((const __m256i *) &q0[s * 32]);
++                    const __m256i w1 = _mm256_load_si256((const __m256i *) &q0[s * 32 + 32]);
++                    const __m256i scales = _mm256_set_m128i(_mm_set1_epi16(scales_row[s + 1]), _mm_set1_epi16(scales_row[s]));
++                    #pragma GCC unroll 8
++                    for (int t = 0; t < GROUP; ++t) {
++                        const __m256i x0 = _mm256_load_si256((const __m256i *) &q1_ptr[t][s * 32]);
++                        const __m256i x1 = _mm256_load_si256((const __m256i *) &q1_ptr[t][s * 32 + 32]);
++                        const __m256i dots = _mm256_add_epi16(_mm256_maddubs_epi16(w0, x0), _mm256_maddubs_epi16(w1, x1));
++                        acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(scales, dots));
++                    }
++                    const __m256i sums = _mm256_load_si256((const __m256i *) &src1.bsums[s * TILED_TILE_ROWS + j0 + g]);
++                    s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(sums, _mm256_set1_epi32(mins_row[s])));
++                }
++            } else if constexpr (SUBBLK == 32) {
+                 for (int s = 0; s < NB; s++) {
+                     // OPTIMIZATION 1: Use aligned loads (_mm256_load_si256)
+                     const __m256i q0_32 = _mm256_load_si256((const __m256i *) &q0[s * SUBBLK]);
+@@ -307,6 +339,22 @@
+                             _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + s * 2) * bs_stride + j0 + g]),
+                             _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + s * 2 + 1) * bs_stride + j0 + g]));
+                         s2 = _mm256_add_epi32(s2, _mm256_mullo_epi32(bsums_v, _mm256_set1_epi32(mins_row[s])));
++                    }
++                }
++            } else if constexpr (PAIRS) {
++                static_assert(SUBBLK == 16 && BIAS == 32 && NK == 1 && ACTBIAS && !HAS_MIN, "Q6_K only");
++                // Each lane adds four products under the same scale. Even at the endpoints
++                // 4 * 255 * 32 = 32640, so neither maddubs saturation nor i16 wrap is possible.
++                for (int sp = 0; sp < NB; sp += 4) {
++                    const __m256i w0 = _mm256_load_si256((const __m256i *) &q0[sp * 16]);
++                    const __m256i w1 = _mm256_load_si256((const __m256i *) &q0[sp * 16 + 32]);
++                    const __m256i scales = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (scales_row + sp)));
++                    #pragma GCC unroll 8
++                    for (int t = 0; t < GROUP; ++t) {
++                        const __m256i x0 = _mm256_load_si256((const __m256i *) &q1_ptr[t][sp * 16]);
++                        const __m256i x1 = _mm256_load_si256((const __m256i *) &q1_ptr[t][sp * 16 + 32]);
++                        const __m256i sum = _mm256_add_epi16(_mm256_maddubs_epi16(x0, w0), _mm256_maddubs_epi16(x1, w1));
++                        acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(scales, sum));
+                     }
+                 }
+             } else { // SUBBLK == 16
+@@ -514,6 +562,13 @@
+     }
+ #elif defined(__AVX2__)
+     if (standard) {
++        if constexpr (tiled_pair_width(SUBBLK, BIAS) != 0) {
++            if (tiled_pair_k_avx2()) {
++                tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 1, ACTBIAS, true>(
++                    src0, src1, i0, j0, num_k, slab, buf, buf_stride);
++                return;
++            }
++        }
+         tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 1, ACTBIAS>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+     } else {
+         tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 0, ACTBIAS>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+@@ -569,8 +624,8 @@
+ // n_tiles 16x16 int32 tiles are transposed to the right (tile t occupies bytes
+ // [t*64, t*64+64) per row). Each 16-row group is self-contained in row_stride*16 bytes.
+ #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
+-void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+-    GGML_UNUSED(bias);
++void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias, int pair_width) {
++    GGML_UNUSED(bias); GGML_UNUSED(pair_width);
+     const int n_tiles = num_k * (TILED_TILE_K / (TILED_MICRO * 4));
+     const int row_stride = num_k * TILED_TILE_K;
+     uint8_t * base = (uint8_t *) src1->q + row0 * row_stride;
+@@ -638,7 +693,34 @@
+ #elif defined(__AVX2__)
+ // act-bias: pre-bias the activation in place (+128) so the MAC's maddubs(q1b, w) sees unsigned bytes;
+ // no transpose on AVX2 (natural layout). 16 rows x n_tiles*64 bytes, row r at base + r*row_stride
+-void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
++void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias, int pair_width) {
++    if (pair_width == 32) {
++        if (num_k == 1 && tiled_pair_k_avx2()) {
++            for (int r = row0; r < row0 + TILED_MICRO; ++r) {
++                for (int s = 0; s < 8; s += 2) {
++                    int8_t * p = &src1->q[r * TILED_TILE_K + s * 32];
++                    const __m256i a = _mm256_load_si256((const __m256i *) p);
++                    const __m256i b = _mm256_load_si256((const __m256i *) (p + 32));
++                    _mm256_store_si256((__m256i *) p, _mm256_permute2x128_si256(a, b, 0x20));
++                    _mm256_store_si256((__m256i *) (p + 32), _mm256_permute2x128_si256(a, b, 0x31));
++                }
++            }
++            // Fold two signed 32-value activation sums into each dword. Each fits
++            // in i16. Visit pairs in order so a write only replaces sums already read.
++            for (int r = row0; r < row0 + TILED_MICRO; r += 8) {
++                for (int s = 0; s < 8; s += 2) {
++                    const auto get = [&](int i) {
++                        return _mm256_load_si256((const __m256i *) &src1->bsums[i * TILED_TILE_ROWS + r]);
++                    };
++                    const __m256i a = _mm256_add_epi32(get(2 * s), get(2 * s + 1));
++                    const __m256i b = _mm256_add_epi32(get(2 * s + 2), get(2 * s + 3));
++                    _mm256_store_si256((__m256i *) &src1->bsums[s * TILED_TILE_ROWS + r],
++                        _mm256_blend_epi16(a, _mm256_slli_epi32(b, 16), 0xaa));
++                }
++            }
++        }
++        return;
++    }
+     if (!bias) {
+         return;
+     }
+@@ -646,6 +728,17 @@
+     uint8_t * base = (uint8_t *) src1->q + row0 * row_stride;
+     const int nbytes = row_stride; // full row width
+     const __m256i b128 = _mm256_set1_epi8((int8_t) 0x80);
++    if (pair_width == 16 && num_k == 1 && tiled_pair_k_avx2()) {
++        // Each 16-byte subblock contributes eight bytes to each vector, in order 0,2,1,3.
++        for (int off = 0; off < TILED_MICRO * TILED_TILE_K; off += 64) {
++            uint8_t * p = base + off;
++            const __m256i a = _mm256_xor_si256(_mm256_load_si256((const __m256i *) p), b128);
++            const __m256i b = _mm256_xor_si256(_mm256_load_si256((const __m256i *) (p + 32)), b128);
++            _mm256_store_si256((__m256i *) p, _mm256_unpacklo_epi64(a, b));
++            _mm256_store_si256((__m256i *) (p + 32), _mm256_unpackhi_epi64(a, b));
++        }
++        return;
++    }
+     for (int r = 0; r < TILED_MICRO; r++) {
+         uint8_t * row = base + r * row_stride;
+         for (int off = 0; off < nbytes; off += 32) {
+@@ -655,8 +748,8 @@
+     }
+ }
+ #else
+-void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+-    GGML_UNUSED(src1); GGML_UNUSED(row0); GGML_UNUSED(num_k); GGML_UNUSED(bias);
++void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias, int pair_width) {
++    GGML_UNUSED(src1); GGML_UNUSED(row0); GGML_UNUSED(num_k); GGML_UNUSED(bias); GGML_UNUSED(pair_width);
+ }
+ #endif
+
+@@ -686,7 +779,49 @@
+ template <int SUBBLK>
+ void tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr) {
+ #if defined(__AVX2__)
++    if (tiled_pair_width(SUBBLK, BIAS) == 32 && num_k == 1 && tiled_pair_k_avx2()) {
++        for (int r = 0; r < n_rows; ++r) {
++            for (int s = 0; s < 8; s += 2) {
++                uint8_t * p = &tile->q[r * TILED_TILE_K + s * 32];
++                const __m256i a = _mm256_load_si256((const __m256i *) p);
++                const __m256i b = _mm256_load_si256((const __m256i *) (p + 32));
++                _mm256_store_si256((__m256i *) p, _mm256_permute2x128_si256(a, b, 0x20));
++                _mm256_store_si256((__m256i *) (p + 32), _mm256_permute2x128_si256(a, b, 0x31));
++                // Six-bit minima become the two i16 operands of madd_epi16.
++                tile->mins[r * 8 + s] |= tile->mins[r * 8 + s + 1] << 16;
++            }
++        }
++        return;
++    }
+     if (!corr) {
++        return;
++    }
++    if (tiled_pair_width(SUBBLK, BIAS) == 16 && num_k == 1 && tiled_pair_k_avx2()) {
++        // Center the codes, match the activation permutation and form the +128 correction
++        // in the same pass. Q6_K has one signed byte scale for each 16 weights.
++        static_assert(TILED_TILE_K == 256, "Q6_K tile width");
++        for (int r = 0; r < n_rows; ++r) {
++            __m256i total = _mm256_setzero_si256();
++            for (int s = 0; s < 16; s += 4) {
++                uint8_t * p = &tile->q[r * TILED_TILE_K + s * 16];
++                const __m256i a = _mm256_sub_epi8(_mm256_load_si256((const __m256i *) p), _mm256_set1_epi8(32));
++                const __m256i b = _mm256_sub_epi8(_mm256_load_si256((const __m256i *) (p + 32)), _mm256_set1_epi8(32));
++                const __m256i lo = _mm256_unpacklo_epi64(a, b);
++                const __m256i hi = _mm256_unpackhi_epi64(a, b);
++                _mm256_store_si256((__m256i *) p, lo);
++                _mm256_store_si256((__m256i *) (p + 32), hi);
++                int32_t * sc = &tile->scales[r * 16 + s];
++                const __m128i compact = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) sc),
++                    _mm_setr_epi8(0, 0, 0, 0, 8, 8, 8, 8, 4, 4, 4, 4, 12, 12, 12, 12));
++                _mm_storeu_si128((__m128i *) sc, compact);
++                const __m256i ones = _mm256_set1_epi8(1);
++                const __m256i sum = _mm256_add_epi16(_mm256_maddubs_epi16(ones, lo), _mm256_maddubs_epi16(ones, hi));
++                total = _mm256_add_epi32(total, _mm256_madd_epi16(_mm256_cvtepi8_epi16(compact), sum));
++            }
++            const __m128i v = _mm_add_epi32(_mm256_castsi256_si128(total), _mm256_extracti128_si256(total, 1));
++            const __m128i h = _mm_hadd_epi32(v, v);
++            tile->mins[r * 16] = 128 * _mm_cvtsi128_si32(_mm_hadd_epi32(h, h));
++        }
+         return;
+     }
+     constexpr int NB = TILED_TILE_K / SUBBLK;
+diff --git a/src/ggml-cpu/tiled/tiled-kernel.h b/src/ggml-cpu/tiled/tiled-kernel.h
+index 1a97f406a62f..b107cc7287bb 100644
+--- a/src/ggml-cpu/tiled/tiled-kernel.h
++++ b/src/ggml-cpu/tiled/tiled-kernel.h
+@@ -170,7 +170,12 @@
+
+ // Optional repack, if profitable for the kernel.
+ // Repacks one 16-row band of src1 codes, called by driver as we reach each 16-row band in outer loop
+-void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias);
++// These existing format constants distinguish Q4_K/Q5_K and Q6_K from every other tile.
++constexpr int tiled_pair_width(int subblk, int weight_bias) {
++    return (subblk == 32 && weight_bias == 0) || (subblk == 16 && weight_bias == 32) ? subblk : 0;
++}
++
++void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias, int pair_width);
+
+ // Optional repack, if profitable for the kernel
+ // Repack the entire src0 panel in place, called by the driver immediately after dequant
+diff --git a/src/ggml-cpu/tiled/tiled.cpp b/src/ggml-cpu/tiled/tiled.cpp
+index 3fac3567530e..e93bc031c16f 100644
+--- a/src/ggml-cpu/tiled/tiled.cpp
++++ b/src/ggml-cpu/tiled/tiled.cpp
+@@ -851,7 +851,7 @@
+             // slabs) so each activation row is a long stream, then repack each slab in place
+             tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kstart, num_k);
+             // repack the whole k_extent chunk in place: num_k slabs x 4 tiles, 16 rows, row stride num_k*256
+-            tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
++            tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS, tiled_pair_width(SUBBLK, BIAS));
+             // weight groups (16 at a time): unpack the k_extent chunk of the group (the long per-row
+             // read), then one standard MAC per slab accumulating into the same acc rows
+             for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
+@@ -875,7 +875,7 @@
+             // 16x16 microtiles sweeping the window; repack each src1 band just-in-time
+             // (j0-outer) so only the bands actually used are repacked and each is L1-hot
+             for (int64_t ir1 = 0; ir1 < nrows; ir1 += TILED_MICRO) {
+-                tiled_repack_src1(&ws->src1, (int) ir1, 1, ACTBIAS);
++                tiled_repack_src1(&ws->src1, (int) ir1, 1, ACTBIAS, tiled_pair_width(SUBBLK, BIAS));
+                 for (int64_t ir0 = r; ir0 < r_end; ir0 += TILED_MICRO) {
+                     tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1,
+                         (int) (ir0 - r), (int) ir1, 1, 0,
+@@ -1040,7 +1040,7 @@
+                     // (all slabs) so each activation row is a long stream, then repack each slab in place
+                     tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kstart, num_k);
+                     // repack the whole k_extent chunk in place, if kernel wants to: num_k slabs x 4 tiles, 16 rows, row stride num_k*256
+-                    tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
++                    tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS, tiled_pair_width(SUBBLK, BIAS));
+                     // weight groups: unpack the k_extent chunk of each 16-row group (the long per-row
+                     // read), then one standard MAC per slab accumulating into the same acc rows
+                     for (int64_t ir0 = iir0; ir0 < iir0_end; ir0 += MICRO) {
+@@ -1064,7 +1064,7 @@
+
+                     // 16x16 microtiles sweeping the window; repack each src1 band before first use
+                     for (int64_t ir1 = iir1; ir1 < iir1_end; ir1 += MICRO) {
+-                        tiled_repack_src1(&ws->src1, (int) (ir1 - iir1), 1, ACTBIAS);
++                        tiled_repack_src1(&ws->src1, (int) (ir1 - iir1), 1, ACTBIAS, tiled_pair_width(SUBBLK, BIAS));
+                         for (int64_t ir0 = iir0; ir0 < iir0_end; ir0 += MICRO) {
+                             tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1,
+                                 (int) (ir0 - iir0), (int) (ir1 - iir1), 1, 0,
