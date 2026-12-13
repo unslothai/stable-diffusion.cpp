@@ -1,5 +1,4 @@
-// Build with tiled-kernel.cpp and the CPU variant flags. Run in fresh processes
-// with GGML_CPU_AVX2_K_PAIRS unset (on) and set to 0 (off).
+// GGML_CPU_AVX2_K_PAIRS picks the mode (unset = on, 0 = off); run each mode in a fresh process.
 #include "tiled-kernel.h"
 #include <cstdint>
 #include <cstdio>

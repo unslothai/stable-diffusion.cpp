@@ -236,7 +236,7 @@ jobs:
             [ -e "$p" ] || continue
             git -C ggml apply --verbose "../$p"
           done
-          # ggml-patches/0081: the paired AVX2 Q4_K / Q5_K / Q6_K tiles must match the scalar dot, paired and not.
+          # ggml-patches/0081: paired AVX2 Q4_K / Q5_K / Q6_K tiles must match the scalar dot.
           if grep -qw avx2 /proc/cpuinfo; then
             g++ -O2 -std=c++17 -mavx2 -mfma -mf16c -Iggml/include -Iggml/src -Iggml/src/ggml-cpu -Iggml/src/ggml-cpu/tiled \
               scripts/unsloth/test-k-pairs.cpp ggml/src/ggml-cpu/tiled/tiled-kernel.cpp -o "${RUNNER_TEMP}/test-k-pairs"
