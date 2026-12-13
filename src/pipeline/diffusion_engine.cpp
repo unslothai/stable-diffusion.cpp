@@ -171,6 +171,8 @@ void StableDiffusionGGML::end_runners() {
 
 bool StableDiffusionGGML::reset_runners(const RunnerGroups& groups) {
     conditioning_cache_->clear();
+    flux3_reference_.reset();
+    reference_cache_allowed_ = false;
     conditioning_loras_.clear();
     end_runners();
     clear_lora_adapters();
@@ -1880,6 +1882,13 @@ bool StableDiffusionGGML::apply_loras(const sd_lora_t* loras, uint32_t lora_coun
         extension->collect_loras(all_loras);
     }
 
+    // A VAE adapter can change the encoder without invalidating text conditioning.
+    reference_cache_allowed_ = version == VERSION_FLUX3 && all_loras.empty() && config_ &&
+                               !config_->use_tae && config_->params.conditioning_cache_size > 0;
+    if (!reference_cache_allowed_) {
+        flux3_reference_.reset();
+    }
+
     int64_t t0 = ggml_time_ms();
     end_runners();
     clear_lora_adapters();
@@ -3253,7 +3262,7 @@ struct VAERetryTileLimitGuard {
     }
 };
 
-sd::Tensor<float> StableDiffusionGGML::encode_to_vae_latents(const sd::Tensor<float>& x) {
+sd::Tensor<float> StableDiffusionGGML::encode_to_vae_latents(const sd::Tensor<float>& x, bool reference) {
     generation_progress.report("vae_encode");
     // Same out-of-memory fallback as decode_first_stage, on a copy of the tiling parameters, so the
     // smaller tiles apply to this call only.
@@ -3261,6 +3270,21 @@ sd::Tensor<float> StableDiffusionGGML::encode_to_vae_latents(const sd::Tensor<fl
     const int scale_factor  = first_stage_model->get_scale_factor();
     const int64_t latent_w  = x.shape()[0] / scale_factor;
     const int64_t latent_h  = x.shape()[1] / scale_factor;
+    // FLUX.3 uses the deterministic FLUX.2 VAE. Match the exact resized input, within
+    // this runner only. Keep at most one 16 MiB entry and never cache a tiled retry.
+    // --conditioning-cache-size 0 turns this off along with the conditioning cache.
+    constexpr size_t max_floats = (16u << 20) / sizeof(float);
+    bool cache = reference && reference_cache_allowed_ &&
+                 !tiling_params.enabled && !tiling_params.temporal_tiling &&
+                 !circular_x && !circular_y && !x.empty() && x.values().size() < max_floats;
+    if (cache && flux3_reference_) {
+        const auto& prev = flux3_reference_->pixels;
+        if (prev.shape() == x.shape() && std::memcmp(prev.data(), x.data(), x.values().size() * sizeof(float)) == 0) {
+            LOG_INFO("FLUX.3 reference VAE cache hit");
+            return flux3_reference_->latents;
+        }
+        flux3_reference_.reset();
+    }
     sd::Tensor<float> latents;
     VAERetryTileLimitGuard limit_guard{*first_stage_model};
     for (int last_w = 0, last_h = 0;;) {
@@ -3276,6 +3300,7 @@ sd::Tensor<float> StableDiffusionGGML::encode_to_vae_latents(const sd::Tensor<fl
                                                        tile_size_w, tile_size_h, scale_factor, true)) {
             break;
         }
+        cache  = false;
         last_w = tile_size_w;
         last_h = tile_size_h;
     }
@@ -3283,11 +3308,18 @@ sd::Tensor<float> StableDiffusionGGML::encode_to_vae_latents(const sd::Tensor<fl
         return {};
     }
     latents = first_stage_model->vae_output_to_latents(latents, rng);
+    if (cache && !latents.empty() && latents.values().size() <= max_floats - x.values().size()) {
+        try {
+            flux3_reference_ = Flux3Reference{x, latents};
+        } catch (const std::bad_alloc&) {
+            flux3_reference_.reset();
+        }
+    }
     return latents;
 }
 
-sd::Tensor<float> StableDiffusionGGML::encode_first_stage(const sd::Tensor<float>& x) {
-    auto latents = encode_to_vae_latents(x);
+sd::Tensor<float> StableDiffusionGGML::encode_first_stage(const sd::Tensor<float>& x, bool reference) {
+    auto latents = encode_to_vae_latents(x, reference);
     if (latents.empty()) {
         return {};
     }

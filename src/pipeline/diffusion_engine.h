@@ -220,6 +220,12 @@ public:
     std::unique_ptr<ModelConfig> config_;
     RunnerState runner_state_;
     std::unique_ptr<ConditioningCache> conditioning_cache_;
+    struct Flux3Reference {
+        sd::Tensor<float> pixels;
+        sd::Tensor<float> latents;
+    };
+    std::optional<Flux3Reference> flux3_reference_;
+    bool reference_cache_allowed_ = false;
     std::vector<ModelManager::LoraSpec> conditioning_loras_;
     bool executing_ = false;
     sd::GenerationProgress generation_progress;
@@ -535,9 +541,9 @@ public:
 
     int align_video_frames(int frames);
 
-    sd::Tensor<float> encode_to_vae_latents(const sd::Tensor<float>& x);
+    sd::Tensor<float> encode_to_vae_latents(const sd::Tensor<float>& x, bool reference = false);
 
-    sd::Tensor<float> encode_first_stage(const sd::Tensor<float>& x);
+    sd::Tensor<float> encode_first_stage(const sd::Tensor<float>& x, bool reference = false);
 
     sd::Tensor<float> decode_first_stage(const sd::Tensor<float>& x, bool decode_video = false);
 
