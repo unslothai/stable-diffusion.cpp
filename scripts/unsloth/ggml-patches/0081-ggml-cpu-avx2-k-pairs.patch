@@ -1,5 +1,6 @@
 Pair partial dots before scaling AVX2 Q4_K, Q5_K and Q6_K tiles.
-Set GGML_CPU_AVX2_K_PAIRS=1 at process start. No change to the GGUF format.
+On by default; set GGML_CPU_AVX2_K_PAIRS=0 at process start to use the previous kernels.
+Outputs are bitwise identical either way. No change to the GGUF format.
 Build scripts/unsloth/test-k-pairs.cpp against the resulting tiled-kernel.cpp.
 
 diff --git a/src/ggml-cpu/tiled/tiled-kernel.cpp b/src/ggml-cpu/tiled/tiled-kernel.cpp
@@ -26,7 +27,7 @@ index 5819ac07ca31..e0acf69aa1fd 100644
 +#else
 +    static const bool enabled = [] {
 +        const char * value = std::getenv("GGML_CPU_AVX2_K_PAIRS");
-+        return value && std::strcmp(value, "1") == 0;
++        return !(value && std::strcmp(value, "0") == 0);
 +    }();
 +    return enabled;
 +#endif

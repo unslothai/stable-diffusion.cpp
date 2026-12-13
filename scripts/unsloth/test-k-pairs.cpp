@@ -1,5 +1,5 @@
 // Build with tiled-kernel.cpp and the CPU variant flags. Run in fresh processes
-// with GGML_CPU_AVX2_K_PAIRS unset and set to 1.
+// with GGML_CPU_AVX2_K_PAIRS unset (on) and set to 0 (off).
 #include "tiled-kernel.h"
 #include <cstdint>
 #include <cstdio>
