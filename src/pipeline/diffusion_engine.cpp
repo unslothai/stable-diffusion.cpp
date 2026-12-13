@@ -3270,9 +3270,7 @@ sd::Tensor<float> StableDiffusionGGML::encode_to_vae_latents(const sd::Tensor<fl
     const int scale_factor  = first_stage_model->get_scale_factor();
     const int64_t latent_w  = x.shape()[0] / scale_factor;
     const int64_t latent_h  = x.shape()[1] / scale_factor;
-    // FLUX.3 uses the deterministic FLUX.2 VAE. Match the exact resized input, within
-    // this runner only. Keep at most one 16 MiB entry and never cache a tiled retry.
-    // --conditioning-cache-size 0 turns this off along with the conditioning cache.
+    // FLUX.3 uses the deterministic FLUX.2 VAE, so identical inputs can reuse latents; tiled retries are never cached.
     constexpr size_t max_floats = (16u << 20) / sizeof(float);
     bool cache = reference && reference_cache_allowed_ &&
                  !tiling_params.enabled && !tiling_params.temporal_tiling &&
