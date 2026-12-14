@@ -1,0 +1,94 @@
+AVX2 F16 weight x packed activation fallback after tinyBLAS declines.
+Share F16C loads across 4x3 outputs while retaining the vec_dot reduction.
+GGML_CPU_F16_4X3=0 restores the per-output loop.
+
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 76fd95d04f3b..981053dc1834 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -1419,6 +1419,37 @@
+ }
+ #endif
+
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__) && defined(__x86_64__)
++static bool ggml_cpu_f16_4x3;
++
++// F16 weights and F32 activations packed to F16 by mul_mat. Only called after the
++// other GEMMs decline. Keep vec_dot_f16's four independent FP32 sums per output.
++// One pass per group of eight lanes lets 12 accumulators fit in the AVX2 registers.
++static void ggml_cpu_f16_tile_4x3(int64_t k, const ggml_fp16_t * w, const ggml_fp16_t * x,
++                                  float * dst, int64_t ld) {
++    __m256 sums[3][4][4] = { 0 };
++    for (int group = 0; group < 4; ++group) {
++        for (int64_t p = 8 * group; p < k; p += 32) {
++            __m256 v[3];
++            for (int c = 0; c < 3; ++c) {
++                v[c] = GGML_F16_DOT_VEC_LOAD(x + c*k + p, group);
++            }
++            for (int r = 0; r < 4; ++r) {
++                const __m256 weight = GGML_F16_DOT_VEC_LOAD(w + r*k + p, group);
++                for (int c = 0; c < 3; ++c) {
++                    sums[c][r][group] = GGML_F16_DOT_VEC_FMA(sums[c][r][group], weight, v[c]);
++                }
++            }
++        }
++    }
++    for (int c = 0; c < 3; ++c) {
++        for (int r = 0; r < 4; ++r) {
++            GGML_F16_DOT_VEC_REDUCE(dst[c*ld + r], sums[c][r]);
++        }
++    }
++}
++#endif
++
+ static void ggml_compute_forward_mul_mat_one_chunk(
+     const struct ggml_compute_params * params,
+     struct ggml_tensor * dst,
+@@ -1449,6 +1480,33 @@
+     if (ir0_start >= ir0_end || ir1_start >= ir1_end) {
+         return;
+     }
++
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__) && defined(__x86_64__)
++    if (type == GGML_TYPE_F16 && ggml_cpu_f16_4x3 && !params->use_ref && num_rows_per_vec_dot == 1 &&
++        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne02 == 1 && ne03 == 1 &&
++        ne00 >= 2048 && ne00 <= 8192 && ne00 % 32 == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
++        ir0_end - ir0_start >= 4 && ir1_end - ir1_start >= 3) {
++        const ggml_fp16_t * w = (const ggml_fp16_t *) src0->data;
++        const ggml_fp16_t * x = (const ggml_fp16_t *) params->wdata;
++        float * d = (float *) dst->data;
++        for (int64_t col = ir1_start; col < ir1_end; ) {
++            const int nc = ir1_end - col >= 3 ? 3 : 1;
++            int64_t row = ir0_start;
++            if (nc == 3) {
++                for (; row + 4 <= ir0_end; row += 4) {
++                    ggml_cpu_f16_tile_4x3(ne00, w + row*ne00, x + col*ne00, d + col*ne0 + row, ne0);
++                }
++            }
++            for (; row < ir0_end; ++row) {
++                for (int c = 0; c < nc; ++c) {
++                    vec_dot(ne00, d + (col+c)*ne0 + row, 0, w + row*ne00, 0, x + (col+c)*ne00, 0, 1);
++                }
++            }
++            col += nc;
++        }
++        return;
++    }
++#endif
+
+ #ifdef GGML_F16_DOT_TILE
+     if (num_rows_per_vec_dot == 1 && type == GGML_TYPE_F16 && ggml_f16_mul_mat_tiled_ok(params, src0, src1, dst)) {
+@@ -4303,6 +4361,13 @@
+         ggml_init_riscv_arch_features();
+ #endif
+
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__) && defined(__x86_64__)
++        {
++            const char * env = getenv("GGML_CPU_F16_4X3");
++            ggml_cpu_f16_4x3 = env == NULL || atoi(env) != 0;
++        }
++#endif
++
+         {
+             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
+             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
