@@ -94,12 +94,9 @@ namespace MiniMaxH3VAE {
               temporal_padding(padding),
               pad_spatial_end(pad_spatial_end) {}
 
-        // One real frame (an H3-Image reference, an H3 video start / end frame or still reference) whose causal front pad
-        // is all zeros meets only the last temporal tap: every other tap multiplies a zero frame, also at temporal stride
-        // two, where the single output frame reads padded frames 0..2. That is a 2D conv with w[:, :, kd - 1], kd times
-        // fewer FLOPs. It also keeps Metal off ggml's naive CONV_3D kernel: Metal has no IM2COL_3D, so every H3 encoder
-        // conv fell back to it (42.5 s for one 864x480 keyframe on an M5 Max). Same rule as the Wan VAE (wan_vae.hpp);
-        // SD_VAE_FRAME_COLLAPSE=0 keeps the full conv_3d graph.
+        // One frame behind an all-zero causal pad meets only the last temporal tap (also at temporal stride 2), so it
+        // is a 2D conv with w[:, :, kd - 1]. Metal has no IM2COL_3D and would otherwise run naive CONV_3D. Same rule as
+        // wan_vae.hpp; SD_VAE_FRAME_COLLAPSE=0 keeps the 3D graph.
         bool collapses_to_one_frame(const ggml_tensor* x, int temporal_pad) const {
             const char* env = getenv("SD_VAE_FRAME_COLLAPSE");
             if (env != nullptr && std::string(env) == "0") {
@@ -143,7 +140,6 @@ namespace MiniMaxH3VAE {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
             const auto [padding_t, padding_h, padding_w] = temporal_padding;
             const bool one_frame                         = collapses_to_one_frame(x, padding_t * 2);
-            // The collapsed conv drops the zero frames, so only the spatial padding is built.
             const int temporal_pad = one_frame ? 0 : padding_t * 2;
             auto conv              = [&](ggml_tensor* padded) {
                 return one_frame ? forward_one_frame(ctx, padded) : Conv3d::forward(ctx, padded);
