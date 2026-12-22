@@ -65,7 +65,7 @@ new file mode 100644
 index 0000000..fab2150
 --- /dev/null
 +++ b/src/ggml-cpu/llamafile/f16-packed.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,45 @@
 +#pragma once
 +
 +#include <stdbool.h>
@@ -85,12 +85,18 @@ index 0000000..fab2150
 +static inline bool ggml_cpu_f16_packed_default(const unsigned leaf0[4], unsigned leaf1_eax, bool cl) {
 +    static const ggml_f16_packed_cpu measured[] = {
 +        { true,  0x17, 0x30, 0x3f, true, false },  // Zen 2 (EPYC 7002)
++        { true,  0x17, 0x70, 0x7f, true, false },  // Zen 2 (Ryzen 3000)
 +        { true,  0x19, 0x00, 0xff, true, true  },  // Zen 3, Zen 4
 +        { true,  0x1a, 0x00, 0x2f, true, true  },  // Zen 5; Zen 6 shares the family
 +        { true,  0x1a, 0x40, 0x4f, true, true  },
 +        { true,  0x1a, 0x60, 0x7f, true, true  },
 +        { false, 0x06, 0x4f, 0x4f, true, false },  // Broadwell Xeon
 +        { false, 0x06, 0xcf, 0xcf, true, true  },  // Emerald Rapids
++        { false, 0x06, 0x97, 0x97, true, false },  // 12th to 14th gen Core with P cores, measured on 0xbf
++        { false, 0x06, 0x9a, 0x9a, true, false },
++        { false, 0x06, 0xb7, 0xb7, true, false },
++        { false, 0x06, 0xba, 0xba, true, false },
++        { false, 0x06, 0xbf, 0xbf, true, false },
 +    };
 +    const bool amd   = leaf0[1] == 0x68747541 && leaf0[3] == 0x69746e65 && leaf0[2] == 0x444d4163;  // "AuthenticAMD"
 +    const bool intel = leaf0[1] == 0x756e6547 && leaf0[3] == 0x49656e69 && leaf0[2] == 0x6c65746e;  // "GenuineIntel"
@@ -289,7 +295,7 @@ index 056da9c..71628d8 100644
  
      case GGML_TYPE_BF16: {
 +#if defined(GGML_PACKED_GEMM) && !defined(__AVX512BF16__)
-+        if (Btype == GGML_TYPE_BF16 && ggml_cpu_f16_packed) {
++        if (Btype == GGML_TYPE_BF16 && ggml_cpu_f16_packed && n >= 6) {  // fewer columns do not pay for packing A
 +            return packed_gemm_run(params, m, n, k, (const ggml_bf16_t *)A, lda, (const ggml_bf16_t *)B, ldb, (float *)C, ldc);
 +        }
 +#endif
@@ -301,7 +307,7 @@ index 056da9c..71628d8 100644
  
      case GGML_TYPE_F16: {
 +#if defined(GGML_PACKED_GEMM)
-+        if (Btype == GGML_TYPE_F16 && ggml_cpu_f16_packed) {
++        if (Btype == GGML_TYPE_F16 && ggml_cpu_f16_packed && n >= 6) {  // fewer columns do not pay for packing A
 +            return packed_gemm_run(params, m, n, k, (const ggml_fp16_t *)A, lda, (const ggml_fp16_t *)B, ldb, (float *)C, ldc);
 +        }
 +#endif

@@ -37,7 +37,7 @@ index 0000000..2a6b4f5
 +    { true,  0x1a, 0x60, 0x7f, true  },
 +    { false, 0x06, 0x4f, 0x4f, false },  // Broadwell Xeon
 +    { false, 0x06, 0x6a, 0x6a, false },  // Ice Lake Xeon
-+    { false, 0x06, 0xcf, 0xcf, false },  // Emerald Rapids
++    { false, 0x06, 0xcf, 0xcf, true  },  // Emerald Rapids
 +};
 +
 +// leaf0: EAX, EBX, ECX, EDX of CPUID leaf 0; leaf1_eax: EAX of leaf 1; cl: built with cl.exe; measured_build: false for
