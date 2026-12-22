@@ -244,6 +244,10 @@ jobs:
             GGML_CPU_AVX2_K_PAIRS=0 "${RUNNER_TEMP}/test-k-pairs"
             rm -f "${RUNNER_TEMP:?}/test-k-pairs"
           fi
+          # ggml-patches/0086: which CPUs run Q4_K in the tiled kernel by default.
+          g++ -std=c++17 -Iggml/src/ggml-cpu/tiled scripts/unsloth/test-tiled-default.cpp -o "${RUNNER_TEMP}/test-tiled-default"
+          "${RUNNER_TEMP}/test-tiled-default"
+          rm -f "${RUNNER_TEMP:?}/test-tiled-default"
           COMMIT="$(git rev-parse HEAD)"
           SRC_ARTIFACT="sd-source-${TAG}"
           if [ "$EXISTS" != "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
