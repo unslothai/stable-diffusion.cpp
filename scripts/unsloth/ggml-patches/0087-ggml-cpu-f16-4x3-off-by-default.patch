@@ -1,0 +1,15 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 71071da..d6eb546 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -4365,7 +4365,9 @@ void ggml_cpu_init(void) {
+ #if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__) && defined(__x86_64__)
+         {
+             const char * env = getenv("GGML_CPU_F16_4X3");
+-            ggml_cpu_f16_4x3 = env == NULL || atoi(env) != 0;
++            // Unsloth: off unless asked for. With GCC 11 and a thread on every logical CPU the tile took 1.36x as long as
++            // one vec_dot per output on Zen 2 / 3 and 1.16x on Zen 4 (inner size 2560 to 4096).
++            ggml_cpu_f16_4x3 = env != NULL && atoi(env) != 0;
+         }
+ #endif
+ 
