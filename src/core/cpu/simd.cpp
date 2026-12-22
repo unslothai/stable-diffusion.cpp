@@ -257,8 +257,12 @@ namespace sd_cpu::simd {
             for (int c = 0; c < C; ++c) {
                 const int8x16_t wv = vld1q_s8(w + c * ldw + i);
                 for (int r = 0; r < R; ++r) {
-                        acc[r][c] = vpadalq_s16(acc[r][c], vmull_s8(vget_low_s8(av[r]), vget_low_s8(wv)));
+#if defined(__ARM_FEATURE_DOTPROD)
+                    acc[r][c] = vdotq_s32(acc[r][c], av[r], wv);
+#else
+                    acc[r][c] = vpadalq_s16(acc[r][c], vmull_s8(vget_low_s8(av[r]), vget_low_s8(wv)));
                     acc[r][c] = vpadalq_s16(acc[r][c], vmull_high_s8(av[r], wv));
+#endif
                 }
             }
         }
