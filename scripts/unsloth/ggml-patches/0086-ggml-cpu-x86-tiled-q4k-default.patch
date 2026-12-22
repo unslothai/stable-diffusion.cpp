@@ -1,19 +1,32 @@
+diff --git a/src/ggml-cpu/repack.cpp b/src/ggml-cpu/repack.cpp
+index 6480428..616afc5 100644
+--- a/src/ggml-cpu/repack.cpp
++++ b/src/ggml-cpu/repack.cpp
+@@ -5008,7 +5008,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+             #endif
+         }
+     } else if (cur->type == GGML_TYPE_Q4_K) {
+-        // x86: on AMD CPUs the tiled K-quant matmul (plain buffer) measured faster than this repack (see tiled.cpp)
++        // x86: the tiled K-quant matmul (plain buffer) is the default over this repack (see tiled.cpp)
+         if (ggml_cpu_has_avx2() && !ggml_cpu_tiled_prefers(cur->type)) {
+             if (cur->ne[1] % 8 == 0) {
+                 return &q4_K_8x8_q8_K;
 diff --git a/src/ggml-cpu/tiled/tiled.cpp b/src/ggml-cpu/tiled/tiled.cpp
-index e93bc03..43ea9c4 100644
+index e93bc03..277cb89 100644
 --- a/src/ggml-cpu/tiled/tiled.cpp
 +++ b/src/ggml-cpu/tiled/tiled.cpp
-@@ -14,8 +14,8 @@
+@@ -14,7 +14,9 @@
  #include <cstring>
  
  #include <mutex>
 -#if defined(__x86_64__) || defined(__i386__)
--#include <cpuid.h>
 +#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
 +#include <intrin.h>
++#elif defined(__x86_64__) || defined(__i386__)
+ #include <cpuid.h>
  #endif
  
- #define UNUSED GGML_UNUSED
-@@ -597,36 +597,41 @@ static bool ggml_tiled_matmul_forced(void) {
+@@ -597,36 +599,56 @@ static bool ggml_tiled_matmul_forced(void) {
  // hard constraints shared by the MUL_MAT and MUL_MAT_ID entries; the src0 type gate is the
  // entries' type switch
  
@@ -29,23 +42,45 @@ index e93bc03..43ea9c4 100644
 -static bool ggml_cpu_tiled_vendor_amd(void) {
 -    unsigned int a = 0, b = 0, c = 0, d = 0;
 -    if (!__get_cpuid(0, &a, &b, &c, &d)) {
+-        return false;
 +// Unsloth: on x86, Q4_K (and Q2_K on AVX512) weights can run in this kernel or in the CPU_REPACK one. This one is the
 +// default: at the sizes of a diffusion transformer the Q4_K repack kernel took 1.5-1.9x as long on Zen 3 / 4 / 5 and
-+// Xeon with GCC 11 and 1.2-1.3x with cl.exe. Three cases keep repack: Zen 5 with cl.exe (tiled was 2-7% slower), the
-+// AVX-VNNI build without AVX512 (alderlake, not measured) and macOS. The rule is fixed, never timed: the kernels round
-+// differently, and a seed must keep its image. GGML_CPU_TILED_OVER_REPACK=1 / 0 forces tiled / repack (CPU_REPACK
-+// only; AMX keeps its types).
-+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
-+static bool ggml_cpu_tiled_is_zen5(void) {
-+    int r[4];
-+    __cpuid(r, 0);
++// Xeon with GCC 11 and 1.2-1.3x with cl.exe. Exceptions: Zen 5 with cl.exe keeps repack (tiled was 2-5% slower);
++// macOS and the AVX-VNNI build without AVX512 (alderlake) keep repack on Intel, not measured there. The rule is
++// fixed, never timed: the kernels round differently, and a seed must keep its image. GGML_CPU_TILED_OVER_REPACK=1 / 0
++// forces tiled / repack (CPU_REPACK only; AMX keeps its types).
++#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
++// CPUID family of an AMD CPU (0x1a: Zen 5), 0 for other vendors
++[[maybe_unused]] static int ggml_cpu_tiled_amd_family(void) {
++    unsigned int r[4] = { 0, 0, 0, 0 };
++    unsigned int f[4] = { 0, 0, 0, 0 };
++#if defined(_MSC_VER) && !defined(__clang__)
++    __cpuid((int *) r, 0);
++    __cpuid((int *) f, 1);
++#else
++    __get_cpuid(0, &r[0], &r[1], &r[2], &r[3]);
++    __get_cpuid(1, &f[0], &f[1], &f[2], &f[3]);
++#endif
 +    if (r[1] != 0x68747541 || r[3] != 0x69746e65 || r[2] != 0x444d4163) {  // "AuthenticAMD"
-         return false;
++        return 0;
      }
 -    return b == 0x68747541 && d == 0x69746e65 && c == 0x444d4163;  // "AuthenticAMD"
-+    __cpuid(r, 1);
-+    const int family = (r[0] >> 8) & 0xf;
-+    return family == 0xf && family + ((r[0] >> 20) & 0xff) == 0x1a;
++    const int family = (f[0] >> 8) & 0xf;
++    return family == 0xf ? family + ((f[0] >> 20) & 0xff) : family;
++}
++
++[[maybe_unused]] static bool ggml_cpu_tiled_default(void) {
++#if defined(_MSC_VER) && !defined(__clang__)
++#if defined(__AVXVNNI__) && !defined(__AVX512F__)
++    return false;
++#else
++    return ggml_cpu_tiled_amd_family() != 0x1a;
++#endif
++#elif defined(__APPLE__) || (defined(__AVXVNNI__) && !defined(__AVX512F__))
++    return ggml_cpu_tiled_amd_family() != 0;
++#else
++    return true;
++#endif
  }
  #endif
  
@@ -64,19 +99,13 @@ index e93bc03..43ea9c4 100644
          const char * env = getenv("GGML_CPU_TILED_OVER_REPACK");
 -        over_repack = env == NULL ? ggml_cpu_tiled_vendor_amd() : atoi(env) != 0;
 -    });
-+#if defined(__APPLE__) || (defined(__AVXVNNI__) && !defined(__AVX512F__))
-+        return env != NULL && atoi(env) != 0;
-+#elif defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
-+        return env == NULL ? !ggml_cpu_tiled_is_zen5() : atoi(env) != 0;
-+#else
-+        return env == NULL || atoi(env) != 0;
-+#endif
++        return env == NULL ? ggml_cpu_tiled_default() : atoi(env) != 0;
 +    }();
      if (!over_repack || !ggml_tiled_matmul_enabled()) {
          return false;
      }
 diff --git a/src/ggml-cpu/tiled/tiled.h b/src/ggml-cpu/tiled/tiled.h
-index 65cd970..78a076d 100644
+index 65cd970..44c9eab 100644
 --- a/src/ggml-cpu/tiled/tiled.h
 +++ b/src/ggml-cpu/tiled/tiled.h
 @@ -7,8 +7,8 @@
@@ -86,7 +115,7 @@ index 65cd970..78a076d 100644
 -// true when CPU_REPACK should leave weights of this type to the tiled K-quant matmul (plain buffer): tiled on
 -// (GGML_CPU_TILED_MM), an AMD x86 CPU unless GGML_CPU_TILED_OVER_REPACK says otherwise (see tiled.cpp)
 +// true when CPU_REPACK should leave weights of this type to the tiled K-quant matmul (plain buffer): x86 with tiled on
-+// (GGML_CPU_TILED_MM), except macOS, the AVX-VNNI build without AVX512 and Zen 5 with cl.exe (see tiled.cpp)
++// (GGML_CPU_TILED_MM), with the exceptions listed in tiled.cpp
  bool ggml_cpu_tiled_prefers(int type);
  
  // Amount of wdata to reserve for tiled workspaces
