@@ -236,6 +236,10 @@ jobs:
             [ -e "$p" ] || continue
             git -C ggml apply --verbose "../$p"
           done
+          # ggml-patches/0088: which CPUs use the packed F16 / BF16 kernel by default.
+          g++ -std=c++17 -Iggml/src/ggml-cpu/llamafile scripts/unsloth/test-f16-packed.cpp -o "${RUNNER_TEMP}/test-f16-packed"
+          "${RUNNER_TEMP}/test-f16-packed"
+          rm -f "${RUNNER_TEMP:?}/test-f16-packed"
           # ggml-patches/0081: paired AVX2 Q4_K / Q5_K / Q6_K tiles must match the scalar dot.
           if grep -qw avx2 /proc/cpuinfo; then
             g++ -O2 -std=c++17 -mavx2 -mfma -mf16c -Iggml/include -Iggml/src -Iggml/src/ggml-cpu -Iggml/src/ggml-cpu/tiled \
