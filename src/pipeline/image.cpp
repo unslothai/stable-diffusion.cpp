@@ -440,12 +440,12 @@ namespace sd::pipeline {
                             resized_ref_img.shape()[1],
                             resized_ref_img.shape()[0]);
 
-                ref_latent = sd->encode_first_stage(resized_ref_img);
+                ref_latent = sd->encode_first_stage(resized_ref_img, i == 0);
                 if (ref_image_params.vlm_use_vae_input) {
                     ref_images[i] = std::move(resized_ref_img);
                 }
             } else {
-                ref_latent = sd->encode_first_stage(ref_images[i]);
+                ref_latent = sd->encode_first_stage(ref_images[i], i == 0);
             }
             if (ref_latent.empty()) {
                 LOG_ERROR("failed to encode reference image %d", static_cast<int>(i));
