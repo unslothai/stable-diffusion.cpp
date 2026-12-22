@@ -140,8 +140,8 @@ namespace MiniMaxH3VAE {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
             const auto [padding_t, padding_h, padding_w] = temporal_padding;
             const bool one_frame                         = collapses_to_one_frame(x, padding_t * 2);
-            const int temporal_pad = one_frame ? 0 : padding_t * 2;
-            auto conv              = [&](ggml_tensor* padded) {
+            const int temporal_pad                       = one_frame ? 0 : padding_t * 2;
+            auto conv                                    = [&](ggml_tensor* padded) {
                 return one_frame ? forward_one_frame(ctx, padded) : Conv3d::forward(ctx, padded);
             };
 #ifndef SD_USE_UPSTREAM_GGML
