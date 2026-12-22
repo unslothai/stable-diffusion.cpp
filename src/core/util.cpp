@@ -1006,11 +1006,17 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
     };
 
     std::smatch m, m2;
+    const std::string& prompt  = text;
     std::string remaining_text = text;
 
     while (std::regex_search(remaining_text, m, re_attention)) {
-        std::string text   = m[0];
-        std::string suffix = m.suffix();
+        // Each search starts on a fresh string, so \b matches at its start even inside a word:
+        // check the character before the match in the whole prompt.
+        const size_t start       = prompt.size() - remaining_text.size() + m.position(0);
+        const unsigned char prev = start > 0 ? (unsigned char)prompt[start - 1] : 0;
+        const bool inside_word   = std::isalnum(prev) || prev == '_';
+        std::string text         = m[0];
+        std::string suffix       = m.suffix();
 
         if (text == ":") {
             float weight_value   = 1.0f;
@@ -1035,9 +1041,9 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
         } else if (text == "]" && !square_brackets.empty()) {
             multiply_range(square_brackets.back(), square_bracket_multiplier);
             square_brackets.pop_back();
-        } else if (text == "\\(") {
+        } else if (text.size() == 2 && text[0] == '\\') {
             res.push_back({text.substr(1), 1.0f});
-        } else if (std::regex_search(text, m2, re_break)) {
+        } else if (!inside_word && std::regex_search(text, m2, re_break)) {
             res.push_back({"BREAK", -1.0f});
         } else {
             res.push_back({text, 1.0f});
