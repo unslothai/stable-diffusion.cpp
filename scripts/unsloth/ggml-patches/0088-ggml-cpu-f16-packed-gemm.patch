@@ -1,0 +1,310 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 1487f3b..50eda32 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -52,7 +52,8 @@
+ 
+ #ifdef GGML_USE_LLAMAFILE
+ #include "llamafile/sgemm.h"
+-#if defined(__AVX2__) && !defined(__AVX512F__)
++#include "llamafile/f16-packed.h"
++#if defined(__AVX2__) || defined(__AVX512F__)
+ #if defined(_MSC_VER) && !defined(__clang__)
+ #include <intrin.h>
+ static void ggml_cpu_sgemm_cpuid(unsigned leaf, unsigned r[4]) {
+@@ -93,6 +94,30 @@ static void ggml_cpu_sgemm_cpuid(unsigned leaf, unsigned r[4]) {
+ // targeting the MSVC ABI, as in the Windows arm64 bundle, gets them).
+ static uint64_t ggml_cpu_sgemm_types = 0;
+ 
++// Unsloth: F16 / BF16 go to packed_gemm in llamafile/sgemm.cpp (x86 with AVX2 + FMA + F16C), see f16-packed.h
++bool ggml_cpu_f16_packed = false;
++
++static void ggml_cpu_f16_packed_init(void) {
++#if (defined(__AVX2__) || defined(__AVX512F__)) && defined(__FMA__) && defined(__F16C__)
++    const char * env = getenv("GGML_CPU_F16_PACKED");
++    if (env != NULL) {
++        ggml_cpu_f16_packed = atoi(env) != 0;
++        return;
++    }
++#if !defined(__APPLE__)
++    unsigned leaf0[4] = { 0, 0, 0, 0 };
++    unsigned leaf1[4] = { 0, 0, 0, 0 };
++    ggml_cpu_sgemm_cpuid(0, leaf0);
++    ggml_cpu_sgemm_cpuid(1, leaf1);
++#if defined(_MSC_VER) && !defined(__clang__)
++    ggml_cpu_f16_packed = ggml_cpu_f16_packed_default(leaf0, leaf1[0], true);
++#else
++    ggml_cpu_f16_packed = ggml_cpu_f16_packed_default(leaf0, leaf1[0], false);
++#endif
++#endif
++#endif
++}
++
+ static uint64_t ggml_cpu_sgemm_types_default(void) {
+     const uint64_t f16 = (1ull << GGML_TYPE_F16) | (1ull << GGML_TYPE_BF16);
+     uint64_t mask = 0;
+@@ -126,7 +151,7 @@ static uint64_t ggml_cpu_sgemm_types_default(void) {
+     ggml_cpu_sgemm_cpuid(0, r);
+     const bool intel = r[1] == 0x756e6547 && r[3] == 0x49656e69 && r[2] == 0x6c65746e;  // GenuineIntel
+     const bool amd   = r[1] == 0x68747541 && r[3] == 0x69746e65 && r[2] == 0x444d4163;  // AuthenticAMD
+-    if (intel) {
++    if (intel || ggml_cpu_f16_packed) {
+         mask |= f16;
+     } else if (amd) {
+         ggml_cpu_sgemm_cpuid(1, r);
+@@ -172,6 +197,7 @@ static uint64_t ggml_cpu_sgemm_types_default(void) {
+ }
+ 
+ static void ggml_cpu_sgemm_types_init(void) {
++    ggml_cpu_f16_packed_init();
+     ggml_cpu_sgemm_types = ggml_cpu_sgemm_types_default();
+     const char * env = getenv("GGML_CPU_SGEMM_TYPES");
+     if (env == NULL) {
+diff --git a/src/ggml-cpu/llamafile/f16-packed.h b/src/ggml-cpu/llamafile/f16-packed.h
+new file mode 100644
+index 0000000..fab2150
+--- /dev/null
++++ b/src/ggml-cpu/llamafile/f16-packed.h
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include <stdbool.h>
++
++// Unsloth: which x86 CPUs run F16 / BF16 matmuls and convolutions in packed_gemm (sgemm.cpp) by default. A CPU is
++// listed once whole renders were measured faster on it, per compiler; add a row only with numbers. Every other CPU
++// keeps the kernel it had. Fixed, never timed: on AMD with AVX2 the kernels round differently, and a seed must keep
++// its image. GGML_CPU_F16_PACKED=1 / 0 forces it on / off.
++
++typedef struct {
++    bool     amd;  // else Intel
++    unsigned family, model_min, model_max;
++    bool     gcc, cl;  // measured with GCC / with cl.exe
++} ggml_f16_packed_cpu;
++
++// leaf0: EAX, EBX, ECX, EDX of CPUID leaf 0; leaf1_eax: EAX of leaf 1; cl: built with cl.exe
++static inline bool ggml_cpu_f16_packed_default(const unsigned leaf0[4], unsigned leaf1_eax, bool cl) {
++    static const ggml_f16_packed_cpu measured[] = {
++        { true,  0x17, 0x30, 0x3f, true, false },  // Zen 2 (EPYC 7002)
++        { true,  0x19, 0x00, 0xff, true, true  },  // Zen 3, Zen 4
++        { true,  0x1a, 0x00, 0x2f, true, true  },  // Zen 5; Zen 6 shares the family
++        { true,  0x1a, 0x40, 0x4f, true, true  },
++        { true,  0x1a, 0x60, 0x7f, true, true  },
++        { false, 0x06, 0x4f, 0x4f, true, false },  // Broadwell Xeon
++        { false, 0x06, 0xcf, 0xcf, true, true  },  // Emerald Rapids
++    };
++    const bool amd   = leaf0[1] == 0x68747541 && leaf0[3] == 0x69746e65 && leaf0[2] == 0x444d4163;  // "AuthenticAMD"
++    const bool intel = leaf0[1] == 0x756e6547 && leaf0[3] == 0x49656e69 && leaf0[2] == 0x6c65746e;  // "GenuineIntel"
++    const unsigned base   = (leaf1_eax >> 8) & 0xf;
++    const unsigned family = base == 0xf ? base + ((leaf1_eax >> 20) & 0xff) : base;
++    const unsigned model  = ((leaf1_eax >> 4) & 0xf) | ((leaf1_eax >> 12) & 0xf0);
++    for (unsigned i = 0; i < sizeof(measured) / sizeof(measured[0]); ++i) {
++        const ggml_f16_packed_cpu c = measured[i];
++        if ((c.amd ? amd : intel) && c.family == family && model >= c.model_min && model <= c.model_max) {
++            return cl ? c.cl : c.gcc;
++        }
++    }
++    return false;
++}
+diff --git a/src/ggml-cpu/llamafile/sgemm.cpp b/src/ggml-cpu/llamafile/sgemm.cpp
+index 056da9c..71628d8 100644
+--- a/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -56,6 +56,7 @@
+ 
+ #include <array>
+ #include <type_traits>
++#include <vector>
+ 
+ #ifdef _MSC_VER
+ #define NOINLINE __declspec(noinline)
+@@ -742,6 +743,166 @@ class tinyBLAS {
+     const int64_t ldc;
+ };
+ 
++#if (defined(__AVX512F__) || defined(__AVX2__)) && defined(__FMA__) && defined(__F16C__)
++// Unsloth: F16 / BF16 matmul (convolutions, F16 / BF16 linear layers) with both sides widened to F32 once per block.
++// tinyBLAS widens every operand again in every tile (7 conversions per 12 FMAs on AVX2, 10 per 24 on AVX512), and with
++// GCC 11 and cl.exe its accumulators also leave the registers. Every output is still one FMA chain per lane over the
++// inner size in the same order, with the same final reduction, so the bits are those of tinyBLAS.
++// f16-packed.h picks the CPUs; GGML_CPU_F16_PACKED=0 goes back to tinyBLAS / vec_dot.
++extern "C" bool ggml_cpu_f16_packed;
++
++template <typename T, typename V>
++class packed_gemm {
++    static constexpr int KN = sizeof(V) / sizeof(float), NR = KN == 16 ? 6 : 3;
++    static constexpr int MR = 4;
++    static constexpr int64_t KC = 512, MC = 32, NC = 72;  // inner, rows, columns per block
++
++    static inline void put(float * p, __m256 v) { _mm256_store_ps(p, v); }
++    static inline void get(const float * p, __m256 & v) { v = _mm256_load_ps(p); }
++#if defined(__AVX512F__)
++    static inline void put(float * p, __m512 v) { _mm512_store_ps(p, v); }
++    static inline void get(const float * p, __m512 & v) { v = _mm512_load_ps(p); }
++#endif
++    static inline V get(const float * p) { V v; get(p, v); return v; }
++
++    // nr rows of src (one per operand row) -> F32, interleaved one vector per row; zeros past the inner size
++    static void pack(float * dst, const T * src, int64_t ld, int64_t nr, int64_t l0, int64_t l1, int64_t k) {
++        for (int64_t r = 0; r < nr; ++r) {
++            const T * s = src + r * ld;
++            float *   d = dst + r * KN;
++            int64_t   l = l0;
++            for (; l < l1 && l + KN <= k; l += KN, d += nr * KN) {
++                put(d, load<V>(s + l));
++            }
++            if (l < l1) {
++                put(d, load_partial<V>(s + l, k - l));
++            }
++        }
++    }
++
++    // acc[NR][MR] += A[MR] . B[NR] over nv vectors; named accumulators, so that every compiler keeps them in registers
++    static NOINLINE void tile(int64_t nv, const float * a, const float * b, float * acc) {
++#define PG_COL(X, j) V c0##j = X(acc + (j * MR + 0) * KN), c1##j = X(acc + (j * MR + 1) * KN), \
++                       c2##j = X(acc + (j * MR + 2) * KN), c3##j = X(acc + (j * MR + 3) * KN);
++#define PG_END(j) put(acc + (j * MR + 0) * KN, c0##j); put(acc + (j * MR + 1) * KN, c1##j); \
++                  put(acc + (j * MR + 2) * KN, c2##j); put(acc + (j * MR + 3) * KN, c3##j);
++        if constexpr (KN == 16) {
++            PG_COL(get, 0) PG_COL(get, 1) PG_COL(get, 2) PG_COL(get, 3) PG_COL(get, 4) PG_COL(get, 5)
++            for (int64_t l = 0; l < nv; ++l, a += MR * KN, b += NR * KN) {
++                const V a0 = get(a), a1 = get(a + KN), a2 = get(a + 2 * KN), a3 = get(a + 3 * KN);
++#define PG_FMA(j) { const V y = get(b + j * KN); c0##j = madd(a0, y, c0##j); c1##j = madd(a1, y, c1##j); \
++                                                 c2##j = madd(a2, y, c2##j); c3##j = madd(a3, y, c3##j); }
++                PG_FMA(0) PG_FMA(1) PG_FMA(2) PG_FMA(3) PG_FMA(4) PG_FMA(5)
++#undef PG_FMA
++            }
++            PG_END(0) PG_END(1) PG_END(2) PG_END(3) PG_END(4) PG_END(5)
++        } else {
++            PG_COL(get, 0) PG_COL(get, 1) PG_COL(get, 2)
++            for (int64_t l = 0; l < nv; ++l, a += MR * KN, b += NR * KN) {
++                const V b0 = get(b), b1 = get(b + KN), b2 = get(b + 2 * KN);
++#define PG_FMA(i) { const V x = get(a + i * KN); c##i##0 = madd(x, b0, c##i##0); \
++                    c##i##1 = madd(x, b1, c##i##1); c##i##2 = madd(x, b2, c##i##2); }
++                PG_FMA(0) PG_FMA(1) PG_FMA(2) PG_FMA(3)
++#undef PG_FMA
++            }
++            PG_END(0) PG_END(1) PG_END(2)
++        }
++#undef PG_COL
++#undef PG_END
++    }
++
++    // fewer than NR columns: b is packed nr wide
++    static NOINLINE void tile_edge(int64_t nv, const float * a, const float * b, float * acc, int64_t nr) {
++        for (int64_t j = 0; j < nr; ++j) {
++            V c0 = get(acc + (j * MR + 0) * KN), c1 = get(acc + (j * MR + 1) * KN), c2 = get(acc + (j * MR + 2) * KN), c3 = get(acc + (j * MR + 3) * KN);
++            for (int64_t l = 0; l < nv; ++l) {
++                const V y = get(b + (l * nr + j) * KN);
++                c0 = madd(get(a + (l * MR + 0) * KN), y, c0);
++                c1 = madd(get(a + (l * MR + 1) * KN), y, c1);
++                c2 = madd(get(a + (l * MR + 2) * KN), y, c2);
++                c3 = madd(get(a + (l * MR + 3) * KN), y, c3);
++            }
++            put(acc + (j * MR + 0) * KN, c0); put(acc + (j * MR + 1) * KN, c1); put(acc + (j * MR + 2) * KN, c2); put(acc + (j * MR + 3) * KN, c3);
++        }
++    }
++
++  public:
++    // C[n][m] = B[n][k] . A[m][k]; m % 4 != 0 stays with vec_dot, as in tinyBLAS
++    static bool matmul(const ggml_compute_params * params, int64_t m, int64_t n, int64_t k,
++                       const T * A, int64_t lda, const T * B, int64_t ldb, float * C, int64_t ldc) {
++        if (m % MR != 0) {
++            return false;
++        }
++        // blocks on the heap: secondary threads can have small stacks
++        static thread_local std::vector<float> scratch;
++        const size_t n_a = MC * KC, n_b = NC * KC, n_c = MC * NC * KN;
++        if (scratch.size() < n_a + n_b + n_c + 16) {
++            scratch.resize(n_a + n_b + n_c + 16);
++        }
++        float * pa = (float *) (((uintptr_t) scratch.data() + 63) & ~(uintptr_t) 63);
++        float * pb = pa + n_a;
++        float * pc = pb + n_b;
++
++        const int64_t mb = (m + MC - 1) / MC, nb = (n + NC - 1) / NC, n_job = mb * nb;
++        if (params->ith == 0) {
++            ggml_threadpool_chunk_set(params->threadpool, params->nth);
++        }
++        ggml_barrier(params->threadpool);
++        for (int64_t job = params->ith; job < n_job; job = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++            // even splits, rows in fours
++            const int64_t ib = job % mb, jb = job / mb;
++            const int64_t i0 = (m / MR) * ib / mb * MR, i1 = (m / MR) * (ib + 1) / mb * MR;
++            const int64_t j0 = n * jb / nb, j1 = n * (jb + 1) / nb;
++            memset(pc, 0, (i1 - i0) * (j1 - j0) * KN * sizeof(float));
++            for (int64_t l0 = 0; l0 < k; l0 += KC) {
++                const int64_t l1 = std::min(k, l0 + KC), nv = (l1 - l0 + KN - 1) / KN;
++                for (int64_t i = i0; i < i1; i += MR) {
++                    pack(pa + (i - i0) * nv * KN, A + i * lda, lda, MR, l0, l1, k);
++                }
++                for (int64_t j = j0; j < j1; j += NR) {
++                    const int64_t nr = std::min<int64_t>(NR, j1 - j);
++                    const float * b  = pb + (j - j0) * nv * KN;
++                    pack(pb + (j - j0) * nv * KN, B + j * ldb, ldb, nr, l0, l1, k);
++                    for (int64_t i = i0; i < i1; i += MR) {
++                        float *       acc = pc + ((j - j0) * (i1 - i0) + (i - i0) * nr) * KN;
++                        const float * a   = pa + (i - i0) * nv * KN;
++                        if (nr == NR) {
++                            tile(nv, a, b, acc);
++                        } else {
++                            tile_edge(nv, a, b, acc, nr);
++                        }
++                    }
++                }
++            }
++            for (int64_t j = j0; j < j1; j += NR) {
++                const int64_t nr = std::min<int64_t>(NR, j1 - j);
++                for (int64_t i = i0; i < i1; i += MR) {
++                    const float * acc = pc + ((j - j0) * (i1 - i0) + (i - i0) * nr) * KN;
++                    for (int64_t jj = 0; jj < nr; ++jj) {
++                        for (int64_t ii = 0; ii < MR; ++ii) {
++                            C[(j + jj) * ldc + i + ii] = hsum(get(acc + (jj * MR + ii) * KN));
++                        }
++                    }
++                }
++            }
++        }
++        ggml_barrier(params->threadpool);
++        return true;
++    }
++};
++
++template <typename T>
++static bool packed_gemm_run(const ggml_compute_params * params, int64_t m, int64_t n, int64_t k,
++                            const T * A, int64_t lda, const T * B, int64_t ldb, float * C, int64_t ldc) {
++#if defined(__AVX512F__)
++    return packed_gemm<T, __m512>::matmul(params, m, n, k, A, lda, B, ldb, C, ldc);
++#else
++    return packed_gemm<T, __m256>::matmul(params, m, n, k, A, lda, B, ldb, C, ldc);
++#endif
++}
++#define GGML_PACKED_GEMM
++#endif
++
+ #if defined(__riscv_v_intrinsic)
+ template <typename D, typename V, typename TA, typename TB, typename TC>
+ class tinyBLAS_RVV {
+@@ -4389,6 +4550,11 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+     }
+ 
+     case GGML_TYPE_BF16: {
++#if defined(GGML_PACKED_GEMM) && !defined(__AVX512BF16__)
++        if (Btype == GGML_TYPE_BF16 && ggml_cpu_f16_packed) {
++            return packed_gemm_run(params, m, n, k, (const ggml_bf16_t *)A, lda, (const ggml_bf16_t *)B, ldb, (float *)C, ldc);
++        }
++#endif
+ #if defined(__AVX512BF16__)
+         if (Btype == GGML_TYPE_BF16) {
+             tinyBLAS<32, __m512, __m512bh, ggml_bf16_t, ggml_bf16_t, float> tb{ params, k,
+@@ -4462,6 +4628,11 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+     }
+ 
+     case GGML_TYPE_F16: {
++#if defined(GGML_PACKED_GEMM)
++        if (Btype == GGML_TYPE_F16 && ggml_cpu_f16_packed) {
++            return packed_gemm_run(params, m, n, k, (const ggml_fp16_t *)A, lda, (const ggml_fp16_t *)B, ldb, (float *)C, ldc);
++        }
++#endif
+ #if defined(__AVX512F__)
+         if (Btype == GGML_TYPE_F16) {
+             tinyBLAS<16, __m512, __m512, ggml_fp16_t, ggml_fp16_t, float> tb{ params, k,
