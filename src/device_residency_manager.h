@@ -142,6 +142,8 @@ public:
                                                   size_t* scheduled_bytes = nullptr) {
         return WeightReadResult::Nothing;
     }
+    // Drops reads that have not started, waits for the active one and stops the read thread.
+    virtual void cancel_param_reads() {}
     virtual bool activate_prefetched_params(uintptr_t owner_id,
                                             const std::vector<ggml_tensor*>& tensors) = 0;
     virtual void clear_prefetched_params(uintptr_t owner_id)                          = 0;

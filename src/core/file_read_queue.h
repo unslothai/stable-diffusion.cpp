@@ -21,7 +21,9 @@ namespace sd::weights {
             explicit operator bool() const { return job_ != nullptr; }
             bool pending() const;
             bool wait() const;
-            // Cancel a queued read, or wait until an active read has let go of its buffers.
+            // Drops the read if it has not started; false once it is running or done.
+            bool cancel();
+            // cancel(), or wait until an active read has let go of its buffers.
             void reset();
 
         private:

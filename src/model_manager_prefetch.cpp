@@ -1,6 +1,7 @@
 #include "model_manager.h"
 
 #include <algorithm>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 
@@ -386,7 +387,7 @@ static size_t add_bytes(size_t a, size_t b) {
     return b > SIZE_MAX - a ? SIZE_MAX : a + b;
 }
 
-bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states, bool free_failed) {
+bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states, bool free_failed, bool cancel) {
     if (file_read_jobs_.empty()) {
         return true;
     }
@@ -405,12 +406,20 @@ bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states, bo
             ++it;
         }
     }
+    // Drop all of them before waiting on the active one, or the worker would start the next meanwhile.
+    std::unordered_set<const FileReadJob*> dropped;
+    for (auto& job : done) {
+        if (cancel && job->ticket.cancel()) {
+            dropped.insert(job.get());
+        }
+    }
     bool ok = true;
     std::vector<ParamsStorageBlock*> failed_blocks;
     for (auto& job : done) {
-        bool read = false;
+        const bool cancelled = dropped.count(job.get()) != 0;
+        bool read            = false;
         try {
-            read = job->ticket.wait();
+            read = !cancelled && job->ticket.wait();
         } catch (const std::exception& e) {
             LOG_WARN("model manager background weight read failed: %s", e.what());
         } catch (...) {
@@ -424,7 +433,9 @@ bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states, bo
             }
         }
         if (!read) {
-            LOG_WARN("model manager background read of %zu tensors failed; they will load on use", job->states.size());
+            if (!cancelled) {
+                LOG_WARN("model manager background read of %zu tensors failed; they will load on use", job->states.size());
+            }
             ok = false;
             if (free_failed) {
                 failed_blocks.insert(failed_blocks.end(), job->storage_blocks.begin(), job->storage_blocks.end());
@@ -439,6 +450,11 @@ bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states, bo
         }
     }
     return ok;
+}
+
+void ModelManager::cancel_param_reads() {
+    finish_file_reads(nullptr, true, true);
+    file_read_queue_.reset();
 }
 
 WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tensor*>& tensors, size_t* scheduled_bytes) {
@@ -537,15 +553,20 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
     job->storage_blocks = std::move(created_storage_blocks);
     job->bytes          = bytes;
     FileReadJob* raw    = job.get();
-    for (TensorState* state : raw->states) {
-        file_read_states_[state] = raw;
-    }
     if (file_read_queue_ == nullptr) {
         file_read_queue_ = std::make_unique<sd::weights::FileReadQueue>();
     }
     std::vector<TensorState*> read_states = raw->states;
     // No logging on the worker: a log callback may dispatch to the thread waiting on this read.
-    raw->ticket = file_read_queue_->enqueue([this, read_states]() { return load_tensors(read_states, false); });
+    try {
+        raw->ticket = file_read_queue_->enqueue([this, read_states]() { return load_tensors(read_states, false); });
+    } catch (const std::system_error& e) {
+        LOG_WARN("model manager cannot start the background read thread: %s", e.what());
+        return WeightReadResult::Full;
+    }
+    for (TensorState* state : raw->states) {
+        file_read_states_[state] = raw;
+    }
     file_read_jobs_.push_back(std::move(job));
     if (scheduled_bytes != nullptr) {
         *scheduled_bytes = bytes;

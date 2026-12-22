@@ -106,7 +106,7 @@ static bool device_supports_param_op(ggml_backend_dev_t device,
 }
 
 ModelManager::~ModelManager() {
-    finish_file_reads();
+    cancel_param_reads();
     release_all();
     release_prefetch();
 }
@@ -1343,7 +1343,7 @@ void ModelManager::release_compute_staging_blocks(bool force,
 
 void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
     // The file read thread may still be writing into this buffer; the caller owns the blocks.
-    finish_file_reads(&block.states, false);
+    finish_file_reads(&block.states, false, true);
     if (block.buffer != nullptr) {
         note_device_release(block.buffer);
         ggml_backend_buffer_free(block.buffer);

@@ -149,8 +149,9 @@ private:
     void free_prefetch_block(PrefetchBlock& block);
     void clear_all_prefetched_params();
     void release_prefetch();
-    // Waits for queued reads of these states (all if null); failed ones reload on use and free blocks if free_failed.
-    bool finish_file_reads(const std::vector<TensorState*>* states = nullptr, bool free_failed = true);
+    // Waits for queued reads of these states (all if null), or drops the unstarted ones if cancel. Weights not read
+    // reload on use; their blocks are freed if free_failed.
+    bool finish_file_reads(const std::vector<TensorState*>* states = nullptr, bool free_failed = true, bool cancel = false);
 
     bool resolve_required_tensor_states(const std::vector<ggml_tensor*>& tensors,
                                         std::vector<TensorState*>& required_states,
@@ -345,6 +346,7 @@ public:
         const std::vector<ggml_tensor*>& tensors) override;
     WeightReadResult schedule_param_reads(const std::vector<ggml_tensor*>& tensors,
                                           size_t* scheduled_bytes = nullptr) override;
+    void cancel_param_reads() override;
     WeightPrefetchResult prepare_prefetch_params(
         uintptr_t owner_id,
         const std::vector<ggml_tensor*>& tensors) override;

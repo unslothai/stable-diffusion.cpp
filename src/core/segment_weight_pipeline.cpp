@@ -49,6 +49,11 @@ namespace sd {
     SegmentWeightPipeline::~SegmentWeightPipeline() {
         segment_end();
         clear();
+        if (read_ahead_segments_ > 0) {
+            if (auto manager = residency_manager_.lock()) {
+                manager->cancel_param_reads();
+            }
+        }
     }
 
     size_t SegmentWeightPipeline::next_parameter_segment(size_t segment_index) const {
