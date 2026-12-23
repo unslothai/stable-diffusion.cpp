@@ -24,8 +24,9 @@ name: Unsloth SD prebuilt (CPU/Apple/CUDA/Vulkan)
 #   assemble     -- fingerprint gate, sha256 + manifest, coverage gate, atomic
 #                   draft->publish. If any CPU/Apple/Vulkan leg fails, assemble
 #                   is skipped and nothing is published (the Studio needs the full
-#                   asset set). The CUDA legs are exempt: each ships when it built and is
-#                   absent when it did not, so it can never hold back the fallbacks.
+#                   asset set). The CUDA legs do not fail the run, but a release that lacks
+#                   a bundle the previous release had is refused too, unless a manual run
+#                   sets allow_missing.
 #
 # Asset names match the Studio installer's resolve_release_asset. The per-family CUDA bundles use
 # llama.cpp's sd-<tag>-<platform>-x64-<profile> names, which only a manifest-aware Studio selects.
@@ -65,6 +66,11 @@ on:
         type: boolean
       keep_artifacts:
         description: 'Keep this run''s artifacts even if it publishes nothing (artifact-only test runs)'
+        default: false
+        required: false
+        type: boolean
+      allow_missing:
+        description: 'Publish even if a bundle the previous release had did not build'
         default: false
         required: false
         type: boolean
@@ -236,6 +242,22 @@ jobs:
             [ -e "$p" ] || continue
             git -C ggml apply --verbose "../$p"
           done
+          # ggml-patches/0088: which CPUs use the packed F16 / BF16 kernel by default.
+          g++ -std=c++17 -Iggml/src/ggml-cpu/llamafile scripts/unsloth/test-f16-packed.cpp -o "${RUNNER_TEMP}/test-f16-packed"
+          "${RUNNER_TEMP}/test-f16-packed"
+          rm -f "${RUNNER_TEMP:?}/test-f16-packed"
+          # ggml-patches/0081: paired AVX2 Q4_K / Q5_K / Q6_K tiles must match the scalar dot.
+          if grep -qw avx2 /proc/cpuinfo; then
+            g++ -O2 -std=c++17 -mavx2 -mfma -mf16c -Iggml/include -Iggml/src -Iggml/src/ggml-cpu -Iggml/src/ggml-cpu/tiled \
+              scripts/unsloth/test-k-pairs.cpp ggml/src/ggml-cpu/tiled/tiled-kernel.cpp -o "${RUNNER_TEMP}/test-k-pairs"
+            "${RUNNER_TEMP}/test-k-pairs"
+            GGML_CPU_AVX2_K_PAIRS=0 "${RUNNER_TEMP}/test-k-pairs"
+            rm -f "${RUNNER_TEMP:?}/test-k-pairs"
+          fi
+          # ggml-patches/0086: which CPUs run Q4_K in the tiled kernel by default.
+          g++ -std=c++17 -Iggml/src/ggml-cpu/tiled scripts/unsloth/test-tiled-default.cpp -o "${RUNNER_TEMP}/test-tiled-default"
+          "${RUNNER_TEMP}/test-tiled-default"
+          rm -f "${RUNNER_TEMP:?}/test-tiled-default"
           COMMIT="$(git rev-parse HEAD)"
           SRC_ARTIFACT="sd-source-${TAG}"
           if [ "$EXISTS" != "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -450,9 +472,9 @@ jobs:
   # lines. ggml is a shared library so sd-cli and sd-server share one copy of the CUDA kernels.
   #
   # continue-on-error, and deliberately so. The CPU and Apple assets are what Studio falls back
-  # to, and a CUDA toolchain failure must never stop them publishing. assemble collects bundles
+  # to, and a CUDA failure must not cancel the run before they are built. assemble collects bundles
   # by the sd-*-bin-* pattern, so this asset appears when it built and is simply absent when it
-  # did not; the coverage gate requires CPU/Apple/Vulkan assets but leaves CUDA optional.
+  # did not. The platform gate then refuses the release if the previous one had that asset.
   build-linux-cuda:
     name: linux-x64-${{ matrix.profile }}
     needs: resolve
@@ -858,9 +880,28 @@ jobs:
         shell: bash
         run: echo "archs=$(echo '${{ matrix.archs }}' | tr ';' '-')" >> "$GITHUB_OUTPUT"
 
+      # The action unpacks its Windows binary with unzip, which windows-2022 image 20261213 no longer
+      # has on that shell's PATH. Same version and binary as the action's, unpacked with Windows' tar.
+      - name: Install ccache
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'ccache-4.13.3-windows-x86_64'
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          curl.exe -fsSL --retry 3 -o $zip "https://github.com/ccache/ccache/releases/download/v4.13.3/$name.zip"
+          if ($LASTEXITCODE -ne 0) { throw "download failed: $name" }
+          $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash
+          if ($sha -ne 'f445bf8a01d056461a8ce55972cf36d01d5ba009656d7e935d06c5a36927311e') { throw "unexpected SHA256 of ${name}: $sha" }
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "extract failed: $name" }
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          & "$dir\ccache.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'ccache does not start' }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: ccache
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
+          install: detect
           key: sd-cuda-depend-${{ matrix.cuda }}-windows-${{ steps.cckey.outputs.archs }}-${{ needs.resolve.outputs.tag }}
           restore-keys: |
             sd-cuda-depend-${{ matrix.cuda }}-windows-${{ steps.cckey.outputs.archs }}
@@ -1331,6 +1372,8 @@ jobs:
     # "nothing will ever read these". Set only after draft=false lands.
     outputs:
       published: ${{ steps.publish.outputs.published }}
+      # The platform gate said no: `reclaim` then keeps the full set for a look or a manual upload.
+      refused: ${{ steps.platforms.outcome == 'failure' }}
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-22.04
     permissions:
@@ -1359,7 +1402,7 @@ jobs:
           path: dist
           pattern: sd-*-x64-cuda1*-*
           merge-multiple: true
-        # Like the CUDA legs themselves: a miss leaves the portable CUDA bundles, which Studio falls back to.
+        # Like the CUDA legs themselves: the platform gate below decides whether a miss may be published.
         continue-on-error: true
 
       - name: Fingerprint gate (every bundle carries the Unsloth mark)
@@ -1383,7 +1426,7 @@ jobs:
 
       # Vulkan is required: the pinned upstream fallback lacks our H3 fixes.
       # Blocking publication on a Vulkan failure prevents promoting an incomplete fix.
-      # win-cpu-arm64 and win-vulkan-arm64 are not in the list: like CUDA they are published when they built.
+      # win-cpu-arm64 and win-vulkan-arm64 are not in the list: like CUDA only the platform gate below covers them.
       - name: Coverage gate (all 7 CPU/Apple/Vulkan assets present)
         run: |
           set -eu
@@ -1429,6 +1472,17 @@ jobs:
             --dist dist --out dist \
             --publish-repo "$GITHUB_REPOSITORY"
           ls -la dist
+
+      # After the manifest, so a refused run still uploads the full set below. No release is published,
+      # so the next scheduled run builds this tree again.
+      - name: Platform gate (every bundle of the previous release present)
+        id: platforms
+        if: ${{ !inputs.allow_missing }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" > "$RUNNER_TEMP/releases.json"
+          python3 tooling/scripts/unsloth/release_coverage.py --tag '${{ needs.resolve.outputs.tag }}' \
+            --dist dist --releases "$RUNNER_TEMP/releases.json"
 
       # Only on a run that did NOT succeed, matching llama.cpp. Uploading this
       # unconditionally duplicated every bundle in the run -- measured at 1.34 GiB
@@ -1585,10 +1639,12 @@ jobs:
         # run's release. So the rule is simply that nothing will ever consume
         # these -- a publish:false dispatch is a test, and a cancelled or failed
         # run is not resumable past the missing legs -- and they are deleted.
+        # Except the full set of a release the platform gate refused (7 days).
         if: ${{ needs.assemble.outputs.published != 'true' && inputs.keep_artifacts != true }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ needs.assemble.outputs.refused == 'true' && format('unsloth-sd-prebuilt-{0}', needs.resolve.outputs.tag) || '' }}
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
@@ -1604,6 +1660,10 @@ jobs:
           freed=0; deleted=0; failed=0
           while IFS="$(printf '\t')" read -r id size name; do
             [ -z "${id:-}" ] && continue
+            if [ -n "$KEEP" ] && [ "$name" = "$KEEP" ]; then
+              printf '  KEEP %s (release refused by the platform gate)\n' "$name"
+              continue
+            fi
             if err="$(gh api -X DELETE "repos/$repo/actions/artifacts/$id" --silent < /dev/null 2>&1)"; then
               freed=$(( freed + size )); deleted=$(( deleted + 1 ))
             else

@@ -1,0 +1,160 @@
+diff --git a/src/ggml-cpu/repack.cpp b/src/ggml-cpu/repack.cpp
+index 6480428..37b1b22 100644
+--- a/src/ggml-cpu/repack.cpp
++++ b/src/ggml-cpu/repack.cpp
+@@ -5008,7 +5008,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+             #endif
+         }
+     } else if (cur->type == GGML_TYPE_Q4_K) {
+-        // x86: on AMD CPUs the tiled K-quant matmul (plain buffer) measured faster than this repack (see tiled.cpp)
++        // x86: the tiled K-quant matmul (plain buffer) goes first on the CPUs where it was measured faster (tiled-default.h)
+         if (ggml_cpu_has_avx2() && !ggml_cpu_tiled_prefers(cur->type)) {
+             if (cur->ne[1] % 8 == 0) {
+                 return &q4_K_8x8_q8_K;
+diff --git a/src/ggml-cpu/tiled/tiled-default.h b/src/ggml-cpu/tiled/tiled-default.h
+new file mode 100644
+index 0000000..2a6b4f5
+--- /dev/null
++++ b/src/ggml-cpu/tiled/tiled-default.h
+@@ -0,0 +1,44 @@
++#pragma once
++
++// Unsloth: which x86 CPUs run Q4_K (and Q2_K on AVX512) in the tiled kernel instead of the CPU_REPACK one. A CPU is
++// listed once the tiled kernel was measured faster on it; add a row only with numbers. Every other CPU keeps the kernel
++// it had: tiled on AMD except with cl.exe, else repack. Fixed, never timed: the kernels round differently, and a seed
++// must keep its image.
++
++struct ggml_tiled_cpu {
++    bool         amd;  // else Intel
++    unsigned int family, model_min, model_max;
++    bool         cl;  // measured with cl.exe (Windows) too
++};
++
++static const ggml_tiled_cpu ggml_tiled_measured[] = {
++    { true,  0x19, 0x00, 0xff, true  },  // Zen 3, Zen 4
++    { true,  0x1a, 0x00, 0x2f, true  },  // Zen 5; Zen 6 shares the family
++    { true,  0x1a, 0x40, 0x4f, true  },
++    { true,  0x1a, 0x60, 0x7f, true  },
++    { false, 0x06, 0x4f, 0x4f, false },  // Broadwell Xeon
++    { false, 0x06, 0x6a, 0x6a, false },  // Ice Lake Xeon
++    { false, 0x06, 0xcf, 0xcf, true  },  // Emerald Rapids
++};
++
++// leaf0: EAX, EBX, ECX, EDX of CPUID leaf 0; leaf1_eax: EAX of leaf 1; cl: built with cl.exe; measured_build: false for
++// builds that were not measured (AVX-VNNI without AVX512, macOS)
++static inline bool ggml_cpu_tiled_default(const unsigned int leaf0[4], unsigned int leaf1_eax, bool cl, bool measured_build) {
++    const bool amd   = leaf0[1] == 0x68747541 && leaf0[3] == 0x69746e65 && leaf0[2] == 0x444d4163;  // "AuthenticAMD"
++    const bool intel = leaf0[1] == 0x756e6547 && leaf0[3] == 0x49656e69 && leaf0[2] == 0x6c65746e;  // "GenuineIntel"
++    if (amd && !cl) {
++        return true;
++    }
++    if (!measured_build || !(amd || intel)) {
++        return false;
++    }
++    const unsigned int base   = (leaf1_eax >> 8) & 0xf;
++    const unsigned int family = base == 0xf ? base + ((leaf1_eax >> 20) & 0xff) : base;
++    const unsigned int model  = ((leaf1_eax >> 4) & 0xf) | ((leaf1_eax >> 12) & 0xf0);
++    for (const ggml_tiled_cpu & c : ggml_tiled_measured) {
++        if (c.amd == amd && c.family == family && model >= c.model_min && model <= c.model_max && (c.cl || !cl)) {
++            return true;
++        }
++    }
++    return false;
++}
+diff --git a/src/ggml-cpu/tiled/tiled.cpp b/src/ggml-cpu/tiled/tiled.cpp
+index e93bc03..75ba74e 100644
+--- a/src/ggml-cpu/tiled/tiled.cpp
++++ b/src/ggml-cpu/tiled/tiled.cpp
+@@ -1,4 +1,5 @@
+ #include "tiled.h"
++#include "tiled-default.h"
+ #include "tiled-kernel.h"
+ 
+ #include "ggml-cpu-impl.h"
+@@ -14,7 +15,9 @@
+ #include <cstring>
+ 
+ #include <mutex>
+-#if defined(__x86_64__) || defined(__i386__)
++#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
++#include <intrin.h>
++#elif defined(__x86_64__) || defined(__i386__)
+ #include <cpuid.h>
+ #endif
+ 
+@@ -597,36 +600,37 @@ static bool ggml_tiled_matmul_forced(void) {
+ // hard constraints shared by the MUL_MAT and MUL_MAT_ID entries; the src0 type gate is the
+ // entries' type switch
+ 
+-// Unsloth: AMD x86 CPUs only by default. Klein Q4_K_M DiT with the tiled kernel instead of the Q4_K / Q2_K repack:
+-// 1.17x on Zen 3, 1.49x on Zen 5 (GCC). On Intel the tiled kernel lost to AMX at every batch size (Xeon 8559C,
+-// Q4_K 3072 x 3072, 1 thread, 1-128 rows: 1.2-1.45x slower) and to the Q4_K repack on an Ice Lake 8370C (1.17x
+-// slower at 1024 rows), so Intel keeps both. The weight buffer is picked once per weight from a probe, not per batch
+-// size, which is why this is a per-CPU and not a per-shape rule. cl.exe builds keep repack too: Klein Q4_K_M on
+-// Windows x64 (MSVC 19.44) ran the same either way (EPYC 7763 98.96 / 99.12 vs 97.62 / 97.86 s sampling, EPYC 9V45
+-// 34.42 / 34.73 vs 34.66 / 34.93 s). GGML_CPU_TILED_OVER_REPACK=1 turns it on for every x86 CPU (CPU_REPACK only;
+-// AMX keeps its types), =0 turns it off.
+-#if defined(__x86_64__) || defined(__i386__)
+-static bool ggml_cpu_tiled_vendor_amd(void) {
+-    unsigned int a = 0, b = 0, c = 0, d = 0;
+-    if (!__get_cpuid(0, &a, &b, &c, &d)) {
+-        return false;
+-    }
+-    return b == 0x68747541 && d == 0x69746e65 && c == 0x444d4163;  // "AuthenticAMD"
+-}
+-#endif
+-
++// Unsloth: GGML_CPU_TILED_OVER_REPACK=1 / 0 forces tiled / repack (CPU_REPACK only; AMX keeps its types), unset asks the
++// table of measured CPUs in tiled-default.h
+ bool ggml_cpu_tiled_prefers(int type) {
+-#if (!defined(__AVX512VNNI__) && !defined(__AVX2__) && !defined(__AVX__)) || (defined(_MSC_VER) && !defined(__clang__)) || \
+-    !(defined(__x86_64__) || defined(__i386__))
++#if (!defined(__AVX512VNNI__) && !defined(__AVX2__) && !defined(__AVX__)) || \
++    !(defined(__x86_64__) || defined(__i386__) || defined(_M_X64))
+     (void) type;
+     return false;
+ #else
+-    static bool over_repack = false;
+-    static std::once_flag flag;
+-    std::call_once(flag, []() {
++    static const bool over_repack = []() {
+         const char * env = getenv("GGML_CPU_TILED_OVER_REPACK");
+-        over_repack = env == NULL ? ggml_cpu_tiled_vendor_amd() : atoi(env) != 0;
+-    });
++        if (env != NULL) {
++            return atoi(env) != 0;
++        }
++        unsigned int leaf0[4] = { 0, 0, 0, 0 };
++        unsigned int leaf1[4] = { 0, 0, 0, 0 };
++#if defined(_MSC_VER) && !defined(__clang__)
++        const bool cl = true;
++        __cpuid((int *) leaf0, 0);
++        __cpuid((int *) leaf1, 1);
++#else
++        const bool cl = false;
++        __get_cpuid(0, &leaf0[0], &leaf0[1], &leaf0[2], &leaf0[3]);
++        __get_cpuid(1, &leaf1[0], &leaf1[1], &leaf1[2], &leaf1[3]);
++#endif
++#if defined(__APPLE__) || (defined(__AVXVNNI__) && !defined(__AVX512F__))
++        const bool measured_build = false;
++#else
++        const bool measured_build = true;
++#endif
++        return ggml_cpu_tiled_default(leaf0, leaf1[0], cl, measured_build);
++    }();
+     if (!over_repack || !ggml_tiled_matmul_enabled()) {
+         return false;
+     }
+diff --git a/src/ggml-cpu/tiled/tiled.h b/src/ggml-cpu/tiled/tiled.h
+index 65cd970..4164082 100644
+--- a/src/ggml-cpu/tiled/tiled.h
++++ b/src/ggml-cpu/tiled/tiled.h
+@@ -8,7 +8,7 @@ extern "C" {
+ #endif
+ 
+ // true when CPU_REPACK should leave weights of this type to the tiled K-quant matmul (plain buffer): tiled on
+-// (GGML_CPU_TILED_MM), an AMD x86 CPU unless GGML_CPU_TILED_OVER_REPACK says otherwise (see tiled.cpp)
++// (GGML_CPU_TILED_MM), an x86 CPU where it was measured faster (tiled-default.h)
+ bool ggml_cpu_tiled_prefers(int type);
+ 
+ // Amount of wdata to reserve for tiled workspaces

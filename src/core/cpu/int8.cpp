@@ -1,4 +1,5 @@
 #include "core/cpu/registration.h"
+#include "core/cpu/simd.h"
 #include "core/ggml_extensions.h"
 
 #ifndef SD_USE_UPSTREAM_GGML
@@ -57,19 +58,37 @@ namespace sd_cpu {
         const auto* w    = static_cast<const int8_t*>(op.weight->data);
         const auto* ws   = op.weight_scale ? static_cast<const float*>(op.weight_scale->data) : nullptr;
         const auto* bias = op.bias ? static_cast<const float*>(op.bias->data) : nullptr;
-        for (int64_t index = ith; index < e.rows * n; index += nth) {
-            const int64_t row = index / n, column = index % n;
-            uint32_t sum = 0;
-            for (int64_t i = 0; i < k; ++i)
-                sum += uint32_t(int32_t(w[column * k + i]) * int32_t(e.quant[row * k + i]));
+        constexpr int64_t row_block = 32;
+        const simd::TileGrid grid(e.rows, n, k, row_block, nth);
+        auto finish = [&](int64_t row, int64_t column, uint32_t sum) {
             int32_t signed_sum;
-            std::memcpy(&signed_sum, &sum, sizeof(sum));
+            std::memcpy(&signed_sum, &sum, sizeof(signed_sum));
             float value = float(signed_sum) * e.scales[row];
             if (ws)
                 value *= ws[column];
             if (bias)
                 value += bias[column];
-            e.output[index] = value;
+            e.output[row * n + column] = value;
+        };
+        if (grid.tiles < nth) {
+            for (int64_t index = ith; index < e.rows * n; index += nth) {
+                const int64_t row = index / n, column = index % n;
+                uint32_t sum;
+                simd::i8_dot_block(e.quant + row * k, k, 1, w + column * k, k, 1, k, &sum, 1);
+                finish(row, column, sum);
+            }
+            return;
+        }
+        uint32_t sums[row_block * 64];
+        int64_t begin, end;
+        grid.range(ith, nth, &begin, &end);
+        for (int64_t t = begin; t < end; ++t) {
+            int64_t r0, rr, c0, cc;
+            grid.tile(t, &r0, &rr, &c0, &cc);
+            simd::i8_dot_block(e.quant + r0 * k, k, rr, w + c0 * k, k, cc, k, sums, cc);
+            for (int64_t r = 0; r < rr; ++r)
+                for (int64_t c = 0; c < cc; ++c)
+                    finish(r0 + r, c0 + c, sums[r * cc + c]);
         }
     }
     static bool overlaps(const ggml_tensor* dst, const ggml_tensor* src) {

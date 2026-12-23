@@ -32,8 +32,14 @@ namespace sd {
         std::vector<ggml_tensor*> pinned_params_;
         size_t queued_segment_ = SIZE_MAX;
         bool enabled_          = true;
+        size_t read_ahead_bytes_    = 0;
+        size_t read_ahead_segments_ = 0;
+
+        // Parameter-bearing segments whose file reads may run ahead of the current one.
+        static constexpr size_t READ_AHEAD_SEGMENTS = 8;
 
         size_t next_parameter_segment(size_t segment_index) const;
+        void read_ahead(size_t segment_index, DeviceResidencyManager& manager);
         std::vector<std::vector<ggml_tensor*>> preferred_eviction_order() const;
         void disable();
         void activate(size_t segment_index);
@@ -52,6 +58,8 @@ namespace sd {
         ~SegmentWeightPipeline();
 
         const std::vector<ggml_tensor*>& params(size_t index) const { return segment_params_[index]; }
+        size_t read_ahead_bytes() const { return read_ahead_bytes_; }
+        size_t read_ahead_segments() const { return read_ahead_segments_; }
         bool ensure_segment_capacity(size_t segment_index,
                                      const std::vector<DeviceMemoryRequest>& requests);
         bool segment_start(size_t segment_index, const std::function<bool()>& ensure_capacity);

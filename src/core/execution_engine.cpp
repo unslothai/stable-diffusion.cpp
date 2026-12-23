@@ -842,6 +842,11 @@ namespace sd {
             // Final outputs and their callbacks may still be views of consumed cuts.
             session_.cut_cache_.prune(segment.future_cut_names);
         }
+        if (weights.read_ahead_segments() > 0) {
+            LOG_INFO("%s read %.2f MB of weights for %zu upcoming segments in the background",
+                     task_.description.c_str(), weights.read_ahead_bytes() / (1024.0 * 1024.0),
+                     weights.read_ahead_segments());
+        }
         if (segments_changed || peak_compute_bytes != session_.logged_compute_bytes_) {
             for (const auto& entry : peak_compute_bytes) {
                 LOG_VERBOSE("%s compute buffer size: %.2f MB(%s) on %s (peak across %zu segment%s)",

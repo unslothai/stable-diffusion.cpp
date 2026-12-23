@@ -49,6 +49,11 @@ namespace sd {
     SegmentWeightPipeline::~SegmentWeightPipeline() {
         segment_end();
         clear();
+        if (read_ahead_segments_ > 0) {
+            if (auto manager = residency_manager_.lock()) {
+                manager->cancel_param_reads();
+            }
+        }
     }
 
     size_t SegmentWeightPipeline::next_parameter_segment(size_t segment_index) const {
@@ -129,10 +134,42 @@ namespace sd {
         pinned_params_.clear();
     }
 
+    void SegmentWeightPipeline::read_ahead(size_t segment_index, DeviceResidencyManager& manager) {
+        std::unordered_set<ggml_tensor*> seen(segment_params_[segment_index].begin(),
+                                              segment_params_[segment_index].end());
+        size_t segments = 0;
+        for (size_t next = segment_index + 1; next < segment_params_.size() && segments < READ_AHEAD_SEGMENTS; ++next) {
+            std::vector<ggml_tensor*> params;
+            for (ggml_tensor* param : segment_params_[next]) {
+                if (seen.insert(param).second) {
+                    params.push_back(param);
+                }
+            }
+            if (params.empty()) {
+                continue;
+            }
+            ++segments;
+            size_t bytes      = 0;
+            const auto result = manager.schedule_param_reads(params, &bytes);
+            if (result == WeightReadResult::Scheduled) {
+                read_ahead_bytes_ += bytes;
+                ++read_ahead_segments_;
+            } else if (result == WeightReadResult::Full) {
+                return;
+            }
+        }
+    }
+
     void SegmentWeightPipeline::enqueue_next(
         size_t segment_index,
         const std::vector<DeviceMemoryRequest>& requests) {
-        if (!enabled_ || queued_segment_ != SIZE_MAX || requests.empty()) {
+        if (!enabled_ || requests.empty()) {
+            return;
+        }
+        if (auto manager = residency_manager_.lock()) {
+            read_ahead(segment_index, *manager);
+        }
+        if (queued_segment_ != SIZE_MAX) {
             return;
         }
 
