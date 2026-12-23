@@ -1082,6 +1082,26 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
     return res;
 }
 
+// The reference pipelines give LLM text encoders the prompt as typed: "(at 10:30)" is a clock, not weight 30,
+// and BREAK is a word. SD_LLM_PROMPT_WEIGHTS=1 brings the (word:1.2) syntax back.
+std::vector<std::pair<std::string, float>> parse_llm_prompt(const std::string& text) {
+    const char* weights = std::getenv("SD_LLM_PROMPT_WEIGHTS");
+    if (weights != nullptr && std::strcmp(weights, "1") == 0) {
+        return parse_prompt_attention(text);
+    }
+    const std::string brackets = "()[]";
+    std::string literal;
+    literal.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        // Prompts written for the weight syntax escape the brackets they mean literally.
+        if (text[i] == '\\' && i + 1 < text.size() && brackets.find(text[i + 1]) != std::string::npos) {
+            ++i;
+        }
+        literal += text[i];
+    }
+    return {{literal, 1.0f}};
+}
+
 static size_t get_utf8_char_len(char c) {
     unsigned char uc = static_cast<unsigned char>(c);
     if ((uc & 0x80) == 0) {

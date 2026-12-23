@@ -2277,7 +2277,7 @@ struct LLMEmbedder : public Conditioner {
                 parsed_attention.emplace_back(text.substr(0, attn_range.first), 1.f);
             }
             if (attn_range.second - attn_range.first > 0) {
-                auto new_parsed_attention = parse_prompt_attention(text.substr(attn_range.first, attn_range.second - attn_range.first));
+                auto new_parsed_attention = parse_llm_prompt(text.substr(attn_range.first, attn_range.second - attn_range.first));
                 if (spell_quotes) {
                     new_parsed_attention = split_quotation_attention(new_parsed_attention);
                 }
@@ -3937,7 +3937,7 @@ struct LTXAVEmbedder : public Conditioner {
                 parsed_attention.emplace_back(text.substr(0, attn_range.first), 1.f);
             }
             if (attn_range.second - attn_range.first > 0) {
-                auto new_parsed_attention = parse_prompt_attention(text.substr(attn_range.first, attn_range.second - attn_range.first));
+                auto new_parsed_attention = parse_llm_prompt(text.substr(attn_range.first, attn_range.second - attn_range.first));
                 parsed_attention.insert(parsed_attention.end(), new_parsed_attention.begin(), new_parsed_attention.end());
             }
             if (static_cast<size_t>(attn_range.second) < text.size()) {
