@@ -7,6 +7,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -17,6 +18,14 @@
 
 #if defined(__linux__)
 #include <sys/auxv.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #if defined(_WIN32)
@@ -24,6 +33,20 @@ extern "C" int64_t ggml_cpu_bf16_mmla_count(void);
 #else
 extern "C" int64_t ggml_cpu_bf16_mmla_count(void) __attribute__((weak));
 #endif
+
+static bool cpu_has_bf16() {
+#if defined(__linux__) && defined(__aarch64__)
+    return (getauxval(AT_HWCAP2) >> 14) & 1;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    int    v = 0;
+    size_t n = sizeof(v);
+    return sysctlbyname("hw.optional.arm.FEAT_BF16", &v, &n, nullptr, 0) == 0 && v != 0;
+#elif defined(_WIN32) && defined(_M_ARM64)
+    return IsProcessorFeaturePresent(68) != 0;  // PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE
+#else
+    return false;
+#endif
+}
 
 static int64_t used() {
     return &ggml_cpu_bf16_mmla_count != nullptr ? ggml_cpu_bf16_mmla_count() : -1;
@@ -88,12 +111,13 @@ static result run(int64_t k, int64_t n0, int64_t n1, int threads, int repeat, bo
 }
 
 int main(int argc, char ** argv) {
-    bool has = false;
-#if defined(__linux__) && defined(__aarch64__)
-    has = (getauxval(AT_HWCAP2) >> 14) & 1;
+    const bool   has = cpu_has_bf16();
+    const char * env = getenv("GGML_CPU_ARM_BF16_MMLA");
+#if defined(__APPLE__)
+    const int mode = env ? atoi(env) : 0;  // off on Macs unless the variable is set
+#else
+    const int mode = env ? atoi(env) : 2;
 #endif
-    const char * env  = getenv("GGML_CPU_ARM_BF16_MMLA");
-    const int    mode = env ? atoi(env) : 2;
     if (argc > 1 && !strcmp(argv[1], "--time")) {
         const int threads = argc > 2 ? atoi(argv[2]) : 4;
         const int64_t shapes[][3] = { { 2560, 9728, 512 }, { 9728, 2560, 512 }, { 2560, 4096, 512 }, { 2560, 9728, 32 } };
