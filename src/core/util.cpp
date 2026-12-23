@@ -928,7 +928,7 @@ sd::Tensor<float> clip_preprocess(const sd::Tensor<float>& image, int target_wid
 // Parses a string with attention tokens and returns a list of pairs: text and its associated weight.
 // Accepted tokens are:
 //   (abc) - increases attention to abc by a multiplier of 1.1
-//   (abc:3.12) - increases attention to abc by a multiplier of 3.12
+//   (abc:3.12) - increases attention to abc by a multiplier of 3.12; spaces around the number are allowed
 //   [abc] - decreases attention to abc by a multiplier of 1.1
 //   BREAK - separates the prompt into conceptually distinct parts for sequential processing
 //   B - internal helper pattern; prevents 'B' in 'BREAK' from being consumed as normal text
@@ -983,17 +983,23 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
     // Kept out of the regex: bounding the repetition rejects valid long weights,
     // leaving it unbounded overflows the stack.
     auto lex_weight = [](const std::string& s, float& value) -> size_t {
-        size_t end = 0;
+        const char* spaces = " \t\r\n\f\v";
+        const size_t begin = s.find_first_not_of(spaces);
+        if (begin == std::string::npos) {
+            return 0;
+        }
+        size_t end = begin;
         if (end < s.size() && (s[end] == '+' || s[end] == '-')) {
             ++end;
         }
         while (end < s.size() && (std::isdigit((unsigned char)s[end]) || s[end] == '.')) {
             ++end;
         }
-        if (end >= s.size() || s[end] != ')') {
+        const size_t close = s.find_first_not_of(spaces, end);
+        if (close == std::string::npos || s[close] != ')') {
             return 0;
         }
-        std::string number   = s.substr(0, end);
+        std::string number   = s.substr(begin, end - begin);
         char* number_end     = nullptr;
         float parsed         = std::strtof(number.c_str(), &number_end);
         const char* expected = number.c_str() + number.size();
@@ -1002,7 +1008,7 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
             return 0;
         }
         value = parsed;
-        return end + 1;
+        return close + 1;
     };
 
     std::smatch m, m2;
@@ -1018,14 +1024,13 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
         std::string text         = m[0];
         std::string suffix       = m.suffix();
 
-        if (text == ":") {
+        // Without an open bracket there is nothing to weight: "2:1)" stays text.
+        if (text == ":" && !round_brackets.empty()) {
             float weight_value   = 1.0f;
             size_t weight_length = lex_weight(suffix, weight_value);
             if (weight_length > 0) {
-                if (!round_brackets.empty()) {
-                    multiply_range(round_brackets.back(), weight_value);
-                    round_brackets.pop_back();
-                }
+                multiply_range(round_brackets.back(), weight_value);
+                round_brackets.pop_back();
                 remaining_text = suffix.substr(weight_length);
                 continue;
             }

@@ -101,7 +101,8 @@ CLIP requires both BOS and EOS because its chunking reserves those positions.
 
 When prompt weighting is enabled, use `\(`, `\)`, `\[`, and `\]` for literal
 brackets and `\\` for a literal backslash. For example, `name \(series\)` is
-tokenized as `name (series)` with the default weight.
+tokenized as `name (series)` with the default weight. A weight may have spaces
+around it: `(red: 0.5)` is the same as `(red:0.5)`.
 
 The internal `encode()`, `tokenize()`, and `decode()` interfaces return a success
 flag and write to an output parameter. A successful result may be empty; a failed
