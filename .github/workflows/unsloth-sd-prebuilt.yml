@@ -1372,6 +1372,8 @@ jobs:
     # "nothing will ever read these". Set only after draft=false lands.
     outputs:
       published: ${{ steps.publish.outputs.published }}
+      # The platform gate said no: `reclaim` then keeps the full set for a look or a manual upload.
+      refused: ${{ steps.platforms.outcome == 'failure' }}
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-22.04
     permissions:
@@ -1400,7 +1402,7 @@ jobs:
           path: dist
           pattern: sd-*-x64-cuda1*-*
           merge-multiple: true
-        # Like the CUDA legs themselves: a miss leaves the portable CUDA bundles, which Studio falls back to.
+        # Like the CUDA legs themselves: the platform gate below decides whether a miss may be published.
         continue-on-error: true
 
       - name: Fingerprint gate (every bundle carries the Unsloth mark)
@@ -1474,6 +1476,7 @@ jobs:
       # After the manifest, so a refused run still uploads the full set below. No release is published,
       # so the next scheduled run builds this tree again.
       - name: Platform gate (every bundle of the previous release present)
+        id: platforms
         if: ${{ !inputs.allow_missing }}
         run: |
           set -euo pipefail
@@ -1636,10 +1639,12 @@ jobs:
         # run's release. So the rule is simply that nothing will ever consume
         # these -- a publish:false dispatch is a test, and a cancelled or failed
         # run is not resumable past the missing legs -- and they are deleted.
+        # Except the full set of a release the platform gate refused (7 days).
         if: ${{ needs.assemble.outputs.published != 'true' && inputs.keep_artifacts != true }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ needs.assemble.outputs.refused == 'true' && format('unsloth-sd-prebuilt-{0}', needs.resolve.outputs.tag) || '' }}
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
@@ -1655,6 +1660,10 @@ jobs:
           freed=0; deleted=0; failed=0
           while IFS="$(printf '\t')" read -r id size name; do
             [ -z "${id:-}" ] && continue
+            if [ -n "$KEEP" ] && [ "$name" = "$KEEP" ]; then
+              printf '  KEEP %s (release refused by the platform gate)\n' "$name"
+              continue
+            fi
             if err="$(gh api -X DELETE "repos/$repo/actions/artifacts/$id" --silent < /dev/null 2>&1)"; then
               freed=$(( freed + size )); deleted=$(( deleted + 1 ))
             else
