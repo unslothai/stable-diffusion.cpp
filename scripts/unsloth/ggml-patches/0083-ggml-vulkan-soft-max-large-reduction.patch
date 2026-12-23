@@ -1,0 +1,33 @@
+ggml-vulkan: fix workgroup max reduction in soft_max_large2 and soft_max_large3.
+- For ncols > 16384 (including untiled / whole-image >1 MP VAE mid-block self-attention), ggml_vk_soft_max
+  dispatches the 3-pass soft_max_large1/2/3 pipeline. soft_max_large2.comp and soft_max_large3.comp reduced
+  with vals[tid] = max(max_val, vals[tid + s]) instead of max(vals[tid], vals[tid + s]), discarding prior tree
+  steps and sampling only workgroup threads {0, 1, 3, 7, 15, 31, 63, 127}.
+- When the row maximum falls in any unsampled workgroup and exceeds those 6-8 slots by >88.72, exp() overflows
+  FP32 to +Inf and (+Inf) * (1 / +Inf) produces NaN across the decoded image (ggml-org/ggml#1707, MIT).
+diff --git a/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp b/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp
+index 69524f5..97d8347 100644
+--- a/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp
++++ b/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp
+@@ -36,7 +36,7 @@ void main() {
+     barrier();
+     [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+         if (tid < s) {
+-            vals[tid] = max(max_val, vals[tid + s]);
++            vals[tid] = max(vals[tid], vals[tid + s]);
+         }
+         barrier();
+     }
+diff --git a/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp b/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp
+index 06efd7d..824b38a 100644
+--- a/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp
++++ b/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp
+@@ -38,7 +38,7 @@ void main() {
+     barrier();
+     [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+         if (tid < s) {
+-            vals[tid] = max(max_val, vals[tid + s]);
++            vals[tid] = max(vals[tid], vals[tid + s]);
+             sumsh[tid] += sumsh[tid + s];
+         }
+         barrier();

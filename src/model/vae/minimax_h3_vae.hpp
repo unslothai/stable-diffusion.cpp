@@ -94,9 +94,56 @@ namespace MiniMaxH3VAE {
               temporal_padding(padding),
               pad_spatial_end(pad_spatial_end) {}
 
+        // One frame behind an all-zero causal pad meets only the last temporal tap (also at temporal stride 2), so it
+        // is a 2D conv with w[:, :, kd - 1]. Metal has no IM2COL_3D and would otherwise run naive CONV_3D. Same rule as
+        // wan_vae.hpp; SD_VAE_FRAME_COLLAPSE=0 keeps the 3D graph.
+        bool collapses_to_one_frame(const ggml_tensor* x, int temporal_pad) const {
+            const char* env = getenv("SD_VAE_FRAME_COLLAPSE");
+            if (env != nullptr && std::string(env) == "0") {
+                return false;
+            }
+            return x->ne[2] == 1 && x->ne[3] == in_channels &&
+                   temporal_pad == (std::get<0>(kernel_size) - 1) * std::get<0>(dilation);
+        }
+
+        // ``x`` is the spatially padded single frame [W, H, 1, IC]; returns [OW, OH, 1, OC].
+        ggml_tensor* forward_one_frame(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            auto c         = ctx->ggml_ctx;
+            ggml_tensor* w = params["weight"];
+            ggml_tensor* b = bias ? params["bias"] : nullptr;
+            if (ctx->weight_adapter) {
+                w = ctx->weight_adapter->patch_weight(ctx, w, prefix + "weight");
+                if (w->type != GGML_TYPE_F16) {
+                    w = ggml_cast(c, w, GGML_TYPE_F16);
+                }
+                if (b != nullptr) {
+                    b = ctx->weight_adapter->patch_weight(ctx, b, prefix + "bias");
+                }
+            }
+            const int64_t kd = w->ne[2];
+            if (kd > 1) {
+                w = ggml_cont(c, ggml_view_4d(c, w, w->ne[0], w->ne[1], 1, w->ne[3],
+                                              w->nb[1], w->nb[2], w->nb[3], static_cast<size_t>(kd - 1) * w->nb[2]));
+            }
+            if (!ggml_is_contiguous(x)) {
+                x = ggml_cont(c, x);
+            }
+            auto x2 = ggml_reshape_4d(c, x, x->ne[0], x->ne[1], in_channels, 1);
+            auto w2 = ggml_reshape_4d(c, w, w->ne[0], w->ne[1], in_channels, out_channels);
+            x2      = ggml_ext_conv_2d(ctx, x2, w2, b,
+                                       std::get<2>(stride), std::get<1>(stride), 0, 0,
+                                       std::get<2>(dilation), std::get<1>(dilation),
+                                       ctx->conv2d_direct_enabled);
+            return ggml_reshape_4d(c, x2, x2->ne[0], x2->ne[1], 1, out_channels);
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
             const auto [padding_t, padding_h, padding_w] = temporal_padding;
-            const int temporal_pad                       = padding_t * 2;
+            const bool one_frame                         = collapses_to_one_frame(x, padding_t * 2);
+            const int temporal_pad                       = one_frame ? 0 : padding_t * 2;
+            auto conv                                    = [&](ggml_tensor* padded) {
+                return one_frame ? forward_one_frame(ctx, padded) : Conv3d::forward(ctx, padded);
+            };
 #ifndef SD_USE_UPSTREAM_GGML
             // Reflection, end padding and causal zero frames as one copy kernel where the backend has it.
             if (ctx->backend && (temporal_pad || padding_h || padding_w || pad_spatial_end)) {
@@ -106,7 +153,7 @@ namespace MiniMaxH3VAE {
                 ggml_tensor* inputs[] = {x};
                 auto padded           = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_vae_pad_3d_op(), inputs, 1, &pad);
                 if (padded && ggml_backend_supports_op(ctx->backend, padded)) {
-                    return Conv3d::forward(ctx, padded);
+                    return conv(padded);
                 }
             }
 #endif
@@ -146,7 +193,7 @@ namespace MiniMaxH3VAE {
                                      0,
                                      0);
             }
-            return Conv3d::forward(ctx, x);
+            return conv(x);
         }
     };
 
