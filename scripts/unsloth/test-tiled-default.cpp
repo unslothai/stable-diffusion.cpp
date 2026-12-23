@@ -15,7 +15,7 @@ int main() {
         { "Zen 5 Ryzen AI Max", "AuthenticAMD", 0x1a, 0x70, true,  true  },
         { "Broadwell Xeon",     "GenuineIntel", 0x06, 0x4f, true,  false },
         { "Ice Lake Xeon",      "GenuineIntel", 0x06, 0x6a, true,  false },
-        { "Emerald Rapids",     "GenuineIntel", 0x06, 0xcf, true,  false },
+        { "Emerald Rapids",     "GenuineIntel", 0x06, 0xcf, true,  true  },
         { "Zen",                "AuthenticAMD", 0x17, 0x01, true,  false },
         { "Zen 2",              "AuthenticAMD", 0x17, 0x31, true,  false },
         { "Zen 6",              "AuthenticAMD", 0x1a, 0x50, true,  false },
