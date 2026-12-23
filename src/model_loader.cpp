@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdlib>
 #include <filesystem>
@@ -1185,9 +1186,23 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
         std::atomic<bool> failed(false);
         std::vector<std::thread> workers;
         std::mutex backend_tensor_set_mutex;
+        std::mutex running_mutex;
+        std::condition_variable workers_done;
+        int running = n_threads;
 
         for (int i = 0; i < n_threads; ++i) {
             workers.emplace_back([&, file_path, is_zip]() {
+                struct Leave {
+                    std::mutex& mutex;
+                    std::condition_variable& done;
+                    int& running;
+                    ~Leave() {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        if (--running == 0) {
+                            done.notify_one();
+                        }
+                    }
+                } leave{running_mutex, workers_done, running};
                 std::ifstream file;
                 zip_t* zip = nullptr;
                 if (is_zip) {
@@ -1398,20 +1413,21 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
             });
         }
 
-        while (true) {
+        // Woken by the last worker, so a load of mapped or cached weights does not sit out the print interval.
+        while (log_progress) {
             size_t current_idx = tensor_idx.load();
             if (current_idx >= tensors_to_process.size() || failed) {
                 break;
             }
             size_t curr_num       = total_tensors_processed + current_idx;
             float elapsed_seconds = (ggml_time_ms() - t_start) / 1000.0f;
-            if (log_progress && total_tensors_to_process > 0) {
-                pretty_bytes_progress(static_cast<int>(curr_num),
-                                      static_cast<int>(total_tensors_to_process),
-                                      bytes_processed.load(),
-                                      elapsed_seconds);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
+            pretty_bytes_progress(static_cast<int>(curr_num),
+                                  static_cast<int>(total_tensors_to_process),
+                                  bytes_processed.load(),
+                                  elapsed_seconds);
+            std::unique_lock<std::mutex> lock(running_mutex);
+            workers_done.wait_for(lock, std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200),
+                                  [&]() { return running == 0; });
         }
 
         for (auto& w : workers) {
