@@ -1637,10 +1637,12 @@ jobs:
         # The other step's name-match against release assets is meaningless
         # here: either no release was written, or the tag belongs to a DIFFERENT
         # run's release. So the rule is simply that nothing will ever consume
-        # these -- a publish:false dispatch is a test, and a cancelled or failed
-        # run is not resumable past the missing legs -- and they are deleted.
-        # Except the full set of a release the platform gate refused (7 days).
-        if: ${{ needs.assemble.outputs.published != 'true' && inputs.keep_artifacts != true }}
+        # these -- a publish:false dispatch is a test -- and they are deleted.
+        # Except the full set of a release the platform gate refused (7 days), and
+        # a scheduled run where a build leg failed or never got a runner (assemble is
+        # then skipped): "Re-run failed jobs" needs its source artifact and the bundles
+        # that did build. Those expire after 7 days.
+        if: ${{ needs.assemble.outputs.published != 'true' && inputs.keep_artifacts != true && !(github.event_name == 'schedule' && needs.assemble.result == 'skipped') }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
