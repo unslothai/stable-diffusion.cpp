@@ -1,0 +1,70 @@
+
+LayerNorm as mean(x^2) - mean(x)^2: float32 rounding can put it below -eps when a row is constant or nearly so, and
+the inverse square root is then NaN for the whole row. Clamp it to 0. Rows with a normal variance keep their bits.
+The CPU and Metal kernels subtract the mean first and are not affected.
+
+diff --git a/src/ggml-cuda/norm.cu b/src/ggml-cuda/norm.cu
+index 7ed01b7..85fc4a4 100644
+--- a/src/ggml-cuda/norm.cu
++++ b/src/ggml-cuda/norm.cu
+@@ -32,7 +32,7 @@ static __global__ void norm_f32(
+             mean_var = block_reduce<block_reduce_method::SUM, block_size>(mean_var, s_sum2);
+ 
+             const float mean = mean_var.x / ncols;
+-            const float var = mean_var.y / ncols - mean * mean;
++            const float var = fmaxf(0.0f, mean_var.y / ncols - mean * mean);
+             const float inv_std = rsqrtf(var + eps);
+ 
+             for (int col = tid; col < ncols; col += block_size) {
+diff --git a/src/ggml-opencl/kernels/group_norm.cl b/src/ggml-opencl/kernels/group_norm.cl
+index 8e4fa0e..bfb16c0 100644
+--- a/src/ggml-opencl/kernels/group_norm.cl
++++ b/src/ggml-opencl/kernels/group_norm.cl
+@@ -112,7 +112,7 @@ kernel void kernel_group_norm_mul_add(
+     sum_sq = sub_group_reduce_add(sum_sq);
+ 
+     const float mean = sum / group_size;
+-    const float var = sum_sq / group_size - mean * mean;
++    const float var = fmax(sum_sq / group_size - mean * mean, 0.0f);
+     const float scale = rsqrt(var + eps);
+ 
+     for (int j = start + get_local_id(0); j < end; j += get_local_size(0)) {
+diff --git a/src/ggml-opencl/kernels/norm.cl b/src/ggml-opencl/kernels/norm.cl
+index a5ccac2..94de910 100644
+--- a/src/ggml-opencl/kernels/norm.cl
++++ b/src/ggml-opencl/kernels/norm.cl
+@@ -144,7 +144,7 @@ kernel void kernel_norm_mul_add(
+ 
+         const float inv_ne00 = 1.0f / (float)ne00;
+         const float mean = sum * inv_ne00;
+-        const float variance = mad(-mean, mean, sum_sq * inv_ne00);
++        const float variance = fmax(mad(-mean, mean, sum_sq * inv_ne00), 0.0f);
+ 
+         sums[0] = (float2)(mean, rsqrt(variance + eps));
+     }
+diff --git a/src/ggml-sycl/norm.cpp b/src/ggml-sycl/norm.cpp
+index 36576e9..41835c2 100644
+--- a/src/ggml-sycl/norm.cpp
++++ b/src/ggml-sycl/norm.cpp
+@@ -49,7 +49,7 @@ static void norm_f32(const float* x, float* dst, const int ncols,
+     }
+ 
+     const float mean = mean_var.x() / ncols;
+-    const float var = mean_var.y() / ncols - mean * mean;
++    const float var = sycl::fmax(0.f, mean_var.y() / ncols - mean * mean);
+     const float inv_std = sycl::rsqrt(var + eps);
+ 
+     for (int col = tid; col < ncols; col += block_size) {
+diff --git a/src/ggml-vulkan/vulkan-shaders/norm.comp b/src/ggml-vulkan/vulkan-shaders/norm.comp
+index 792012d..5f2474e 100644
+--- a/src/ggml-vulkan/vulkan-shaders/norm.comp
++++ b/src/ggml-vulkan/vulkan-shaders/norm.comp
+@@ -35,7 +35,7 @@ void main() {
+     }
+ 
+     const float mean = sum[0].x / p.ne00;
+-    const float var = sum[0].y / p.ne00 - mean * mean;
++    const float var = max(sum[0].y / p.ne00 - mean * mean, 0.0f);
+     const float inv_std = inversesqrt(var + p.param1);
+ 
+     [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
