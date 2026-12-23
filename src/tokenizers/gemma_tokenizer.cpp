@@ -33,7 +33,11 @@ void GemmaTokenizer::load_from_merges(const std::string& merges_utf8_str, const 
 
     std::vector<std::u32string> merges = split_utf32(merges_utf8_str);
     std::vector<std::pair<std::u32string, std::u32string>> merge_pairs;
-    for (const auto& merge : merges) {
+    for (auto& merge : merges) {
+        // The table keeps the escapes of the tokenizer.json it comes from: \" \\ \n \t.
+        if (merge.find(U'\\') != std::u32string::npos) {
+            merge = utf8_to_utf32(nlohmann::json::parse('"' + utf32_to_utf8(merge) + '"').get<std::string>());
+        }
         size_t space_pos = merge.find(' ');
         merge_pairs.emplace_back(merge.substr(0, space_pos), merge.substr(space_pos + 1));
     }
