@@ -100,7 +100,7 @@ void main() {
             }
             mean = sums[0].x / p.k;
             // Match NORM's contraction even when precise propagates from the quantized output.
-            const float variance = fma(-mean, mean, sums[0].y / p.k);
+            const float variance = max(fma(-mean, mean, sums[0].y / p.k), 0.0);
             inv_std              = inversesqrt(variance + p.eps);
         }
 #endif
