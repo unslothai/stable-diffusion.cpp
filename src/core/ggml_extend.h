@@ -307,13 +307,15 @@ ggml_tensor* ggml_ext_mul_mat_w4_convrot(GGMLRunnerContext* runner_ctx,
                                          int group_size);
 
 // Q/K: contiguous F32 [D, tokens, heads, batch], V: contiguous F16 in the same layout.
-// Output: F32 [D, query heads, query tokens, batch]. CUDA-only, unmasked inference.
+// Output: F32 [D, query heads, query tokens, batch]. Unmasked inference. The Vulkan kernels also read F32 or F16
+// views with contiguous rows and take v_scale, which multiplies V before an FP16 copy and divides the output.
 ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,
                                 ggml_tensor* q,
                                 ggml_tensor* k,
                                 ggml_tensor* v,
                                 float scale,
-                                ggml_sage_attn_mode mode);
+                                ggml_sage_attn_mode mode,
+                                float v_scale = 1.f);
 
 // Noncausal Sol-Attn: contiguous F32 Q/K/V [128, tokens, heads, batch], output [128, heads, tokens, batch].
 ggml_tensor* ggml_ext_sol_attn(GGMLRunnerContext* runner_ctx,

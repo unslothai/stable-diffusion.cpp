@@ -1,6 +1,6 @@
 # SageAttention
 
-`--sage-attn` enables native CUDA SageAttention in the diffusion model, including
+`--sage-attn` enables native CUDA or Vulkan SageAttention in the diffusion model, including
 the high-noise diffusion model when present. Python, PyTorch, and Triton are not
 required at build time or runtime.
 
@@ -20,6 +20,24 @@ overflow in its FP16 instruction accumulator. The public output remains FP32.
 These are the upstream **INT8** SageAttention2/2++ variants; the paper's INT4
 variant and Hopper-specific WGMMA kernel are not implemented here.
 
+## Vulkan
+
+A Vulkan build with the bundled patched GGML has its own kernels (ported from upstream #2698 and #2701). The
+driver must offer 32 lane subgroups, signed INT8 cooperative matrices with INT32 accumulation (16x16x16 or
+16x16x32) and FP16 matrices with FP32 accumulation (16x16x16). The matrix element layout is checked on the
+device when the diffusion model loads with `--sage-attn`; without that option nothing is registered or probed.
+
+| Device offers | Implementation |
+| --- | --- |
+| FP8 E4M3 matrices with FP16 accumulation | SageAttention2++: INT8 Q/K per token, FP8 PV |
+| FP8 E4M3 matrices with FP32 accumulation (RDNA4) | SageAttention2: INT8 Q/K per token, FP8 PV |
+| neither | SageAttention1: INT8 Q/K per token, FP16 PV |
+
+All of them subtract the mean of K, and pad head dimensions to a multiple of 32. On RDNA4 the MiniMax-H3 QKV
+projection is read in place from up to 6 pieces (one per segment, more when it does not fit in one buffer), so
+Q, K and V are not copied together first. `SD_VK_SAGE_SPLIT=0` turns that off. `SD_VK_SAGE_MODE=sage1`, `sage2`,
+`sage2++` or `int8` (INT8 PV as well) forces a kernel for a comparison.
+
 ## Build
 
 Use the bundled patched GGML, CUDA Toolkit 12.0 or newer, and an NVIDIA GPU with
@@ -30,8 +48,11 @@ cmake -S . -B build -DSD_CUDA=ON -DSD_USE_UPSTREAM_GGML=OFF
 cmake --build build --config Release
 ```
 
+For Vulkan use `-DSD_VULKAN=ON` and a `glslc` with `GL_KHR_cooperative_matrix`, plus `GL_EXT_float_e4m3` for the
+FP8 kernels.
+
 No separate SageAttention build option is needed. Upstream GGML builds do not
-support it. A system GGML must include the matching patched API and CUDA
+support it. A system GGML must include the matching patched API and GPU
 backend. Enabling `--sage-attn` with an unavailable build or diffusion device
 reports an error. Building with CUDA 12.4 selects SageAttention2 on an RTX 4090;
 rebuild with CUDA 12.8 or newer to use SageAttention2++.
@@ -49,7 +70,7 @@ from the build directory:
 SageAttention currently handles unmasked attention with head dimensions from
 1 through 128, including grouped-query attention, different query/key lengths,
 and multiple batches. Dimensions below 64 are zero-padded to 64; dimensions
-between 65 and 127 are zero-padded to 128. The original softmax scale is preserved,
+between 65 and 127 are zero-padded to 128 (CUDA). The original softmax scale is preserved,
 and the output is cropped back to the original dimension. Other attention
 operations fall back to FlashAttention when supported, then ordinary attention.
 SageAttention takes precedence over FlashAttention in diffusion. Existing attention scaling overrides remain effective.

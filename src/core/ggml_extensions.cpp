@@ -418,15 +418,16 @@ static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* a
         return false;
     SDSageAttentionParams params;
     std::memcpy(&params, attributes, sizeof(params));
-    if (!std::isfinite(params.scale) || params.scale <= 0.f || params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_2_PLUS_PLUS)
+    if (!std::isfinite(params.scale) || params.scale <= 0.f || params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_1 ||
+        !std::isfinite(params.v_scale) || params.v_scale <= 0.f)
         return false;
     for (int i = 0; i < count; ++i) {
         const auto* t = inputs[i];
-        if (!t || !ggml_is_contiguous(t) || t->type != (i == 2 ? GGML_TYPE_F16 : GGML_TYPE_F32))
+        if (!t || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) || t->nb[0] != ggml_type_size(t->type))
             return false;
         int64_t elements = 1;
         for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            if (t->ne[d] <= 0 || t->ne[d] > INT64_MAX / int64_t(sizeof(float)) / elements)
+            if (t->nb[d] % t->nb[0] != 0 || t->ne[d] <= 0 || t->ne[d] > INT64_MAX / int64_t(sizeof(float)) / elements)
                 return false;
             elements *= t->ne[d];
         }
@@ -449,7 +450,7 @@ ggml_ext_op_t sd_ggml_sage_attn_op() {
     return op;
 }
 
-bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* params) {
+bool sd_ggml_sage_attn_describe_views(const ggml_tensor* node, SDSageAttentionParams* params) {
     if (!node || ggml_ext_op_get(node) != sd_ggml_sage_attn_op() || node->src[3] || !ggml_is_contiguous(node))
         return false;
     ggml_ext_tensor_desc output;
@@ -457,6 +458,16 @@ bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* 
     if (!sage_attn_infer(node->src, 3, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
         return false;
     std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* params) {
+    if (!sd_ggml_sage_attn_describe_views(node, params) || params->mode > GGML_SAGE_ATTN_2_PLUS_PLUS || params->v_scale != 1.f)
+        return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!ggml_is_contiguous(node->src[i]) || node->src[i]->type != (i == 2 ? GGML_TYPE_F16 : GGML_TYPE_F32))
+            return false;
+    }
     return true;
 }
 
@@ -583,4 +594,13 @@ void sd_ggml_register_extensions(ggml_backend_t backend) {
 
 #else
 void sd_ggml_register_extensions(ggml_backend_t) {}
+#endif
+
+#ifndef SD_VULKAN_SAGE
+bool sd_ggml_register_vulkan_sage(ggml_backend_t) {
+    return false;
+}
+bool sd_ggml_vulkan_sage_reads_chunks(ggml_backend_t) {
+    return false;
+}
 #endif

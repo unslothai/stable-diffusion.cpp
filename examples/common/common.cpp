@@ -643,7 +643,7 @@ ArgOptions SDContextParams::get_options() {
          true, &vae_on_cpu},
         {"",
          "--sage-attn",
-         "use native CUDA SageAttention in the diffusion model, with flash/default attention fallback",
+         "use native CUDA or Vulkan SageAttention in the diffusion model, with flash/default attention fallback",
          true, &sage_attn},
         {"",
          "--taesd-preview-only",

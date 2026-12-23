@@ -858,6 +858,11 @@ bool StableDiffusionGGML::set_sage_attention_enabled(bool enabled) {
     }
     if (enabled) {
 #ifndef SD_USE_UPSTREAM_GGML
+        for (auto backend : backend_manager.runtime_backends(SDBackendModule::DIFFUSION)) {
+            if (sd_backend_is(backend, "Vulkan")) {
+                sd_ggml_register_vulkan_sage(backend);
+            }
+        }
         auto* ctx = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
         if (ctx == nullptr) {
             return false;
@@ -871,7 +876,7 @@ bool StableDiffusionGGML::set_sage_attention_enabled(bool enabled) {
         bool supported     = true;
         for (auto backend : backend_manager.runtime_backends(SDBackendModule::DIFFUSION)) {
             if (!ggml_backend_supports_op(backend, op)) {
-                LOG_ERROR("SageAttention is unavailable on %s; it requires patched GGML, CUDA Toolkit 12.0 or newer, and SM80 or newer kernels",
+                LOG_ERROR("SageAttention is unavailable on %s; it requires patched GGML, CUDA Toolkit 12.0 or newer, and SM80 or newer kernels, or on Vulkan 16x16 INT8 and FP16 cooperative matrices with 32 lane subgroups",
                           ggml_backend_name(backend));
                 supported = false;
             }
@@ -881,7 +886,7 @@ bool StableDiffusionGGML::set_sage_attention_enabled(bool enabled) {
             return false;
         }
 #else
-        LOG_ERROR("SageAttention requires -DSD_USE_UPSTREAM_GGML=OFF and a CUDA backend");
+        LOG_ERROR("SageAttention requires -DSD_USE_UPSTREAM_GGML=OFF and a CUDA or Vulkan backend");
         return false;
 #endif
     }

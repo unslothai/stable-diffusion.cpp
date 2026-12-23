@@ -94,16 +94,31 @@ enum ggml_sage_attn_mode {
     GGML_SAGE_ATTN_AUTO = 0,
     GGML_SAGE_ATTN_2,
     GGML_SAGE_ATTN_2_PLUS_PLUS,
+    GGML_SAGE_ATTN_INT8,
+    GGML_SAGE_ATTN_1,
 };
 
 struct SDSageAttentionParams {
     float scale;
     ggml_sage_attn_mode mode;
+    // Vulkan only: multiplies V before an FP16 copy and divides the output again.
+    float v_scale;
 };
 
 ggml_ext_op_t sd_ggml_sage_attn_op();
 
+// Contiguous F32 Q/K and F16 V, as the CUDA kernels read them.
 bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* params);
+
+// Also F32 or F16 views with contiguous rows and arbitrary higher strides, read by the Vulkan kernels.
+bool sd_ggml_sage_attn_describe_views(const ggml_tensor* node, SDSageAttentionParams* params);
+
+// Registers the Vulkan SageAttention kernels on first use, false when the device has no matching cooperative
+// matrices. Called only when SageAttention is requested: it submits a small layout probe.
+bool sd_ggml_register_vulkan_sage(ggml_backend_t backend);
+
+// Whether those kernels read a chunked QKV projection without joining it first.
+bool sd_ggml_vulkan_sage_reads_chunks(ggml_backend_t backend);
 
 struct SDSolAttentionParams {
     float scale;
