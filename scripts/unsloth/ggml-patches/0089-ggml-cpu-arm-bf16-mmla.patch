@@ -1,0 +1,402 @@
+diff --git a/src/ggml-cpu/CMakeLists.txt b/src/ggml-cpu/CMakeLists.txt
+index 44d580f..62f185c 100644
+--- a/src/ggml-cpu/CMakeLists.txt
++++ b/src/ggml-cpu/CMakeLists.txt
+@@ -48,6 +48,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/iqk/iqk_gemm.cpp
+         ggml-cpu/legacy-q8.cpp
+         ggml-cpu/legacy-q8.h
++        ggml-cpu/bf16-mmla.cpp
++        ggml-cpu/bf16-mmla.h
+         ggml-cpu/q80-r16.cpp
+         ggml-cpu/q80-r16.h
+         ggml-cpu/iqk/iqk_gemm.h
+diff --git a/src/ggml-cpu/bf16-mmla.cpp b/src/ggml-cpu/bf16-mmla.cpp
+new file mode 100644
+index 0000000..aae87d4
+--- /dev/null
++++ b/src/ggml-cpu/bf16-mmla.cpp
+@@ -0,0 +1,289 @@
++// BF16 x F32 GEMM with BFMMLA (see bf16-mmla.h).
++//
++// Layout: 8 weight rows and 8 activation rows per tile, 4 values of k per instruction. A panel holds, for each group of
++// 4 k, the 8 rows as 4 registers of 2 rows x 4 values. Activations are packed once per mul_mat into work (shared),
++// weights 8 rows x k_kc at a time into a stack buffer, so the mapped weight file is read once per activation block.
++
++#include "bf16-mmla.h"
++
++#include "ggml-cpu-impl.h"
++#include "ggml-impl.h"
++
++#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_NEON) && !(defined(_MSC_VER) && !defined(__clang__))
++#if !defined(__clang__) || __clang_major__ >= 16 || (defined(__apple_build_version__) && __clang_major__ >= 15)
++#define GGML_BF16_MMLA_IMPL 1
++#endif
++#endif
++
++static std::atomic<int64_t> g_bf16_mmla_count{0};
++
++#ifdef GGML_BF16_MMLA_IMPL
++
++#include <arm_neon.h>
++
++#if defined(__linux__)
++#include <sys/auxv.h>
++#elif defined(__APPLE__)
++#include <sys/sysctl.h>
++#elif defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++// The build variants stay as they are: only these functions may hold BF16 instructions, and they run after the check.
++#if defined(__clang__)
++#define BF16_FN __attribute__((target("bf16")))
++#else
++#define BF16_FN __attribute__((target("+bf16")))
++#endif
++
++namespace {
++
++constexpr int64_t k_mr = 8;     // weight rows per tile
++constexpr int64_t k_nr = 8;     // activation rows per tile
++constexpr int64_t k_kc = 512;   // values of k per block (a weight panel of 8 KiB)
++constexpr int64_t k_nc = 512;   // activation rows per block (0.5 to 1 MiB of packed activations)
++
++bool cpu_has_bf16() {
++#if defined(__linux__)
++    return (getauxval(AT_HWCAP2) >> 14) & 1;  // HWCAP2_BF16
++#elif defined(__APPLE__)
++    int    v = 0;
++    size_t n = sizeof(v);
++    return sysctlbyname("hw.optional.arm.FEAT_BF16", &v, &n, nullptr, 0) == 0 && v != 0;
++#elif defined(_WIN32)
++    return IsProcessorFeaturePresent(68) != 0;  // PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE; false on a Windows without it
++#else
++    return false;
++#endif
++}
++
++int mode() {
++    static const int m = [] {
++        if (!cpu_has_bf16()) {
++            return 0;
++        }
++        const char * e = getenv("GGML_CPU_ARM_BF16_MMLA");
++        if (e != nullptr && e[0] >= '0' && e[0] <= '2') {
++            return e[0] - '0';
++        }
++#if defined(__APPLE__)
++        return 0;
++#else
++        return 2;
++#endif
++    }();
++    return m;
++}
++
++inline int64_t pad(int64_t n, int64_t to) {
++    return (n + to - 1)/to*to;
++}
++
++// 8 weight rows (fewer: zero rows) x kc values from k0 on; the last group of 4 is padded with zeros
++BF16_FN void pack_weights(const ggml_bf16_t * a, size_t stride, int64_t rows, int64_t kc, uint16_t * out) {
++    const int64_t k4 = kc & ~(int64_t) 3;
++    for (int64_t r = 0; r < k_mr; ++r) {
++        uint16_t * o = out + (r/2)*8 + (r & 1)*4;
++        if (r >= rows) {
++            for (int64_t k = 0; k < kc; k += 4, o += 32) {
++                vst1_u16(o, vdup_n_u16(0));
++            }
++            continue;
++        }
++        const uint16_t * s = (const uint16_t *) (a + r*stride);
++        for (int64_t k = 0; k < k4; k += 4, o += 32) {
++            vst1_u16(o, vld1_u16(s + k));
++        }
++        if (k4 < kc) {
++            uint16_t tail[4] = { 0, 0, 0, 0 };
++            memcpy(tail, s + k4, (kc - k4)*sizeof(uint16_t));
++            vst1_u16(o, vld1_u16(tail));
++        }
++    }
++}
++
++// x -> hi = BF16(x), and with lo != nullptr lo = BF16(x - hi)
++BF16_FN inline void split4(float32x4_t x, uint16_t * hi, uint16_t * lo) {
++    const uint16x4_t h = vreinterpret_u16_bf16(vcvt_bf16_f32(x));
++    vst1_u16(hi, h);
++    if (lo != nullptr) {
++        const float32x4_t hf     = vreinterpretq_f32_u32(vshll_n_u16(h, 16));
++        const uint32x4_t  finite = vcaltq_f32(hf, vdupq_n_f32(INFINITY));  // inf - inf would turn an inf into a NaN
++        const float32x4_t rest   = vreinterpretq_f32_u32(vandq_u32(finite, vreinterpretq_u32_f32(vsubq_f32(x, hf))));
++        vst1_u16(lo, vreinterpret_u16_bf16(vcvt_bf16_f32(rest)));
++    }
++}
++
++BF16_FN void pack_activations(const float * b, size_t stride, int64_t rows, int64_t kc, uint16_t * hi, uint16_t * lo) {
++    const int64_t k4 = kc & ~(int64_t) 3;
++    for (int64_t r = 0; r < k_nr; ++r) {
++        const int64_t off = (r/2)*8 + (r & 1)*4;
++        for (int64_t k = 0; k < kc; k += 4) {
++            float32x4_t x = vdupq_n_f32(0.0f);
++            if (r < rows) {
++                if (k < k4) {
++                    x = vld1q_f32(b + r*stride + k);
++                } else {
++                    float tail[4] = { 0, 0, 0, 0 };
++                    memcpy(tail, b + r*stride + k, (kc - k4)*sizeof(float));
++                    x = vld1q_f32(tail);
++                }
++            }
++            split4(x, hi + k*8 + off, lo ? lo + k*8 + off : nullptr);
++        }
++    }
++}
++
++// out[iy][ix] = sum over k of the 8 weight rows times the 8 activation rows (hi, then lo if there is one)
++BF16_FN void kernel_8x8(const uint16_t * a, const uint16_t * hi, const uint16_t * lo, int64_t kc, float * out) {
++    float32x4_t c[4][4];
++    for (int i = 0; i < 4; ++i) {
++        for (int j = 0; j < 4; ++j) {
++            c[i][j] = vdupq_n_f32(0.0f);
++        }
++    }
++    float32x4_t c00 = c[0][0], c01 = c[0][1], c02 = c[0][2], c03 = c[0][3];
++    float32x4_t c10 = c[1][0], c11 = c[1][1], c12 = c[1][2], c13 = c[1][3];
++    float32x4_t c20 = c[2][0], c21 = c[2][1], c22 = c[2][2], c23 = c[2][3];
++    float32x4_t c30 = c[3][0], c31 = c[3][1], c32 = c[3][2], c33 = c[3][3];
++    for (const uint16_t * b = hi; b != nullptr; b = b == hi ? lo : nullptr) {
++        for (int64_t k = 0; k < kc; k += 4) {
++            const uint16_t *   pa = a + k*8;
++            const uint16_t *   pb = b + k*8;
++            const bfloat16x8_t a0 = vreinterpretq_bf16_u16(vld1q_u16(pa));
++            const bfloat16x8_t a1 = vreinterpretq_bf16_u16(vld1q_u16(pa + 8));
++            const bfloat16x8_t a2 = vreinterpretq_bf16_u16(vld1q_u16(pa + 16));
++            const bfloat16x8_t a3 = vreinterpretq_bf16_u16(vld1q_u16(pa + 24));
++            const bfloat16x8_t b0 = vreinterpretq_bf16_u16(vld1q_u16(pb));
++            const bfloat16x8_t b1 = vreinterpretq_bf16_u16(vld1q_u16(pb + 8));
++            const bfloat16x8_t b2 = vreinterpretq_bf16_u16(vld1q_u16(pb + 16));
++            const bfloat16x8_t b3 = vreinterpretq_bf16_u16(vld1q_u16(pb + 24));
++            c00 = vbfmmlaq_f32(c00, a0, b0); c01 = vbfmmlaq_f32(c01, a0, b1); c02 = vbfmmlaq_f32(c02, a0, b2); c03 = vbfmmlaq_f32(c03, a0, b3);
++            c10 = vbfmmlaq_f32(c10, a1, b0); c11 = vbfmmlaq_f32(c11, a1, b1); c12 = vbfmmlaq_f32(c12, a1, b2); c13 = vbfmmlaq_f32(c13, a1, b3);
++            c20 = vbfmmlaq_f32(c20, a2, b0); c21 = vbfmmlaq_f32(c21, a2, b1); c22 = vbfmmlaq_f32(c22, a2, b2); c23 = vbfmmlaq_f32(c23, a2, b3);
++            c30 = vbfmmlaq_f32(c30, a3, b0); c31 = vbfmmlaq_f32(c31, a3, b1); c32 = vbfmmlaq_f32(c32, a3, b2); c33 = vbfmmlaq_f32(c33, a3, b3);
++        }
++    }
++    // each register is { a0*b0, a0*b1, a1*b0, a1*b1 }
++#define GGML_BF16_ROWS(j, c0, c1, c2, c3)            \
++    vst1q_f32(out + (2*(j))*8,         vuzp1q_f32(c0, c1)); \
++    vst1q_f32(out + (2*(j))*8 + 4,     vuzp1q_f32(c2, c3)); \
++    vst1q_f32(out + (2*(j) + 1)*8,     vuzp2q_f32(c0, c1)); \
++    vst1q_f32(out + (2*(j) + 1)*8 + 4, vuzp2q_f32(c2, c3));
++    GGML_BF16_ROWS(0, c00, c10, c20, c30)
++    GGML_BF16_ROWS(1, c01, c11, c21, c31)
++    GGML_BF16_ROWS(2, c02, c12, c22, c32)
++    GGML_BF16_ROWS(3, c03, c13, c23, c33)
++#undef GGML_BF16_ROWS
++}
++
++// Packed activations: k blocks of k_kc, in each block the panels of 8 rows, in each panel hi, then lo in mode 2
++inline size_t panel_offset(int64_t k0, int64_t kc4, int64_t npanel, int64_t p, int parts) {
++    return (size_t) (k0*k_nr*npanel + p*kc4*k_nr)*parts;
++}
++
++}  // namespace
++
++#endif  // GGML_BF16_MMLA_IMPL
++
++extern "C" {
++
++bool ggml_cpu_bf16_mmla_applies(int64_t ne00, int64_t ne01, int64_t nrows1) {
++#ifdef GGML_BF16_MMLA_IMPL
++    return ne00 >= 32 && ne01 >= k_mr && nrows1 >= 4 && mode() != 0;
++#else
++    (void) ne00; (void) ne01; (void) nrows1;
++    return false;
++#endif
++}
++
++size_t ggml_cpu_bf16_mmla_wsize(int64_t ne00, int64_t nrows1) {
++#ifdef GGML_BF16_MMLA_IMPL
++    return 64 + (size_t) (pad(ne00, 4)*pad(nrows1, k_nr))*sizeof(uint16_t)*mode();
++#else
++    (void) ne00; (void) nrows1;
++    return 0;
++#endif
++}
++
++void ggml_cpu_bf16_mmla_prepare(int64_t ne00, int64_t nrows1, const float * B, size_t stride_B, void * work, int ith, int nth) {
++#ifdef GGML_BF16_MMLA_IMPL
++    const int     parts  = mode();
++    const int64_t npanel = pad(nrows1, k_nr)/k_nr;
++    uint16_t *    w      = (uint16_t *) GGML_PAD((uintptr_t) work, 64);
++    for (int64_t p = npanel*ith/nth; p < npanel*(ith + 1)/nth; ++p) {
++        const int64_t rows = nrows1 - p*k_nr < k_nr ? nrows1 - p*k_nr : k_nr;
++        for (int64_t k0 = 0; k0 < ne00; k0 += k_kc) {
++            const int64_t kc  = ne00 - k0 < k_kc ? ne00 - k0 : k_kc;
++            const int64_t kc4 = pad(kc, 4);
++            uint16_t *    hi  = w + panel_offset(k0, kc4, npanel, p, parts);
++            pack_activations(B + p*k_nr*stride_B + k0, stride_B, rows, kc, hi, parts == 2 ? hi + kc4*k_nr : nullptr);
++        }
++    }
++#else
++    (void) ne00; (void) nrows1; (void) B; (void) stride_B; (void) work; (void) ith; (void) nth;
++#endif
++}
++
++void ggml_cpu_bf16_mmla_compute(const struct ggml_compute_params * params, int64_t ne00, int64_t ne01, int64_t nrows1,
++                                const void * A, size_t stride_A, const void * work, float * C, size_t stride_C) {
++#ifdef GGML_BF16_MMLA_IMPL
++    if (params->ith == 0) {
++        g_bf16_mmla_count.fetch_add(1, std::memory_order_relaxed);
++    }
++    const int          parts  = mode();
++    const int64_t      npanel = pad(nrows1, k_nr)/k_nr;
++    const uint16_t *   w      = (const uint16_t *) GGML_PAD((uintptr_t) work, 64);
++    alignas(64) uint16_t wa[k_mr*k_kc];
++    alignas(64) float    t[k_nr*k_mr];
++
++    int64_t step = 64;  // weight rows per chunk
++    while (step > k_mr && (ne01 + step - 1)/step < 4*(int64_t) params->nth) {
++        step /= 2;
++    }
++    const int64_t nchunk = (ne01 + step - 1)/step;
++    for (int64_t c = params->ith; c < nchunk; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++        const int64_t i_end = (c + 1)*step < ne01 ? (c + 1)*step : ne01;
++        for (int64_t p0 = 0; p0 < npanel; p0 += k_nc/k_nr) {
++            const int64_t p1 = p0 + k_nc/k_nr < npanel ? p0 + k_nc/k_nr : npanel;
++            for (int64_t k0 = 0; k0 < ne00; k0 += k_kc) {
++                const int64_t kc  = ne00 - k0 < k_kc ? ne00 - k0 : k_kc;
++                const int64_t kc4 = pad(kc, 4);
++                for (int64_t i = c*step; i < i_end; i += k_mr) {
++                    const int64_t mr = i_end - i < k_mr ? i_end - i : k_mr;
++                    pack_weights((const ggml_bf16_t *) A + i*stride_A + k0, stride_A, mr, kc, wa);
++                    for (int64_t p = p0; p < p1; ++p) {
++                        const int64_t    nr = nrows1 - p*k_nr < k_nr ? nrows1 - p*k_nr : k_nr;
++                        const uint16_t * hi = w + panel_offset(k0, kc4, npanel, p, parts);
++                        kernel_8x8(wa, hi, parts == 2 ? hi + kc4*k_nr : nullptr, kc4, t);
++                        for (int64_t j = 0; j < nr; ++j) {
++                            float * d = C + (p*k_nr + j)*stride_C + i;
++                            for (int64_t r = 0; r < mr; ++r) {
++                                d[r] = k0 == 0 ? t[j*k_mr + r] : d[r] + t[j*k_mr + r];
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    (void) params; (void) ne00; (void) ne01; (void) nrows1; (void) A; (void) stride_A; (void) work; (void) C; (void) stride_C;
++    GGML_ABORT("ggml_cpu_bf16_mmla_compute: not built for this CPU");
++#endif
++}
++
++int64_t ggml_cpu_bf16_mmla_count(void) {
++    return g_bf16_mmla_count.load(std::memory_order_relaxed);
++}
++
++}  // extern "C"
+diff --git a/src/ggml-cpu/bf16-mmla.h b/src/ggml-cpu/bf16-mmla.h
+new file mode 100644
+index 0000000..99be04a
+--- /dev/null
++++ b/src/ggml-cpu/bf16-mmla.h
+@@ -0,0 +1,40 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct ggml_compute_params;
++
++// BF16 weights times F32 activations on aarch64 CPUs with BFMMLA (Armv8.6, or FEAT_BF16 on older ones: Neoverse N2 /
++// V1 / V2, Cortex-X2 / A710 and later, Snapdragon X, Cobalt 100). This is the BF16 text encoder of FLUX.2 klein.
++// One BFMMLA does 16 multiply-adds, an F32 FMLA 4. It takes BF16 on both sides, so the F32 activations are either
++//   split into two BF16 parts, x = hi + lo (about 16 significant bits), two BFMMLA passes: mode 2, the default, or
++//   rounded to BF16, as ggml_vec_dot_bf16 does on every CPU, one pass: mode 1.
++// GGML_CPU_ARM_BF16_MMLA=0 / 1 / 2 picks the mode; 0 is the tinyBLAS kernel (weights widened to F32) used before.
++// The CPU is asked at run time, so no build variant changes. macOS keeps mode 0 unless the variable is set.
++
++// true when the path takes a mul_mat with these shapes (same answer on every thread)
++bool ggml_cpu_bf16_mmla_applies(int64_t ne00, int64_t ne01, int64_t nrows1);
++
++// wdata bytes for the packed activations of nrows1 rows
++size_t ggml_cpu_bf16_mmla_wsize(int64_t ne00, int64_t nrows1);
++
++// every thread, then a barrier: pack the F32 activation rows B (stride_B floats) into work
++void ggml_cpu_bf16_mmla_prepare(int64_t ne00, int64_t nrows1, const float * B, size_t stride_B, void * work, int ith, int nth);
++
++// C[iy*stride_C + ix] = dot(A row ix, B row iy). The weight rows are handed out through the threadpool's chunk counter,
++// which the caller sets to nth before the barrier.
++void ggml_cpu_bf16_mmla_compute(const struct ggml_compute_params * params, int64_t ne00, int64_t ne01, int64_t nrows1,
++                                const void * A, size_t stride_A, const void * work, float * C, size_t stride_C);
++
++// test hook: number of mul_mat calls this path computed
++int64_t ggml_cpu_bf16_mmla_count(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 1487f3b..5df4a79 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -17,6 +17,7 @@
+ #include "tiled/tiled.h"
+ #include "iqk/iqk_gemm.h"
+ #include "legacy-q8.h"
++#include "bf16-mmla.h"
+ #include "q80-r16.h"
+ 
+ #if defined(_MSC_VER) || defined(__MINGW32__)
+@@ -1631,6 +1632,21 @@ void ggml_compute_forward_mul_mat(
+     // nb01 >= nb00 - src0 is not transposed
+     //   compute by src0 rows
+ 
++    // BF16 weights on aarch64 CPUs with BFMMLA (bf16-mmla.h), ahead of tinyBLAS
++    if (!params->use_ref && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        ne02 == 1 && ne03 == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++        ggml_cpu_bf16_mmla_applies(ne00, ne01, ne11*ne12*ne13)) {
++        const int64_t n = ne11*ne12*ne13;
++        ggml_cpu_bf16_mmla_prepare(ne00, n, (const float *) src1->data, nb11/sizeof(float), params->wdata, ith, nth);
++        if (ith == 0) {
++            ggml_threadpool_chunk_set(params->threadpool, nth);
++        }
++        ggml_barrier(params->threadpool);
++        ggml_cpu_bf16_mmla_compute(params, ne00, ne01, n, src0->data, nb01/sizeof(ggml_bf16_t), params->wdata,
++                                   (float *) dst->data, nb1/sizeof(float));
++        return;
++    }
++
+     // TODO: extract to "extra_op"
+ #if GGML_USE_LLAMAFILE
+     // broadcast factors
+@@ -3300,6 +3316,13 @@ struct ggml_cplan ggml_graph_plan(
+                         if (node->src[1]->type != vec_dot_type) {
+                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
+                         }
++                        // packed activations of the aarch64 BF16 path (see bf16-mmla.h), at the start of wdata
++                        if (node->src[0]->type == GGML_TYPE_BF16 && node->src[1]->type == GGML_TYPE_F32) {
++                            const int64_t n = ggml_nrows(node->src[1]);
++                            if (ggml_cpu_bf16_mmla_applies(node->src[0]->ne[0], node->src[0]->ne[1], n)) {
++                                cur = MAX(cur, ggml_cpu_bf16_mmla_wsize(node->src[0]->ne[0], n));
++                            }
++                        }
+                         // Workspace for tiled (see tiled.h)
+                         cur = GGML_PAD(cur, 64);
+                         cur += ggml_tiled_wdata_size(n_tasks, node);

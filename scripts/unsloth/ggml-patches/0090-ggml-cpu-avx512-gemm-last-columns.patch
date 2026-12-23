@@ -1,0 +1,120 @@
+diff --git a/src/ggml-cpu/simd-gemm.h b/src/ggml-cpu/simd-gemm.h
+index 0d0c40c..3893763 100644
+--- a/src/ggml-cpu/simd-gemm.h
++++ b/src/ggml-cpu/simd-gemm.h
+@@ -50,8 +50,15 @@
+     #define GEMM_RM_MAX 2
+ #endif
+ 
++// GCC 11 leaves some of these kernels as separate functions and then keeps their sums on the stack (up to 1.9x slower).
++#if defined(__AVX512F__) && defined(__GNUC__)
++#define GGML_GEMM_INLINE inline __attribute__((always_inline))
++#else
++#define GGML_GEMM_INLINE inline
++#endif
++
+ template <int RM, int RN>
+-static inline void simd_gemm_ukernel(
++static GGML_GEMM_INLINE void simd_gemm_ukernel(
+     float       * GGML_RESTRICT C,
+     const float * GGML_RESTRICT A,
+     const float * GGML_RESTRICT B,
+@@ -87,7 +94,7 @@ static inline void simd_gemm_ukernel(
+ }
+ 
+ template <int RM>
+-static inline void simd_gemm_ukernel_tail(
++static GGML_GEMM_INLINE void simd_gemm_ukernel_tail(
+     float       * GGML_RESTRICT C,
+     const float * GGML_RESTRICT A,
+     const float * GGML_RESTRICT B,
+@@ -136,9 +143,52 @@ static inline void simd_gemm_ukernel_tail(
+ #endif
+ }
+ 
++#if defined(__AVX512F__)
++// The last cols columns (17 to GEMM_RN * 16 - 1) in one pass, the last vector masked: one vector per pass leaves only
++// RM FMA chains in flight and loads every A element again for each pass (40 columns are the head size of SD1.5).
++// Each C element is the same FMA chain as before.
++template <int RM, int RN>
++static GGML_GEMM_INLINE void simd_gemm_ukernel_last(
++    float       * GGML_RESTRICT C,
++    const float * GGML_RESTRICT A,
++    const float * GGML_RESTRICT B,
++    int K, int N, int cols)
++{
++    const __mmask16 mask = (__mmask16) (0xffffu >> (RN * 16 - cols));
++
++    __m512 acc[RM][RN];
++    for (int64_t i = 0; i < RM; i++) {
++        for (int r = 0; r < RN; r++) {
++            acc[i][r] = r + 1 < RN ? _mm512_loadu_ps(C + i * N + r * 16) : _mm512_maskz_loadu_ps(mask, C + i * N + r * 16);
++        }
++    }
++    for (int64_t kk = 0; kk < K; kk++) {
++        __m512 Bv[RN];
++        for (int r = 0; r < RN; r++) {
++            Bv[r] = r + 1 < RN ? _mm512_loadu_ps(B + kk * N + r * 16) : _mm512_maskz_loadu_ps(mask, B + kk * N + r * 16);
++        }
++        for (int64_t i = 0; i < RM; i++) {
++            const __m512 p = _mm512_set1_ps(A[i * K + kk]);
++            for (int r = 0; r < RN; r++) {
++                acc[i][r] = _mm512_fmadd_ps(Bv[r], p, acc[i][r]);
++            }
++        }
++    }
++    for (int64_t i = 0; i < RM; i++) {
++        for (int r = 0; r < RN; r++) {
++            if (r + 1 < RN) {
++                _mm512_storeu_ps(C + i * N + r * 16, acc[i][r]);
++            } else {
++                _mm512_mask_storeu_ps(C + i * N + r * 16, mask, acc[i][r]);
++            }
++        }
++    }
++}
++#endif
++
+ // C[RM x N] += A[RM x K] * B[K x N], for RM rows at once
+ template <int RM>
+-static inline void simd_gemm_rows(
++static GGML_GEMM_INLINE void simd_gemm_rows(
+     float       * GGML_RESTRICT C,
+     const float * GGML_RESTRICT A,
+     const float * GGML_RESTRICT B,
+@@ -150,6 +200,17 @@ static inline void simd_gemm_rows(
+     for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
+         simd_gemm_ukernel<RM, GEMM_RN>(C + jj, A, B + jj, K, N);
+     }
++#if defined(__AVX512F__)
++    if (N - jj > KN) {
++        switch ((N - jj + KN - 1) / KN) {
++            case 2: simd_gemm_ukernel_last<RM, 2>(C + jj, A, B + jj, K, N, N - jj); break;
++            case 3: simd_gemm_ukernel_last<RM, 3>(C + jj, A, B + jj, K, N, N - jj); break;
++            case 4: simd_gemm_ukernel_last<RM, 4>(C + jj, A, B + jj, K, N, N - jj); break;
++            default: break;
++        }
++        jj = N;
++    }
++#endif
+     for (; jj + KN <= N; jj += KN) {
+         simd_gemm_ukernel<RM, 1>(C + jj, A, B + jj, K, N);
+     }
+@@ -173,6 +234,17 @@ static void simd_gemm(
+         for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
+             simd_gemm_ukernel<GEMM_RM, GEMM_RN>(C + jj, A, B + jj, K, N);
+         }
++#if defined(__AVX512F__)
++        if (N - jj > KN) {
++            switch ((N - jj + KN - 1) / KN) {
++                case 2: simd_gemm_ukernel_last<GEMM_RM, 2>(C + jj, A, B + jj, K, N, N - jj); break;
++                case 3: simd_gemm_ukernel_last<GEMM_RM, 3>(C + jj, A, B + jj, K, N, N - jj); break;
++                case 4: simd_gemm_ukernel_last<GEMM_RM, 4>(C + jj, A, B + jj, K, N, N - jj); break;
++                default: break;
++            }
++            jj = N;
++        }
++#endif
+         for (; jj + KN <= N; jj += KN) {
+             simd_gemm_ukernel<GEMM_RM, 1>(C + jj, A, B + jj, K, N);
+         }
