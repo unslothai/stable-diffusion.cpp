@@ -1,19 +1,43 @@
 diff --git a/src/ggml-cpu/simd-gemm.h b/src/ggml-cpu/simd-gemm.h
-index 0d0c40c..ecf1c6d 100644
+index 0d0c40c..3893763 100644
 --- a/src/ggml-cpu/simd-gemm.h
 +++ b/src/ggml-cpu/simd-gemm.h
-@@ -136,6 +136,51 @@ static inline void simd_gemm_ukernel_tail(
+@@ -50,8 +50,15 @@
+     #define GEMM_RM_MAX 2
+ #endif
+ 
++// GCC 11 leaves some of these kernels as separate functions and then keeps their sums on the stack (up to 1.9x slower).
++#if defined(__AVX512F__) && defined(__GNUC__)
++#define GGML_GEMM_INLINE inline __attribute__((always_inline))
++#else
++#define GGML_GEMM_INLINE inline
++#endif
++
+ template <int RM, int RN>
+-static inline void simd_gemm_ukernel(
++static GGML_GEMM_INLINE void simd_gemm_ukernel(
+     float       * GGML_RESTRICT C,
+     const float * GGML_RESTRICT A,
+     const float * GGML_RESTRICT B,
+@@ -87,7 +94,7 @@ static inline void simd_gemm_ukernel(
+ }
+ 
+ template <int RM>
+-static inline void simd_gemm_ukernel_tail(
++static GGML_GEMM_INLINE void simd_gemm_ukernel_tail(
+     float       * GGML_RESTRICT C,
+     const float * GGML_RESTRICT A,
+     const float * GGML_RESTRICT B,
+@@ -136,9 +143,52 @@ static inline void simd_gemm_ukernel_tail(
  #endif
  }
  
-+// cl.exe only: GCC 11 gains less here and, with one more branch, compiles the kernels above into slower code.
-+#if defined(__AVX512F__) && defined(_MSC_VER) && !defined(__clang__)
-+#define GGML_SIMD_GEMM_LAST_COLUMNS
++#if defined(__AVX512F__)
 +// The last cols columns (17 to GEMM_RN * 16 - 1) in one pass, the last vector masked: one vector per pass leaves only
 +// RM FMA chains in flight and loads every A element again for each pass (40 columns are the head size of SD1.5).
 +// Each C element is the same FMA chain as before.
 +template <int RM, int RN>
-+static inline void simd_gemm_ukernel_last(
++static GGML_GEMM_INLINE void simd_gemm_ukernel_last(
 +    float       * GGML_RESTRICT C,
 +    const float * GGML_RESTRICT A,
 +    const float * GGML_RESTRICT B,
@@ -53,12 +77,16 @@ index 0d0c40c..ecf1c6d 100644
 +
  // C[RM x N] += A[RM x K] * B[K x N], for RM rows at once
  template <int RM>
- static inline void simd_gemm_rows(
-@@ -150,6 +195,17 @@ static inline void simd_gemm_rows(
+-static inline void simd_gemm_rows(
++static GGML_GEMM_INLINE void simd_gemm_rows(
+     float       * GGML_RESTRICT C,
+     const float * GGML_RESTRICT A,
+     const float * GGML_RESTRICT B,
+@@ -150,6 +200,17 @@ static inline void simd_gemm_rows(
      for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
          simd_gemm_ukernel<RM, GEMM_RN>(C + jj, A, B + jj, K, N);
      }
-+#if defined(GGML_SIMD_GEMM_LAST_COLUMNS)
++#if defined(__AVX512F__)
 +    if (N - jj > KN) {
 +        switch ((N - jj + KN - 1) / KN) {
 +            case 2: simd_gemm_ukernel_last<RM, 2>(C + jj, A, B + jj, K, N, N - jj); break;
@@ -72,11 +100,11 @@ index 0d0c40c..ecf1c6d 100644
      for (; jj + KN <= N; jj += KN) {
          simd_gemm_ukernel<RM, 1>(C + jj, A, B + jj, K, N);
      }
-@@ -173,6 +229,17 @@ static void simd_gemm(
+@@ -173,6 +234,17 @@ static void simd_gemm(
          for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
              simd_gemm_ukernel<GEMM_RM, GEMM_RN>(C + jj, A, B + jj, K, N);
          }
-+#if defined(GGML_SIMD_GEMM_LAST_COLUMNS)
++#if defined(__AVX512F__)
 +        if (N - jj > KN) {
 +            switch ((N - jj + KN - 1) / KN) {
 +                case 2: simd_gemm_ukernel_last<GEMM_RM, 2>(C + jj, A, B + jj, K, N, N - jj); break;
