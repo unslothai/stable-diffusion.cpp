@@ -99,9 +99,15 @@ JSON single-sequence template once per sequence or CLIP chunk. Padding ID,
 direction, length limits and attention masks remain text encoder policies.
 CLIP requires both BOS and EOS because its chunking reserves those positions.
 
+LLM text encoders (Z-Image, FLUX.2, FLUX.3, Qwen-Image, Krea-2, LTX and others)
+get the prompt as typed: brackets and BREAK are text, and `\(` still reads as
+`(`. Set `SD_LLM_PROMPT_WEIGHTS=1` to use prompt weights there too. CLIP and T5
+encoders always use them.
+
 When prompt weighting is enabled, use `\(`, `\)`, `\[`, and `\]` for literal
 brackets and `\\` for a literal backslash. For example, `name \(series\)` is
-tokenized as `name (series)` with the default weight.
+tokenized as `name (series)` with the default weight. A weight may have spaces
+around it: `(red: 0.5)` is the same as `(red:0.5)`.
 
 The internal `encode()`, `tokenize()`, and `decode()` interfaces return a success
 flag and write to an output parameter. A successful result may be empty; a failed

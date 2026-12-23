@@ -1111,7 +1111,7 @@ ArgOptions SDGenerationParams::get_options() {
     options.string_options = {
         {"-p",
          "--prompt",
-         "the prompt to render",
+         "the prompt to render (LLM text encoders read it as typed, SD_LLM_PROMPT_WEIGHTS=1 turns (word:1.2) weights on for them)",
          0,
          &prompt},
         {"-n",
