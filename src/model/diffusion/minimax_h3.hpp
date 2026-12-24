@@ -558,7 +558,10 @@ namespace MiniMaxH3 {
                 sequence += input->ne[1];
             }
             int64_t chunk_size = qkv_chunk_size(ctx, sequence, inputs[0]);
-            if (chunk_size == sequence) {
+            // Vulkan SageAttention reads the segments' projections in place, so they are not joined for it.
+            const bool sage_reads_chunks = inputs.size() > 1 && ctx->sage_attn_enabled && ctx->backend != nullptr &&
+                                           sd_ggml_vulkan_sage_reads_chunks(ctx->backend);
+            if (chunk_size == sequence && !sage_reads_chunks) {
                 ggml_tensor* projected = nullptr;
                 for (size_t i = 0; i < inputs.size(); ++i) {
                     auto input = prepare_input ? prepare_input(inputs[i], i) : inputs[i];

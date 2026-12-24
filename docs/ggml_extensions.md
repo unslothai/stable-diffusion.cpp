@@ -513,7 +513,11 @@ output with a local CUDA kernel. It retains the SM80 compatibility path and the
 SageAttention2/2++ toolkit and architecture requirements. Capability checks use
 the application's compiled CUDA target as well as the physical device.
 
-CPU, HIP, MUSA, and Vulkan do not implement this NVIDIA-specific kernel. Existing
+`src/core/vulkan/sage.cpp` owns the Vulkan implementation. It reads F32 or F16 views and is registered by
+`sd_ggml_register_vulkan_sage` when SageAttention is requested, because it submits a layout probe. FP8 matrix
+shapes come from `scripts/unsloth/ggml-patches/0092`.
+
+CPU, HIP, MUSA, and other backends have no SageAttention kernel. Existing
 model-level capability checks retain flash/default attention for unsupported
 layers; a custom Sage node itself does not silently change algorithms.
 

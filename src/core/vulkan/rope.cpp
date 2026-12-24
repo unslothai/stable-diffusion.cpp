@@ -1,5 +1,5 @@
+#include "rope.h"
 #include "core/ggml_extensions.h"
-#include "ggml-ext-vulkan.h"
 #include "rms_rope_apply.h"
 #include "rms_rope_cast.h"
 #include "rope_apply.h"
@@ -42,7 +42,7 @@ namespace sd_vulkan_rope {
         }
         return (reinterpret_cast<uintptr_t>(tensor->data) + offset) % alignment == 0;
     }
-    static bool bounded(const ggml_tensor* node, const ggml_ext_vulkan_device_info& info) {
+    bool bounded(const ggml_tensor* node, const ggml_ext_vulkan_device_info& info) {
         if (!node || !aligned(node, 4) || ggml_nbytes(node) > info.max_buffer_range - (info.buffer_alignment - 1))
             return false;
         for (int i = 0; i < 4; ++i)
@@ -64,10 +64,10 @@ namespace sd_vulkan_rope {
                bounded(x, info) && bounded(pe, info) && bounded(node, info) && ggml_nelements(node) / 2 <= UINT32_MAX &&
                (uint64_t(ggml_nelements(node) / 2) + 255) / 256 <= uint64_t(info.max_group_count[0]) * info.max_group_count[1];
     }
-    static bool fused_supports(ggml_backend_dev_t device, const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* rope) {
+    bool fused_supports(ggml_backend_dev_t device, const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* rope, bool sized) {
         ggml_ext_vulkan_device_info info;
         if (!api(device)->device_info(device, &info) || info.fusion_disabled || !info.subgroup_shuffle || !info.full_subgroups ||
-            info.subgroup_size != 32 || !is_rope(rope) || !supports(device, rope, nullptr) ||
+            (info.subgroup_size != 32 && !(sized && info.subgroup_size_control && info.subgroup_min_size <= 32 && info.subgroup_max_size >= 32)) || !is_rope(rope) || !supports(device, rope, nullptr) ||
             norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || mul->src[0] != norm || rope->src[0] != mul)
             return false;
         const auto* x      = norm->src[0];

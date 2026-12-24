@@ -1,0 +1,78 @@
+From 4461268473f3b2069675f177092e92feec93e525 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Wed, 23 Dec 2026 14:42:54 -0800
+Subject: [PATCH] ggml-vulkan: list FP8 E4M3 cooperative matrices for
+ extensions
+
+Port of leejet/ggml 26f3353 ("feat: expose Vulkan FP8 cooperative matrix
+capabilities"). matrix_properties of ggml_ext_vulkan_compute_v1 also returns
+the FP8 E4M3 shapes when the device was created with
+shaderFloat8CooperativeMatrix. SageAttention2 in stable-diffusion.cpp picks
+its kernel from that list. No ggml kernel reads the new entries.
+---
+ src/ggml-vulkan/ggml-vulkan-types.h |  1 +
+ src/ggml-vulkan/ggml-vulkan.cpp     | 15 +++++++++++++--
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/ggml-vulkan/ggml-vulkan-types.h b/src/ggml-vulkan/ggml-vulkan-types.h
+index 4ac0f844..0602a67f 100644
+--- a/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -146,6 +146,7 @@ typedef struct VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT {
+ #define VK_EXT_shader_float8 1
+ #define VK_EXT_SHADER_FLOAT8_SPEC_VERSION 1
+ #define VK_EXT_SHADER_FLOAT8_EXTENSION_NAME "VK_EXT_shader_float8"
++#define VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ((VkComponentTypeKHR)1000491002)
+ #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT ((VkStructureType)1000567000)
+ typedef struct VkPhysicalDeviceShaderFloat8FeaturesEXT {
+     VkStructureType    sType;
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 3e8719b0..06845303 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5,6 +5,7 @@
+ #if defined(VK_KHR_cooperative_matrix)
+ static ggml_type ggml_vk_ext_component_type(int type) {
+     switch (type) {
++        case VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT: return GGML_TYPE_F8_E4M3;
+         case VK_COMPONENT_TYPE_FLOAT16_KHR: return GGML_TYPE_F16;
+         case VK_COMPONENT_TYPE_FLOAT32_KHR: return GGML_TYPE_F32;
+         case VK_COMPONENT_TYPE_FLOAT64_KHR: return GGML_TYPE_F64;
+@@ -4639,6 +4640,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+                           shader_float8_extension && shader_float8_features.shaderFloat8 &&
+                           !getenv("GGML_VK_DISABLE_OCP_FP4");
+ 
++#if defined(VK_KHR_cooperative_matrix)
++        // Extensions may only use FP8 matrices the device was created with.
++        const bool fp8_matrices = shader_float8_extension && shader_float8_features.shaderFloat8 &&
++                                  shader_float8_features.shaderFloat8CooperativeMatrix;
++#endif
++
+         device->pipeline_robustness = pl_robustness_features.pipelineRobustness;
+ 
+         device->multi_add = vk12_props.shaderRoundingModeRTEFloat16 &&
+@@ -4708,7 +4715,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+                         prop.MGranularity, prop.NGranularity, prop.KGranularity, prop.workgroupInvocations,
+                         prop.scope == VK_SCOPE_WORKGROUP_KHR, true, prop.saturatingAccumulation != VK_FALSE,
+                     };
+-                    if (entry.a != GGML_TYPE_COUNT && entry.b != GGML_TYPE_COUNT &&
++                    const bool fp8 = entry.a == GGML_TYPE_F8_E4M3 || entry.b == GGML_TYPE_F8_E4M3 ||
++                                     entry.accumulator == GGML_TYPE_F8_E4M3 || entry.result == GGML_TYPE_F8_E4M3;
++                    if ((!fp8 || fp8_matrices) && entry.a != GGML_TYPE_COUNT && entry.b != GGML_TYPE_COUNT &&
+                         entry.accumulator != GGML_TYPE_COUNT && entry.result != GGML_TYPE_COUNT &&
+                         (prop.scope == VK_SCOPE_WORKGROUP_KHR || prop.scope == VK_SCOPE_SUBGROUP_KHR)) {
+                         device->extension_matrix_properties.push_back(entry);
+@@ -4826,7 +4835,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+                     prop.MSize, prop.NSize, prop.KSize, device->subgroup_size,
+                     prop.scope == VK_SCOPE_WORKGROUP_KHR, false, prop.saturatingAccumulation != VK_FALSE,
+                 };
+-                if (entry.a != GGML_TYPE_COUNT && entry.b != GGML_TYPE_COUNT &&
++                const bool fp8 = entry.a == GGML_TYPE_F8_E4M3 || entry.b == GGML_TYPE_F8_E4M3 ||
++                                 entry.accumulator == GGML_TYPE_F8_E4M3 || entry.result == GGML_TYPE_F8_E4M3;
++                if ((!fp8 || fp8_matrices) && entry.a != GGML_TYPE_COUNT && entry.b != GGML_TYPE_COUNT &&
+                     entry.accumulator != GGML_TYPE_COUNT && entry.result != GGML_TYPE_COUNT &&
+                     (prop.scope == VK_SCOPE_WORKGROUP_KHR || prop.scope == VK_SCOPE_SUBGROUP_KHR)) {
+                     device->extension_matrix_properties.push_back(entry);
+-- 
+2.98.0
+

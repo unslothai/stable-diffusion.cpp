@@ -677,6 +677,48 @@ static int64_t attention_query_chunk_for_backend(ggml_backend_t backend,
     return chosen;
 }
 
+#ifndef SD_USE_UPSTREAM_GGML
+// The Vulkan kernels read views of the original Q/K/V, so a rotation or a chunked projection in front of them can
+// be fused. nullptr: the layer keeps flash attention.
+static ggml_tensor* ggml_ext_vulkan_sage_attention(GGMLRunnerContext* runner_ctx,
+                                                   ggml_tensor* q,
+                                                   ggml_tensor* k,
+                                                   ggml_tensor* v,
+                                                   bool skip_reshape,
+                                                   int64_t n_head,
+                                                   int64_t n_kv_head,
+                                                   int64_t d_head,
+                                                   int64_t L_q,
+                                                   int64_t L_k,
+                                                   int64_t N,
+                                                   float kv_scale) {
+    if (d_head <= 0 || d_head > 128) {
+        return nullptr;
+    }
+    for (const auto* t : {q, k, v}) {
+        if ((t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) || t->nb[0] != ggml_type_size(t->type)) {
+            return nullptr;
+        }
+    }
+    auto ctx = runner_ctx->ggml_ctx;
+    ggml_tensor *q_in, *k_in, *v_in;  // [N, heads, tokens, d_head]
+    if (!skip_reshape) {
+        q_in = ggml_view_4d(ctx, q, d_head, L_q, n_head, N, q->nb[1], d_head * q->nb[0], q->nb[2], 0);
+        k_in = ggml_view_4d(ctx, k, d_head, L_k, n_kv_head, N, k->nb[1], d_head * k->nb[0], k->nb[2], 0);
+        v_in = ggml_view_4d(ctx, v, d_head, L_k, n_kv_head, N, v->nb[1], d_head * v->nb[0], v->nb[2], 0);
+    } else {
+        q_in = ggml_view_4d(ctx, q, d_head, L_q, n_head, N, q->nb[1], q->nb[2], q->nb[2] * n_head, 0);
+        k_in = ggml_view_4d(ctx, k, d_head, L_k, n_kv_head, N, k->nb[1], k->nb[2], k->nb[2] * n_kv_head, 0);
+        v_in = ggml_view_4d(ctx, v, d_head, L_k, n_kv_head, N, v->nb[2], v->nb[1], v->nb[3], 0);
+    }
+    auto out = ggml_ext_sage_attn(runner_ctx, q_in, k_in, v_in, 1.0f / sqrt((float)d_head), GGML_SAGE_ATTN_AUTO, kv_scale);
+    if (out == nullptr || !ggml_backend_supports_op(runner_ctx->backend, out)) {
+        return nullptr;
+    }
+    return ggml_reshape_3d(ctx, out, d_head * n_head, L_q, N);  // [N, L_q, C]
+}
+#endif
+
 ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     ggml_tensor* q,
                                     ggml_tensor* k,
@@ -709,7 +751,25 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         N         = q->ne[2];
         d_head    = C / n_head;
         n_kv_head = k->ne[0] / d_head;
+    } else {
+        L_q       = q->ne[1];
+        L_k       = k->ne[1];
+        d_head    = v->ne[0];
+        N         = v->ne[3];
+        n_kv_head = k->ne[2] / N;
+        C         = d_head * n_head;
+    }
 
+#ifndef SD_USE_UPSTREAM_GGML
+    if (sage_attn && mask == nullptr && sd_backend_is(backend, "Vulkan")) {
+        auto out = ggml_ext_vulkan_sage_attention(runner_ctx, q, k, v, skip_reshape, n_head, n_kv_head, d_head, L_q, L_k, N, kv_scale);
+        if (out != nullptr) {
+            return out;
+        }
+    }
+#endif
+
+    if (!skip_reshape) {
         q = ggml_reshape_4d(ctx, q, d_head, n_head, L_q, N);              // [N, L_q, n_head, d_head]
         q = ggml_ext_cont(runner_ctx, ggml_permute(ctx, q, 0, 2, 1, 3));  // [N, n_head, L_q, d_head]
         q = ggml_reshape_3d(ctx, q, d_head, L_q, n_head * N);             // [N * n_head, L_q, d_head]
@@ -719,13 +779,6 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         k = ggml_reshape_3d(ctx, k, d_head, L_k, n_kv_head * N);          // [N * n_kv_head, L_k, d_head]
 
         v = ggml_reshape_4d(ctx, v, d_head, n_kv_head, L_k, N);  // [N, L_k, n_kv_head, d_head]
-    } else {
-        L_q       = q->ne[1];
-        L_k       = k->ne[1];
-        d_head    = v->ne[0];
-        N         = v->ne[3];
-        n_kv_head = k->ne[2] / N;
-        C         = d_head * n_head;
     }
 
     float scale = (1.0f / sqrt((float)d_head));
@@ -1236,10 +1289,11 @@ ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,
                                 ggml_tensor* k,
                                 ggml_tensor* v,
                                 float scale,
-                                ggml_sage_attn_mode mode) {
+                                ggml_sage_attn_mode mode,
+                                float v_scale) {
     auto ctx                           = runner_ctx->ggml_ctx;
     ggml_tensor* inputs[]              = {q, k, v};
-    const SDSageAttentionParams params = {scale, mode};
+    const SDSageAttentionParams params = {scale, mode, v_scale};
     return ggml_ext_op_create(ctx, sd_ggml_sage_attn_op(), inputs, 3, &params);
 }
 
