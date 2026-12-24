@@ -31,6 +31,7 @@ layout(push_constant) uniform Parameters {
     float scale;
     uint mask_stride, mask_heads;
     float output_scale;
+    uint heads, first_head;
 }
 p;
 
@@ -51,7 +52,7 @@ void main() {
     const uint lane      = gl_SubgroupInvocationID;
     const uint half_tile = (lane / 16 % 2) * 2;
     const uint part      = half_tile + lane / 32;
-    const uint head      = gl_WorkGroupID.y;
+    const uint head      = gl_WorkGroupID.y + p.first_head;
     const uint kv        = head / p.queries_per_kv;
     const uint start     = gl_WorkGroupID.x * 128 + gl_SubgroupID * 32;
     const uint row0      = start + lane % 16;
@@ -75,7 +76,7 @@ void main() {
     }
 
     for (uint base = 0; base < p.keys; base += KEYS) {
-        const uint tile = kv * ((p.keys + KEYS - 1) / KEYS) + base / KEYS;
+        const uint tile = (kv - p.first_head / p.queries_per_kv) * ((p.keys + KEYS - 1) / KEYS) + base / KEYS;
         // Add the high lane bit last to keep the packed K/V address calculation cheap on RADV.
         const uint offset = tile * (CHANNEL_TILES * KEY_TILES * 64) + lane % 16 * 4 + half_tile + lane / 32;
         C scores[2][KEY_TILES];
@@ -155,7 +156,7 @@ void main() {
         sum[r]         = subgroupShuffle(sum[r], lane | 32);
         const uint row = row0 + r * 16;
         if (row < p.queries) {
-            const uint out_base = (row * gl_NumWorkGroups.y + head) * (DIM / 4) + part;
+            const uint out_base = (row * p.heads + head) * (DIM / 4) + part;
             [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
                 vec4 value;
                 [[unroll]] for (uint i = 0; i < 4; ++i)

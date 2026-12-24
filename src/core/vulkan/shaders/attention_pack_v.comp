@@ -22,7 +22,7 @@ layout(binding = 3, std430) writeonly buffer PackedK {
     float16_t packed_k[];
 };
 layout(push_constant) uniform Parameters {
-    uint keys;
+    uint keys, first_head;
 }
 p;
 
@@ -35,7 +35,7 @@ void main() {
     const uint channel = gl_WorkGroupID.x % TILES * 32;
     const uint head    = gl_WorkGroupID.y;
     for (uint i = y; i < 32; i += 8) {
-        tile[i][x] = token + i < p.keys && channel + x < DIM ? v[(head * p.keys + token + i) * DIM + channel + x] : float16_t(0);
+        tile[i][x] = token + i < p.keys && channel + x < DIM ? v[((p.first_head + head) * p.keys + token + i) * DIM + channel + x] : float16_t(0);
     }
     barrier();
     const uint base = (head * ((p.keys + KEYS - 1) / KEYS) + token / KEYS) * (PADDED * KEYS);
@@ -45,7 +45,7 @@ void main() {
             const uint block                           = base + ((channel + i) / 16 * (KEYS / 16) + (token % KEYS + x) / 16) * 256;
             packed_v[block + (i % 16) * 16 + x % 16]   = tile[x][i];
             const uint k_block                         = base + ((channel + x) / 16 * (KEYS / 16) + (token % KEYS + i) / 16) * 256;
-            packed_k[k_block + (i % 16) * 16 + x % 16] = token + i < p.keys ? k[(head * p.keys + token + i) * DIM + channel + x] : float16_t(0);
+            packed_k[k_block + (i % 16) * 16 + x % 16] = token + i < p.keys ? k[((p.first_head + head) * p.keys + token + i) * DIM + channel + x] : float16_t(0);
         } else if (channel + i < PADDED)
             packed_v[base + (channel + i) * KEYS + token % KEYS + x] = tile[x][i];
     }

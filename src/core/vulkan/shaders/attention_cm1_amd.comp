@@ -47,6 +47,7 @@ layout(push_constant) uniform Parameters {
     float scale;
     uint mask_stride, mask_heads;
     float output_scale;
+    uint heads, first_head;
 }
 p;
 
@@ -71,7 +72,7 @@ void main() {
     const uint first = ACC_ODD ? part : part * 8;
     const uint step  = ACC_ODD ? 2 : 1;
     const uint row   = gl_WorkGroupID.x * 128 + gl_SubgroupID * 16 + lane % 16;
-    const uint head  = gl_WorkGroupID.y;
+    const uint head  = gl_WorkGroupID.y + p.first_head;
     const uint kv    = head / p.queries_per_kv;
     const uint peer  = lane ^ 16;
     const uint qbase = (head * p.queries + min(row, p.queries - 1)) * (DIM / 4);
@@ -106,7 +107,7 @@ void main() {
     float maximum = MASKED ? -3.402823466e38 : -1.0 / 0.0;
     float sum     = 0.0;
     for (uint base = 0; base < p.keys; base += KEYS) {
-        const uint vbase         = (kv * ((p.keys + KEYS - 1) / KEYS) + base / KEYS) * (CHANNEL_TILES * 2 * KEYS);
+        const uint vbase         = ((kv - p.first_head / p.queries_per_kv) * ((p.keys + KEYS - 1) / KEYS) + base / KEYS) * (CHANNEL_TILES * 2 * KEYS);
         const uint fragment_base = vbase + lane % 16 * 2 + part;
         if (!TILED_KV) {
             barrier();
@@ -216,7 +217,7 @@ void main() {
         }
     }
     if (row < p.queries) {
-        const uint out_base = (row * gl_NumWorkGroups.y + head) * DIM + first;
+        const uint out_base = (row * p.heads + head) * DIM + first;
         [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
             [[unroll]] for (uint i = 0; i < 8; ++i) {
                 if (d * 16 + first + i * step < DIM)

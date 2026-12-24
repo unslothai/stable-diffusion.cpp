@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 #include "ggml-ext-vulkan.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,7 @@ namespace sd_vulkan_attention {
         float scale;
         uint32_t mask_stride, mask_heads;
         float output_scale;
+        uint32_t heads, first_head;
     };
 
     static uint32_t key_tile(int64_t dim) {
@@ -213,9 +215,22 @@ namespace sd_vulkan_attention {
         return 2;
     }
 
+    // The packed copy of V (and K) is made for a few heads at a time, so that the workspace stays small next to the
+    // tensors of a long sequence. SD_VULKAN_CM1_ATTN_WORKSPACE_MB sets the limit, 0 packs all heads at once.
+    static int64_t kv_heads_per_pass(const ggml_tensor* v, bool tiled) {
+        static const size_t limit = [] {
+            const char* value = std::getenv("SD_VULKAN_CM1_ATTN_WORKSPACE_MB");
+            return size_t(value ? std::max(0, std::atoi(value)) : 16) << 20;
+        }();
+        const size_t head = packed_bytes(v) / v->ne[2] * (tiled ? 2 : 1);
+        return limit == 0 ? v->ne[2] : std::clamp<int64_t>(int64_t(limit / head), 1, v->ne[2]);
+    }
+
     static ggml_status prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int, void**, size_t* bytes, void* user_data) {
         const auto& layout = *static_cast<const Layout*>(user_data);
-        *bytes             = packed_bytes(nodes[0]->src[2]) * (pack_kv(ggml_backend_get_device(backend), nodes[0], layout) ? 2 : 1);
+        const auto* v      = nodes[0]->src[2];
+        const bool tiled   = pack_kv(ggml_backend_get_device(backend), nodes[0], layout);
+        *bytes             = packed_bytes(v) / v->ne[2] * kv_heads_per_pass(v, tiled) * (tiled ? 2 : 1);
         return GGML_STATUS_SUCCESS;
     }
 
@@ -230,7 +245,7 @@ namespace sd_vulkan_attention {
         const auto* v       = dst->src[2];
         const auto* mask    = dst->src[3];
         Parameters pc       = {uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2] / k->ne[2]), 0.f,
-                               mask ? uint32_t(mask->ne[1]) : 0u, mask ? uint32_t(mask->ne[2]) : 1u, 1.f};
+                               mask ? uint32_t(mask->ne[1]) : 0u, mask ? uint32_t(mask->ne[2]) : 1u, 1.f, uint32_t(q->ne[2]), 0u};
         if (count == 2)
             std::memcpy(&pc.output_scale, nodes[1]->op_params, sizeof(float));
         std::memcpy(&pc.scale, dst->op_params, sizeof(pc.scale));
@@ -238,25 +253,34 @@ namespace sd_vulkan_attention {
         const bool tiled                              = pack_kv(ggml_backend_get_device(e->backend), dst, layout);
         const uint32_t constants[]                    = {uint32_t(q->ne[0]), key_tile(q->ne[0]), layout.input, layout.accumulator, mask ? 1u : 0u, tiled ? 1u : 0u};
         const uint32_t pack_constants[]               = {constants[0], constants[1], uint32_t(tiled)};
-        const ggml_ext_vulkan_binding keys            = tiled ? ggml_ext_vulkan_binding{nullptr, e->workspace, packed_bytes(v), packed_bytes(v)}
+        const int64_t kv_heads                        = kv_heads_per_pass(v, tiled);
+        const size_t packed_size                      = packed_bytes(v) / v->ne[2] * kv_heads;
+        const ggml_ext_vulkan_binding keys            = tiled ? ggml_ext_vulkan_binding{nullptr, e->workspace, packed_size, packed_size}
                                                               : ggml_ext_vulkan_binding{k};
-        const ggml_ext_vulkan_binding packed          = {nullptr, e->workspace, 0, packed_bytes(v)};
+        const ggml_ext_vulkan_binding packed          = {nullptr, e->workspace, 0, packed_size};
         const ggml_ext_vulkan_binding pack_bindings[] = {{v}, packed, {k}, tiled ? keys : packed};
         const ggml_ext_vulkan_pipeline pack           = {"sd.attention_pack_v.vulkan", attention_pack_v, sizeof(attention_pack_v),
-                                                         4, sizeof(pc.keys), pack_constants, 3, 0, false};
-        const uint32_t grid[]                         = {uint32_t(pack_groups(v)), uint32_t(v->ne[2]), 1};
-        auto status                                   = service->dispatch(e->backend, &pack, pack_bindings, &pc.keys, grid);
-        if (status != GGML_STATUS_SUCCESS)
-            return status;
-
-        const ggml_ext_vulkan_binding bindings[] = {{q}, keys, packed, {nodes[count - 1]}, {mask ? mask : k}};
-        const ggml_ext_vulkan_pipeline pipeline  = tiled && layout.wave64
-                                                       ? ggml_ext_vulkan_pipeline{"sd.attention_cm1_wave64.vulkan", attention_cm1_wave64, sizeof(attention_cm1_wave64),
-                                                                                  4, sizeof(pc), constants, 2, 64, true}
-                                                       : ggml_ext_vulkan_pipeline{"sd.attention_cm1_amd.vulkan", attention_cm1_amd, sizeof(attention_cm1_amd),
-                                                                                  5, sizeof(pc), constants, 6, 32, true};
-        const uint32_t groups[]                  = {(pc.queries + 127) / 128, uint32_t(q->ne[2]), 1};
-        return service->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+                                                         4, 2 * sizeof(uint32_t), pack_constants, 3, 0, false};
+        const ggml_ext_vulkan_binding bindings[]      = {{q}, keys, packed, {nodes[count - 1]}, {mask ? mask : k}};
+        const ggml_ext_vulkan_pipeline pipeline       = tiled && layout.wave64
+                                                            ? ggml_ext_vulkan_pipeline{"sd.attention_cm1_wave64.vulkan", attention_cm1_wave64, sizeof(attention_cm1_wave64),
+                                                                                       4, sizeof(pc), constants, 2, 64, true}
+                                                            : ggml_ext_vulkan_pipeline{"sd.attention_cm1_amd.vulkan", attention_cm1_amd, sizeof(attention_cm1_amd),
+                                                                                       5, sizeof(pc), constants, 6, 32, true};
+        for (int64_t first = 0; first < v->ne[2]; first += kv_heads) {
+            const uint32_t heads       = uint32_t(std::min(kv_heads, v->ne[2] - first));
+            const uint32_t pack_pc[]   = {pc.keys, uint32_t(first)};
+            const uint32_t grid[]      = {uint32_t(pack_groups(v)), heads, 1};
+            const ggml_status status   = service->dispatch(e->backend, &pack, pack_bindings, pack_pc, grid);
+            if (status != GGML_STATUS_SUCCESS)
+                return status;
+            pc.first_head              = uint32_t(first) * pc.queries_per_kv;
+            const uint32_t groups[]    = {(pc.queries + 127) / 128, heads * pc.queries_per_kv, 1};
+            const ggml_status attended = service->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+            if (attended != GGML_STATUS_SUCCESS)
+                return attended;
+        }
+        return GGML_STATUS_SUCCESS;
     }
 }
 
