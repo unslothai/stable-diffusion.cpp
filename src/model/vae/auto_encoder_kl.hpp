@@ -2,6 +2,8 @@
 #define __SD_MODEL_VAE_AUTO_ENCODER_KL_HPP__
 
 #include <cinttypes>
+#include <cmath>
+#include <cstdlib>
 #include "core/ggml_tensor_utils.h"
 #include "model/vae/vae.hpp"
 
@@ -444,7 +446,11 @@ public:
     }
 
     virtual ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* z) {
-        // z: [N, z_channels, h, w]
+        return forward_tail(ctx, forward_head(ctx, z));
+    }
+
+    // Everything at the latent's resolution: [N, z_channels, h, w] -> [N, block_in, h, w].
+    ggml_tensor* forward_head(GGMLRunnerContext* ctx, ggml_tensor* z) {
         // alpha is always 0
         // merge_strategy is always learned
         // time_mode is always conv-only, so we need to replace conv_out_op/resnet_op to AE3DConv/VideoResBlock
@@ -453,8 +459,6 @@ public:
         auto mid_block_1 = std::dynamic_pointer_cast<ResnetBlock>(blocks["mid.block_1"]);
         auto mid_attn_1  = std::dynamic_pointer_cast<AttnBlock>(blocks["mid.attn_1"]);
         auto mid_block_2 = std::dynamic_pointer_cast<ResnetBlock>(blocks["mid.block_2"]);
-        auto norm_out    = std::dynamic_pointer_cast<GroupNorm32>(blocks["norm_out"]);
-        auto conv_out    = std::dynamic_pointer_cast<Conv2d>(blocks["conv_out"]);
 
         // conv_in
         auto h = conv_in->forward(ctx, z);  // [N, block_in, h, w]
@@ -467,29 +471,38 @@ public:
         h = mid_attn_1->forward(ctx, h);
         h = mid_block_2->forward(ctx, h);  // [N, block_in, h, w]
         // sd::ggml_graph_cut::mark_graph_cut(h, "vae.decoder.mid", "h");
+        return up_blocks(ctx, h, static_cast<int>(ch_mult.size()) - 1);
+    }
+
+    // From the first upsampling to the picture: [N, block_in, h, w] -> [N, out_ch, h*8, w*8].
+    ggml_tensor* forward_tail(GGMLRunnerContext* ctx, ggml_tensor* h) {
+        auto norm_out = std::dynamic_pointer_cast<GroupNorm32>(blocks["norm_out"]);
+        auto conv_out = std::dynamic_pointer_cast<Conv2d>(blocks["conv_out"]);
 
         // upsampling
-        int num_resolutions = static_cast<int>(ch_mult.size());
-        for (int i = num_resolutions - 1; i >= 0; i--) {
-            for (int j = 0; j < num_res_blocks + 1; j++) {
-                std::string name = "up." + std::to_string(i) + ".block." + std::to_string(j);
-                auto up_block    = std::dynamic_pointer_cast<ResnetBlock>(blocks[name]);
+        for (int i = static_cast<int>(ch_mult.size()) - 1; i > 0; i--) {
+            auto up_sample = std::dynamic_pointer_cast<UpSampleBlock>(blocks["up." + std::to_string(i) + ".upsample"]);
 
-                h = up_block->forward(ctx, h);
-                // sd::ggml_graph_cut::mark_graph_cut(h, "vae.decoder.up." + std::to_string(i) + ".block." + std::to_string(j), "h");
-            }
-            if (i != 0) {
-                std::string name = "up." + std::to_string(i) + ".upsample";
-                auto up_sample   = std::dynamic_pointer_cast<UpSampleBlock>(blocks[name]);
-
-                h = up_sample->forward(ctx, h);
-                // sd::ggml_graph_cut::mark_graph_cut(h, "vae.decoder.up." + std::to_string(i) + ".upsample", "h");
-            }
+            h = up_sample->forward(ctx, h);
+            // sd::ggml_graph_cut::mark_graph_cut(h, "vae.decoder.up." + std::to_string(i) + ".upsample", "h");
+            h = up_blocks(ctx, h, i - 1);
         }
 
         h = norm_out->forward(ctx, h);
         h = ggml_silu_inplace(ctx->ggml_ctx, h);  // nonlinearity/swish
         h = conv_out->forward(ctx, h);            // [N, out_ch, h*8, w*8]
+        return h;
+    }
+
+protected:
+    ggml_tensor* up_blocks(GGMLRunnerContext* ctx, ggml_tensor* h, int level) {
+        for (int j = 0; j < num_res_blocks + 1; j++) {
+            std::string name = "up." + std::to_string(level) + ".block." + std::to_string(j);
+            auto up_block    = std::dynamic_pointer_cast<ResnetBlock>(blocks[name]);
+
+            h = up_block->forward(ctx, h);
+            // sd::ggml_graph_cut::mark_graph_cut(h, "vae.decoder." + name, "h");
+        }
         return h;
     }
 };
@@ -589,36 +602,69 @@ public:
     }
 
     ggml_tensor* decode(GGMLRunnerContext* ctx, ggml_tensor* z) {
+        ggml_set_name(z, "bench-start");
+        auto h = decode_tail(ctx, decode_head(ctx, z), false);
+        ggml_set_name(h, "bench-end");
+        return h;
+    }
+
+    // The part of the decoder that runs at the latent's resolution. packed: in the latent's own layout, for tiling.
+    ggml_tensor* decode_head(GGMLRunnerContext* ctx, ggml_tensor* z, bool packed = false) {
         // z: [N, z_channels, h, w]
         if (sd_version_uses_flux2_vae(version)) {
-            // [N, C*p*p, h, w] -> [N, C, h*p, w*p]
-            int64_t p = 2;
-
-            int64_t N = z->ne[3];
-            int64_t C = z->ne[2] / p / p;
-            int64_t h = z->ne[1];
-            int64_t w = z->ne[0];
-            int64_t H = h * p;
-            int64_t W = w * p;
-
-            z = ggml_reshape_4d(ctx->ggml_ctx, z, w * h, p * p, C, N);                 // [N, C, p*p, h*w]
-            z = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx, z, 1, 0, 2, 3));  // [N, C, h*w, p*p]
-            z = ggml_reshape_4d(ctx->ggml_ctx, z, p, p, w, h * C * N);                 // [N*C*h, w, p, p]
-            z = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx, z, 0, 2, 1, 3));  // [N*C*h, p, w, p]
-            z = ggml_reshape_4d(ctx->ggml_ctx, z, W, H, C, N);                         // [N, C, h*p, w*p]
+            z = unpack_2x2(ctx, z);
         }
-
         if (use_quant) {
             auto post_quant_conv = std::dynamic_pointer_cast<Conv2d>(blocks["post_quant_conv"]);
             z                    = post_quant_conv->forward(ctx, z);  // [N, z_channels, h, w]
             // sd::ggml_graph_cut::mark_graph_cut(z, "vae.decode.prelude", "z");
         }
-        auto decoder = std::dynamic_pointer_cast<Decoder>(blocks["decoder"]);
+        auto h = std::dynamic_pointer_cast<Decoder>(blocks["decoder"])->forward_head(ctx, z);
+        return packed && sd_version_uses_flux2_vae(version) ? pack_2x2(ctx, h) : h;
+    }
 
-        ggml_set_name(z, "bench-start");
-        auto h = decoder->forward(ctx, z);
-        ggml_set_name(h, "bench-end");
-        return h;
+    ggml_tensor* decode_tail(GGMLRunnerContext* ctx, ggml_tensor* h, bool packed = true) {
+        if (packed && sd_version_uses_flux2_vae(version)) {
+            h = unpack_2x2(ctx, h);
+        }
+        return std::dynamic_pointer_cast<Decoder>(blocks["decoder"])->forward_tail(ctx, h);
+    }
+
+    static ggml_tensor* unpack_2x2(GGMLRunnerContext* ctx, ggml_tensor* z) {
+        // [N, C*p*p, h, w] -> [N, C, h*p, w*p]
+        int64_t p = 2;
+
+        int64_t N = z->ne[3];
+        int64_t C = z->ne[2] / p / p;
+        int64_t h = z->ne[1];
+        int64_t w = z->ne[0];
+        int64_t H = h * p;
+        int64_t W = w * p;
+
+        z = ggml_reshape_4d(ctx->ggml_ctx, z, w * h, p * p, C, N);                 // [N, C, p*p, h*w]
+        z = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx, z, 1, 0, 2, 3));  // [N, C, h*w, p*p]
+        z = ggml_reshape_4d(ctx->ggml_ctx, z, p, p, w, h * C * N);                 // [N*C*h, w, p, p]
+        z = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx, z, 0, 2, 1, 3));  // [N*C*h, p, w, p]
+        z = ggml_reshape_4d(ctx->ggml_ctx, z, W, H, C, N);                         // [N, C, h*p, w*p]
+        return z;
+    }
+
+    static ggml_tensor* pack_2x2(GGMLRunnerContext* ctx, ggml_tensor* z) {
+        // [N, C, H, W] -> [N, C*p*p, H/p, W/p]
+        int64_t p = 2;
+        int64_t N = z->ne[3];
+        int64_t C = z->ne[2];
+        int64_t H = z->ne[1];
+        int64_t W = z->ne[0];
+        int64_t h = H / p;
+        int64_t w = W / p;
+
+        z = ggml_reshape_4d(ctx->ggml_ctx, z, p, w, p, h * C * N);                 // [N*C*h, p, w, p]
+        z = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, z, 0, 2, 1, 3));  // [N*C*h, w, p, p]
+        z = ggml_reshape_4d(ctx->ggml_ctx, z, p * p, w * h, C, N);                 // [N, C, h*w, p*p]
+        z = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, z, 1, 0, 2, 3));  // [N, C, p*p, h*w]
+        z = ggml_reshape_4d(ctx->ggml_ctx, z, w, h, p * p * C, N);                 // [N, C*p*p, h*w]
+        return z;
     }
 
     ggml_tensor* encode(GGMLRunnerContext* ctx, ggml_tensor* x) {
@@ -633,23 +679,13 @@ public:
         }
         if (sd_version_uses_flux2_vae(version)) {
             z = ggml_ext_chunk(ctx, z, 2, 2)[0];
-
-            // [N, C, H, W] -> [N, C*p*p, H/p, W/p]
-            int64_t p = 2;
-            int64_t N = z->ne[3];
-            int64_t C = z->ne[2];
-            int64_t H = z->ne[1];
-            int64_t W = z->ne[0];
-            int64_t h = H / p;
-            int64_t w = W / p;
-
-            z = ggml_reshape_4d(ctx->ggml_ctx, z, p, w, p, h * C * N);                 // [N*C*h, p, w, p]
-            z = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, z, 0, 2, 1, 3));  // [N*C*h, w, p, p]
-            z = ggml_reshape_4d(ctx->ggml_ctx, z, p * p, w * h, C, N);                 // [N, C, h*w, p*p]
-            z = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, z, 1, 0, 2, 3));  // [N, C, p*p, h*w]
-            z = ggml_reshape_4d(ctx->ggml_ctx, z, w, h, p * p * C, N);                 // [N, C*p*p, h*w]
+            z = pack_2x2(ctx, z);
         }
         return z;
+    }
+
+    bool has_video_decoder() const {
+        return use_video_decoder;
     }
 
     int get_encoder_output_channels() {
@@ -666,6 +702,17 @@ struct AutoEncoderKL : public VAE {
     float shift_factor = 0.f;
     bool decode_only   = true;
     AutoEncoderKLModel ae;
+
+    static constexpr size_t NORM_GROUPS = 32;
+    // The early layers (at the latent's resolution) hold about 3 feature maps, a tile about 8 of its own at full
+    // resolution: up to this many tile areas they need no more memory than one tile.
+    static constexpr int64_t HEAD_MAX_TILES = 21;
+    enum class DecodePart { ALL,
+                            HEAD,
+                            TAIL };
+    DecodePart decode_part = DecodePart::ALL;
+    GroupNormStats tile_stats;
+    bool tile_stats_active = false;
 
     AutoEncoderKL(ggml_backend_t backend,
                   const String2TensorStorage& tensor_storage_map,
@@ -732,11 +779,105 @@ struct AutoEncoderKL : public VAE {
 
         auto runner_ctx = get_context();
 
-        ggml_tensor* out = decode_graph ? ae.decode(&runner_ctx, z) : ae.encode(&runner_ctx, z);
+        if (tile_stats_active) {
+            tile_stats.begin_graph();
+            runner_ctx.group_norm_stats = &tile_stats;
+        }
+
+        ggml_tensor* out = nullptr;
+        if (!decode_graph) {
+            out = ae.encode(&runner_ctx, z);
+        } else if (decode_part == DecodePart::HEAD) {
+            // One score matrix over the whole latent would be many times larger than everything else here.
+            runner_ctx.attn_max_rows = 512;
+            out                      = ae.decode_head(&runner_ctx, z, true);
+        } else if (decode_part == DecodePart::TAIL) {
+            out = ae.decode_tail(&runner_ctx, z);
+        } else {
+            out = ae.decode(&runner_ctx, z);
+        }
+        if (tile_stats_active && tile_stats.recording) {
+            out = tile_stats.recorded;
+        }
 
         ggml_build_forward_expand(gf, out);
 
         return gf;
+    }
+
+    // Prepares what all tiles of a picture share. The early layers of the decoder, attention among them, run once on
+    // the whole latent when that needs no more memory than a tile; the tiles then start from their output. The rest
+    // runs once over parts that do not overlap and adds up what every normalization sees, so that the tiles are
+    // normalized with the statistics of the whole picture.
+    bool begin_tiles(int n_threads, const sd::Tensor<float>& latent, int tile_w, int tile_h, bool decode_graph, sd::Tensor<float>& tile_input) override {
+        const char* setting = getenv("SD_TILE_SHARED_NORM");
+        if (setting != nullptr && atoi(setting) == 0) {
+            return false;
+        }
+        if (ae.has_video_decoder() || latent.dim() < 3 || latent.numel() != latent.shape()[0] * latent.shape()[1] * latent.shape()[2]) {
+            return false;
+        }
+        const bool head_fits = latent.shape()[0] * latent.shape()[1] <= HEAD_MAX_TILES * tile_w * tile_h;
+        if (decode_graph && head_fits && (setting == nullptr || atoi(setting) != 2)) {
+            decode_part = DecodePart::HEAD;
+            tile_input  = _compute(n_threads, latent, true);
+            decode_part = tile_input.empty() ? DecodePart::ALL : DecodePart::TAIL;
+        }
+        const auto& input = tile_input.empty() ? latent : tile_input;
+        const int unit    = decode_graph ? 1 : get_scale_factor();
+        const auto xs     = sd_tiling_split_axis(static_cast<int>(input.shape()[0] / unit), tile_w);
+        const auto ys     = sd_tiling_split_axis(static_cast<int>(input.shape()[1] / unit), tile_h);
+        std::vector<std::vector<double>> means, squares;
+        std::vector<double> counts;
+        tile_stats.recording = true;
+        tile_stats_active    = true;
+        bool ok              = true;
+        for (size_t part = 0; ok && part < xs.size() * ys.size(); ++part) {
+            const auto [x, w] = xs[part % xs.size()];
+            const auto [y, h] = ys[part / xs.size()];
+            auto tile         = sd::ops::slice(sd::ops::slice(input, 0, x * unit, (x + w) * unit), 1, y * unit, (y + h) * unit);
+            auto values       = _compute(n_threads, tile, decode_graph);
+            const size_t n    = tile_stats.norms.size();
+            ok                = n > 0 && static_cast<size_t>(values.numel()) == n * 2 * NORM_GROUPS;
+            means.resize(n, std::vector<double>(NORM_GROUPS, 0.0));
+            squares.resize(n, std::vector<double>(NORM_GROUPS, 0.0));
+            counts.resize(n, 0.0);
+            for (size_t i = 0; ok && i < n; ++i) {
+                const float* v     = values.data() + i * 2 * NORM_GROUPS;
+                const double count = static_cast<double>(tile_stats.counts[i]);
+                counts[i] += count;
+                for (size_t g = 0; g < NORM_GROUPS; ++g) {
+                    means[i][g] += v[g] * count;
+                    squares[i][g] += v[NORM_GROUPS + g];
+                }
+            }
+        }
+        tile_stats.recording = false;
+        if (!ok) {
+            tile_stats_active = false;
+            decode_part       = DecodePart::ALL;
+            tile_input        = {};
+            LOG_WARN("no shared normalization statistics, each tile uses its own");
+            return false;
+        }
+        for (size_t i = 0; i < tile_stats.norms.size(); ++i) {
+            auto& norm          = tile_stats.norms[i];
+            const int64_t width = norm.channels / static_cast<int64_t>(NORM_GROUPS);
+            norm.mean.resize(norm.channels);
+            norm.inv_std.resize(norm.channels);
+            for (int64_t c = 0; c < norm.channels; ++c) {
+                const double mean = means[i][c / width] / counts[i];
+                const double var  = std::max(0.0, squares[i][c / width] / counts[i] - mean * mean);
+                norm.mean[c]      = static_cast<float>(mean);
+                norm.inv_std[c]   = static_cast<float>(1.0 / std::sqrt(var + tile_stats.epsilons[i]));
+            }
+        }
+        return true;
+    }
+
+    void end_tiles() override {
+        tile_stats_active = false;
+        decode_part       = DecodePart::ALL;
     }
 
     sd::Tensor<float> _compute(const int n_threads,

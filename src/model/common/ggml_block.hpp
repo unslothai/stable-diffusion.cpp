@@ -864,6 +864,9 @@ public:
                 b = ctx->weight_adapter->patch_weight(ctx, b, prefix + "bias");
             }
         }
+        if (ctx->group_norm_stats != nullptr) {
+            return ggml_ext_group_norm_shared(ctx, x, w, b, num_groups, eps);
+        }
         return ggml_ext_group_norm(ctx, x, w, b, num_groups, eps);
     }
 };

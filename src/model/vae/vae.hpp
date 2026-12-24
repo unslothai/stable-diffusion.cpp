@@ -115,6 +115,19 @@ protected:
         }
     }
 
+    // Called before and after the tiles of one picture; the tile size is in latents. May set tile_input, which the
+    // tiles are then cut from instead (same width and height).
+    virtual bool begin_tiles(int n_threads, const sd::Tensor<float>& input, int tile_w, int tile_h, bool decode_graph, sd::Tensor<float>& tile_input) {
+        SD_UNUSED(n_threads);
+        SD_UNUSED(input);
+        SD_UNUSED(tile_w);
+        SD_UNUSED(tile_h);
+        SD_UNUSED(decode_graph);
+        SD_UNUSED(tile_input);
+        return false;
+    }
+    virtual void end_tiles() {}
+
     sd::Tensor<float> tiled_compute(const sd::Tensor<float>& input,
                                     int n_threads,
                                     int output_width,
@@ -150,7 +163,19 @@ protected:
         // Full-width axes wrap in convolutions; split axes wrap between tiles.
         set_circular_axes(circular_x && p_tile_size_w >= latent_width,
                           circular_y && p_tile_size_h >= latent_height);
-        auto output = ::process_tiles_2d(input,
+        const bool several_tiles = p_tile_size_w < latent_width || p_tile_size_h < latent_height;
+        sd::Tensor<float> tile_input;
+        if (several_tiles && !circular_x && !circular_y &&
+            begin_tiles(n_threads, input, p_tile_size_w, p_tile_size_h, decode_graph, tile_input)) {
+            // Tiles normalized alike need less overlap to hide their borders, which pays for the first pass.
+            constexpr float overlap = 0.25f;
+            if (tile_overlap_factor == 0.5f &&
+                sd_tiling_seam_safe_tile_size(static_cast<int>(latent_width), p_tile_size_w, overlap) == p_tile_size_w &&
+                sd_tiling_seam_safe_tile_size(static_cast<int>(latent_height), p_tile_size_h, overlap) == p_tile_size_h) {
+                tile_overlap_factor = overlap;
+            }
+        }
+        auto output = ::process_tiles_2d(tile_input.empty() ? input : tile_input,
                                          output_width,
                                          output_height,
                                          scale,
@@ -161,6 +186,7 @@ protected:
                                          circular_y && p_tile_size_h < latent_height,
                                          on_processing,
                                          silent);
+        end_tiles();
         set_circular_axes(original_circular_x, original_circular_y);
         return output;
     }

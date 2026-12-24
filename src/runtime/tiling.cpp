@@ -176,6 +176,17 @@ static sd::Tensor<float> sd_tensor_split_2d(const sd::Tensor<float>& input, int 
     return output;
 }
 
+std::vector<std::pair<int, int>> sd_tiling_split_axis(int dimension, int max_size) {
+    const int parts = std::max(1, (dimension + max_size - 1) / std::max(1, max_size));
+    std::vector<std::pair<int, int>> spans;
+    for (int i = 0; i < parts; ++i) {
+        const int begin = static_cast<int>(int64_t(i) * dimension / parts);
+        const int end   = static_cast<int>(int64_t(i + 1) * dimension / parts);
+        spans.push_back({begin, end - begin});
+    }
+    return spans;
+}
+
 template <typename Fn>
 static void sd_parallel_for_planes(int64_t plane_count, int64_t plane_elements, Fn&& fn) {
     // Planes are independent and each element is still produced by one thread with the same

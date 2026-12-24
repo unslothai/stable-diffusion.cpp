@@ -1384,7 +1384,7 @@ ArgOptions SDGenerationParams::get_options() {
          &vace_strength},
         {"",
          "--vae-tile-overlap",
-         "tile overlap for vae tiling, in fraction of tile size (default: 0.5)",
+         "tile overlap for vae tiling, in fraction of tile size (default: 0.5; 0.25 where the VAE has group norm, which normalizes all tiles alike)",
          &vae_tiling_params.target_overlap},
         {"",
          "--hires-scale",

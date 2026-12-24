@@ -74,6 +74,33 @@ struct WeightAdapter {
     }
 };
 
+// Group norm statistics shared by all tiles of a picture. Normalizing every tile with its own mean and variance gives
+// each tile its own contrast and tint.
+struct GroupNormStats {
+    struct Norm {
+        int64_t channels = 0;
+        std::vector<float> mean;     // per channel
+        std::vector<float> inv_std;  // per channel
+    };
+    std::vector<Norm> norms;  // in graph order
+    bool recording = false;
+    // Graph being built.
+    size_t next           = 0;
+    ggml_tensor* recorded = nullptr;  // per norm: mean and sum of squares of each group
+    std::vector<int64_t> counts;      // elements per group
+    std::vector<float> epsilons;
+
+    void begin_graph() {
+        next     = 0;
+        recorded = nullptr;
+        counts.clear();
+        epsilons.clear();
+        if (recording) {
+            norms.clear();
+        }
+    }
+};
+
 struct GGMLRunnerContext {
     ggml_backend_t backend                                           = nullptr;
     ggml_context* ggml_ctx                                           = nullptr;
@@ -89,6 +116,8 @@ struct GGMLRunnerContext {
     ggml_tensor* ip_context                                          = nullptr;
     float ip_scale                                                   = 1.0f;
     std::shared_ptr<WeightAdapter> weight_adapter                    = nullptr;
+    GroupNormStats* group_norm_stats                                 = nullptr;
+    int64_t attn_max_rows                                            = INT64_MAX;  // most query rows per chunk of the manual attention, bounds its score matrix
     std::vector<std::pair<ggml_tensor*, std::string>>* debug_tensors = nullptr;
     std::function<ggml_tensor*(const std::string&)> get_cache_tensor;
     std::function<void(const std::string&, ggml_tensor*)> cache_tensor;
