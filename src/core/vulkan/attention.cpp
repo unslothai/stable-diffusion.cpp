@@ -14,6 +14,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <map>
+#include <optional>
 
 // Port of leejet/stable-diffusion.cpp #2647 and #2692 (src/core/vulkan/attention.cpp), flash attention part.
 namespace sd_vulkan_attention {
@@ -118,26 +121,20 @@ namespace sd_vulkan_attention {
                                sizeof(attention_cm1_probe), 1, 0, &wave, 1, wave, true});
     }
 
-    static Layout* probe_layout(ggml_backend_t backend) {
+    static std::optional<Layout> probe_layout(ggml_backend_t backend) {
         const auto bits = probe_wave(backend, 32);
-        // Static lifetime for the registered kernel's user_data. Fragment
-        // ordering is driver-defined, even for the same physical GPU.
         if (bits == (packed_a | packed_b | packed_c)) {
-            static Layout packed = {packed_b, packed_c, true};
-            static Layout paired = {packed_b, packed_c, true, true};
-            const auto dev       = ggml_backend_get_device(backend);
+            const auto dev = ggml_backend_get_device(backend);
             ggml_ext_vulkan_device_info info;
-            if (sizeof(sd_vulkan_shaders::attention_cm1_wave64) > 4 && api(dev)->device_info(dev, &info) &&
-                info.subgroup_max_size >= 64 && probe_wave(backend, 64) == packed_wave64)
-                return &paired;
-            return &packed;
+            const bool paired = sizeof(sd_vulkan_shaders::attention_cm1_wave64) > 4 && api(dev)->device_info(dev, &info) &&
+                                info.subgroup_max_size >= 64 && probe_wave(backend, 64) == packed_wave64;
+            return Layout{packed_b, packed_c, true, paired};
         }
-        static Layout layouts[] = {
-            {packed_b, packed_c}, {interleaved_b, packed_c}, {replicated_b, packed_c}, {packed_b, interleaved_c}, {interleaved_b, interleaved_c}, {replicated_b, interleaved_c}};
-        for (auto& layout : layouts)
-            if ((bits & ~packed_a) == (layout.input | layout.accumulator))
-                return &layout;
-        return nullptr;
+        const uint32_t input       = bits & (packed_b | interleaved_b | replicated_b);
+        const uint32_t accumulator = bits & (packed_c | interleaved_c);
+        if (!input || !accumulator)
+            return std::nullopt;
+        return Layout{input, accumulator};
     }
 
     static size_t packed_bytes(const ggml_tensor* v) {
@@ -251,7 +248,7 @@ namespace sd_vulkan_attention {
         const auto* v       = dst->src[2];
         const auto* mask    = dst->src[3];
         Parameters pc       = {uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2] / k->ne[2]), 0.f,
-                               mask ? uint32_t(mask->ne[1]) : 0u, mask ? uint32_t(mask->ne[2]) : 1u, 1.f, uint32_t(q->ne[2]), 0u};
+                         mask ? uint32_t(mask->ne[1]) : 0u, mask ? uint32_t(mask->ne[2]) : 1u, 1.f, uint32_t(q->ne[2]), 0u};
         if (count == 2)
             std::memcpy(&pc.output_scale, nodes[1]->op_params, sizeof(float));
         std::memcpy(&pc.scale, dst->op_params, sizeof(pc.scale));
@@ -270,9 +267,9 @@ namespace sd_vulkan_attention {
         const ggml_ext_vulkan_binding bindings[]      = {{q}, keys, packed, {nodes[count - 1]}, {mask ? mask : k}};
         ggml_ext_vulkan_pipeline pipeline             = tiled && layout.wave64
                                                             ? ggml_ext_vulkan_pipeline{"sd.attention_cm1_wave64.vulkan", attention_cm1_wave64, sizeof(attention_cm1_wave64),
-                                                                                       4, sizeof(pc), constants, 2, 64, true}
+                                                                           4, sizeof(pc), constants, 2, 64, true}
                                                             : ggml_ext_vulkan_pipeline{"sd.attention_cm1_amd.vulkan", attention_cm1_amd, sizeof(attention_cm1_amd),
-                                                                                       5, sizeof(pc), constants, 6, 32, true};
+                                                                           5, sizeof(pc), constants, 6, 32, true};
         if (layout.unrolled) {
             const bool wide     = q->ne[0] == 128;
             pipeline.name       = wide ? "sd.attention_cm1_unrolled_128.vulkan" : "sd.attention_cm1_unrolled_64.vulkan";
@@ -301,19 +298,28 @@ void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
     auto device = ggml_backend_get_device(backend);
     if (!available(device) || std::getenv("SD_VULKAN_DISABLE_CM1_ATTN"))
         return;
-    auto* layout = probe_layout(backend);
-    if (!layout) {
+    std::optional<Layout> probed;
+    try {
+        probed = probe_layout(backend);
+    } catch (const std::exception& error) {
+        LOG_WARN("%s: CM1 attention probe failed: %s", ggml_backend_name(backend), error.what());
+    }
+    if (!probed) {
         LOG_VERBOSE("%s: unsupported CM1 fragment layout, using native attention", ggml_backend_name(backend));
         return;
     }
     if (!sd_backend_is_radv(device)) {
         // Only the RDNA3 layout was run on that driver.
-        if (layout->input != replicated_b || layout->accumulator != interleaved_c) {
+        if (probed->input != replicated_b || probed->accumulator != interleaved_c) {
             LOG_VERBOSE("%s: CM1 attention was not tested with this driver and card, using native attention", ggml_backend_name(backend));
             return;
         }
-        layout->unrolled = true;
+        probed->unrolled = true;
     }
+    // One entry per device, kept for the registered kernel's user_data: fragment ordering is driver-defined, even for
+    // the same physical GPU. The caller serializes registration.
+    static std::map<ggml_backend_dev_t, Layout> layouts;
+    auto* layout = &layouts.insert_or_assign(device, *probed).first->second;
     LOG_VERBOSE("%s: CM1 attention Wave32, input=%s, accumulator=%s, paired Wave64=%s, matrix arrays=%s", ggml_backend_name(backend),
                 layout->input == packed_b ? "packed" : layout->input == interleaved_b ? "interleaved"
                                                                                       : "replicated",
