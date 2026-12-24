@@ -79,6 +79,11 @@ sd_vulkan_shader(mul_mat_i8_tensorwise_cm1 mul_mat_i8_tensorwise_cm1 ${SD_VK_CM1
 sd_vulkan_shader(mul_mat_i8_tensorwise_cm2 mul_mat_i8_tensorwise_cm2 ${SD_VK_CM2} -O)
 sd_vulkan_shader(mul_mat_i8_swiglu_split_cm2 mul_mat_i8_tensorwise_cm2 ${SD_VK_CM2} -O -DSPLIT_SWIGLU=1)
 sd_vulkan_shader(mul_mat_i8_residual_cm2 mul_mat_i8_tensorwise_cm2 ${SD_VK_CM2} -O -DRESIDUAL=1)
+# Flash attention on AMD. Compiled without -O like the other cooperative matrix shaders.
+sd_vulkan_shader(attention_cm1_amd attention_cm1_amd ${SD_VK_CM1})
+sd_vulkan_shader(attention_cm1_wave64 attention_cm1_wave64 ${SD_VK_CM1})
+sd_vulkan_shader(attention_cm1_probe attention_cm1_probe ${SD_VK_CM1})
+sd_vulkan_shader(attention_pack_v attention_pack_v ${SD_VK_CM1} -O)
 # SageAttention, registered only for --sage-attn. Compiled without -O like the other cooperative matrix shaders.
 sd_vulkan_shader(sage_stats sage_pack ${SD_VK_CM1} -O -DSTATS)
 sd_vulkan_shader(sage_pack_qk sage_pack ${SD_VK_CM1} -O)
@@ -104,6 +109,6 @@ sd_vulkan_shader(rms_rope_sage_k_split rms_rope_sage ${SD_VK_FP8} -DPACK_KEY -DS
 sd_vulkan_shader(sage_mean sage_mean ${SD_VK_CM1})
 add_custom_target(sd-vulkan-shaders DEPENDS ${SD_VULKAN_HEADERS})
 add_dependencies(${SD_LIB} sd-vulkan-shaders)
-target_sources(${SD_LIB} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rope.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/int8.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/modulate.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/rms_affine.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/sage.cpp")
+target_sources(${SD_LIB} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rope.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/int8.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/modulate.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/rms_affine.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/sage.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/attention.cpp")
 target_include_directories(${SD_LIB} PRIVATE "${SD_VULKAN_GENERATED}")
 target_compile_definitions(${SD_LIB} PRIVATE SD_VULKAN_SAGE)

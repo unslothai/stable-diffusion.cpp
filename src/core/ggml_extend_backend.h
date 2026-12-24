@@ -87,6 +87,7 @@ private:
 
 bool sd_backend_is(ggml_backend_t backend, const std::string& name);
 bool sd_backend_is_cpu(ggml_backend_t backend);
+bool sd_backend_is_amd_vulkan(ggml_backend_dev_t device);
 
 // CPU weight repacking into ggml extra buffers (MUL_MAT-only, so only weights tagged matmul-only). SD_CPU_REPACK=0 disables.
 bool sd_cpu_weight_repack_enabled();
