@@ -20,34 +20,37 @@ struct Case {
     int tail;      // 0 none, 1 cast f16, 2 scale + cast f16, 3 cpy into f16 view
     int rope_out;  // also mark the f32 rope result as a graph output
     int permuted;  // x is a permuted (non-contiguous) view
+    int fused;     // the norm has to run inside the fused kernel
 };
 
-static ggml_backend_t g_metal;
+static ggml_backend_t g_metal, g_cpu;
 static int g_fail = 0;
 
 struct Built {
-    ggml_context* ctx;
+    ggml_context *leafs, *ctx;
     ggml_cgraph* gf;
-    ggml_tensor *in, *w, *pe, *rope, *out, *dst_holder;
+    ggml_tensor *in, *w, *pe, *norm, *rope, *out, *dst_holder;
 };
 
 static Built build(const Case& c) {
     ggml_init_params p = {64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true};
     Built b{};
-    b.ctx = ggml_init(p);
+    b.leafs = ggml_init(p);
+    b.ctx   = ggml_init(p);
     auto ctx = b.ctx;
     if (c.permuted)
-        b.in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.d, c.tokens, c.heads, c.batch);
+        b.in = ggml_new_tensor_4d(b.leafs, GGML_TYPE_F32, c.d, c.tokens, c.heads, c.batch);
     else
-        b.in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.d, c.heads, c.tokens, c.batch);
+        b.in = ggml_new_tensor_4d(b.leafs, GGML_TYPE_F32, c.d, c.heads, c.tokens, c.batch);
     ggml_set_input(b.in);
-    b.pe = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, c.rot_half, c.tokens);
+    b.pe = ggml_new_tensor_4d(b.leafs, GGML_TYPE_F32, 2, 2, c.rot_half, c.tokens);
     ggml_set_input(b.pe);
     ggml_tensor* x = c.permuted ? ggml_permute(ctx, b.in, 0, 2, 1, 3) : b.in;
     if (c.norm) {
-        b.w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.d);
+        b.w = ggml_new_tensor_1d(b.leafs, GGML_TYPE_F32, c.d);
         ggml_set_input(b.w);
-        x = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), b.w);
+        b.norm = ggml_rms_norm(ctx, x, 1e-6f);
+        x      = ggml_mul(ctx, b.norm, b.w);
     }
     ggml_tensor* inputs[] = {x, b.pe};
     int32_t il = c.interleaved;
@@ -62,7 +65,7 @@ static Built build(const Case& c) {
     else if (c.tail == 2)
         out = ggml_cast(ctx, ggml_scale(ctx, out, 0.125f), GGML_TYPE_F16);
     else if (c.tail == 3) {
-        b.dst_holder = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, ggml_nelements(out) + 64);
+        b.dst_holder = ggml_new_tensor_1d(b.leafs, GGML_TYPE_F16, ggml_nelements(out) + 64);
         ggml_set_input(b.dst_holder);
         auto view = ggml_view_3d(ctx, b.dst_holder, out->ne[0], out->ne[1], out->ne[2], out->ne[0] * 2,
                                  out->ne[0] * out->ne[1] * 2, 64 * 2);
@@ -95,7 +98,7 @@ static std::vector<float> read_f32(ggml_tensor* t) {
     return v;
 }
 
-// The graph runs on the GPU backend alone, so nothing falls back to the CPU; the reference is computed in double precision.
+// Through the scheduler, as sd.cpp does: ggml_backend_graph_compute never fuses.
 static bool run(const Case& c, const std::vector<float>& in, const std::vector<float>& w, const std::vector<float>& pe, std::vector<float>& out) {
     Built b = build(c);
     for (int i = 0; i < ggml_graph_n_nodes(b.gf); ++i) {
@@ -105,10 +108,11 @@ static bool run(const Case& c, const std::vector<float>& in, const std::vector<f
             std::printf("%-28s %s: this GPU cannot run %s\n", c.name, skip ? "SKIP" : "FAIL", ggml_op_name(n->op));
             g_fail += !skip;
             ggml_free(b.ctx);
+            ggml_free(b.leafs);
             return false;
         }
     }
-    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(b.ctx, g_metal);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(b.leafs, g_metal);
     ggml_backend_tensor_set(b.in, in.data(), 0, in.size() * 4);
     ggml_backend_tensor_set(b.pe, pe.data(), 0, pe.size() * 4);
     if (b.w)
@@ -117,8 +121,16 @@ static bool run(const Case& c, const std::vector<float>& in, const std::vector<f
         std::vector<uint8_t> z(ggml_nbytes(b.dst_holder), 0);
         ggml_backend_tensor_set(b.dst_holder, z.data(), 0, z.size());
     }
-    if (ggml_backend_graph_compute(g_metal, b.gf) != GGML_STATUS_SUCCESS) {
-        std::printf("%-28s compute failed\n", c.name);
+    ggml_backend_t backends[] = {g_metal, g_cpu};
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 64, false, false);
+    if (ggml_backend_sched_graph_compute(sched, b.gf) != GGML_STATUS_SUCCESS || ggml_backend_sched_get_n_splits(sched) != 1) {
+        std::printf("%-28s FAIL: did not run on the GPU alone\n", c.name);
+        std::exit(1);
+    }
+    // Only a fused norm gets no memory of its own.
+    const bool fused = b.norm && !b.norm->data, want_fused = c.fused && !std::getenv("GGML_METAL_FUSION_DISABLE");
+    if (fused != want_fused) {
+        std::printf("%-28s FAIL: %s\n", c.name, fused ? "fused" : "not fused");
         g_fail++;
     }
     out = read_f32(b.out);
@@ -126,8 +138,10 @@ static bool run(const Case& c, const std::vector<float>& in, const std::vector<f
         auto r = read_f32(b.rope);
         out.insert(out.end(), r.begin(), r.end());
     }
+    ggml_backend_sched_free(sched);
     ggml_backend_buffer_free(buf);
     ggml_free(b.ctx);
+    ggml_free(b.leafs);
     return true;
 }
 
@@ -168,29 +182,30 @@ int main() {
         std::printf("no GPU backend\n");
         return 2;
     }
+    g_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     std::printf("gpu backend: %s, fusion_disable=%s\n", ggml_backend_name(g_metal), std::getenv("GGML_METAL_FUSION_DISABLE") ? "1" : "0");
     sd_ggml_register_extensions(g_metal);
 
     const Case cases[] = {
-        {"plain_d128", 128, 4, 8, 1, 64, 0, 0, 0, 0, 0},
-        {"plain_d128_interleaved", 128, 4, 8, 1, 64, 1, 0, 0, 0, 0},
-        {"partial_rot24", 128, 4, 8, 1, 24, 0, 0, 0, 0, 0},
-        {"partial_rot24_interleaved", 128, 4, 8, 1, 24, 1, 0, 0, 0, 0},
-        {"batch2_permuted", 64, 3, 17, 2, 32, 0, 0, 0, 0, 1},
-        {"d66_odd_quads", 66, 2, 5, 1, 33, 0, 0, 0, 0, 0},
-        {"plain_d2048", 2048, 2, 4, 1, 1024, 0, 0, 0, 0, 0},
-        {"fused_norm", 128, 24, 64, 1, 64, 0, 1, 0, 0, 0},
-        {"fused_norm_interleaved", 128, 24, 64, 1, 64, 1, 1, 0, 0, 0},
-        {"fused_norm_cast_f16", 128, 24, 64, 1, 64, 0, 1, 1, 0, 0},
-        {"fused_norm_scale_cast", 128, 24, 64, 1, 64, 1, 1, 2, 0, 0},
-        {"fused_norm_cpy_view", 128, 8, 16, 1, 64, 0, 1, 3, 0, 0},
-        {"fused_rope_out_scale_cast", 128, 8, 16, 1, 64, 0, 1, 2, 1, 0},
-        {"fused_rope_out_cast", 128, 8, 16, 1, 64, 0, 1, 1, 1, 0},
-        {"fused_partial_batch2", 128, 6, 33, 2, 40, 0, 1, 1, 0, 0},
-        {"fused_permuted", 128, 6, 9, 1, 64, 0, 1, 0, 0, 1},
-        {"fused_d1024", 1024, 2, 8, 1, 512, 0, 1, 1, 0, 0},
-        {"fused_d2048_too_wide", 2048, 2, 4, 1, 1024, 0, 1, 1, 0, 0},
-        {"fused_d66_not_quad", 66, 2, 5, 1, 33, 0, 1, 0, 0, 0},
+        {"plain_d128", 128, 4, 8, 1, 64, 0, 0, 0, 0, 0, 0},
+        {"plain_d128_interleaved", 128, 4, 8, 1, 64, 1, 0, 0, 0, 0, 0},
+        {"partial_rot24", 128, 4, 8, 1, 24, 0, 0, 0, 0, 0, 0},
+        {"partial_rot24_interleaved", 128, 4, 8, 1, 24, 1, 0, 0, 0, 0, 0},
+        {"batch2_permuted", 64, 3, 17, 2, 32, 0, 0, 0, 0, 1, 0},
+        {"d66_odd_quads", 66, 2, 5, 1, 33, 0, 0, 0, 0, 0, 0},
+        {"plain_d2048", 2048, 2, 4, 1, 1024, 0, 0, 0, 0, 0, 0},
+        {"fused_norm", 128, 24, 64, 1, 64, 0, 1, 0, 0, 0, 1},
+        {"fused_norm_interleaved", 128, 24, 64, 1, 64, 1, 1, 0, 0, 0, 1},
+        {"fused_norm_cast_f16", 128, 24, 64, 1, 64, 0, 1, 1, 0, 0, 1},
+        {"fused_norm_scale_cast", 128, 24, 64, 1, 64, 1, 1, 2, 0, 0, 1},
+        {"fused_norm_cpy_view", 128, 8, 16, 1, 64, 0, 1, 3, 0, 0, 1},
+        {"unfused_rope_out_scale_cast", 128, 8, 16, 1, 64, 0, 1, 2, 1, 0, 0},
+        {"unfused_rope_out_cast", 128, 8, 16, 1, 64, 0, 1, 1, 1, 0, 0},
+        {"fused_partial_batch2", 128, 6, 33, 2, 40, 0, 1, 1, 0, 0, 1},
+        {"fused_permuted", 128, 6, 9, 1, 64, 0, 1, 0, 0, 1, 1},
+        {"fused_d1024", 1024, 2, 8, 1, 512, 0, 1, 1, 0, 0, 1},
+        {"unfused_d2048_too_wide", 2048, 2, 4, 1, 1024, 0, 1, 1, 0, 0, 0},
+        {"unfused_d66_not_quad", 66, 2, 5, 1, 33, 0, 1, 0, 0, 0, 0},
     };
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -224,6 +239,7 @@ int main() {
         std::printf("%-28s worst %.2e rms %.2e  second output %.2e  %s\n", c.name, worst[0], std::sqrt(sum[0] / want.size()), worst[1], ok ? "OK" : "FAIL");
     }
     std::printf("RESULT %s (%d failures, %d cases ran)\n", g_fail || !ran ? "FAIL" : "PASS", g_fail, ran);
+    ggml_backend_free(g_cpu);
     ggml_backend_free(g_metal);
     return g_fail || !ran ? 1 : 0;
 }
