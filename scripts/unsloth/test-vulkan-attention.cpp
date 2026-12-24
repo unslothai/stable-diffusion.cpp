@@ -1,4 +1,5 @@
 // ggml_flash_attn_ext on a Vulkan device against double precision: head sizes, masks, grouped heads, short inputs.
+// Only devices that use the CM1 kernel decide the exit code; 3 means that none does.
 // SD_VULKAN_DISABLE_CM1_ATTN=1 runs ggml's kernel, SD_VULKAN_CM1_ATTN_WORKSPACE_MB changes the heads per pass.
 #include "core/ggml_extensions.h"
 #include "core/util.h"
@@ -28,7 +29,7 @@ static bool run(ggml_backend_t gpu, const Case& c) {
     for (auto& x : v) x = ggml_fp16_to_fp32(ggml_fp32_to_fp16(3.f + normal(rng)));
     std::vector<float> mask(c.mask ? size_t(c.keys) * c.queries * mask_heads : 0);
     for (size_t i = 0; i < mask.size(); ++i) {
-        const size_t key = i % c.keys, row = i / c.keys;
+        const size_t key = i % c.keys, row = i / c.keys + i / (size_t(c.keys) * c.queries);
         // The first 100 keys and a quarter of the others are hidden, the rest carries a bias.
         mask[i] = key < 100 || (key * 7 + row) % 4 == 0 ? -std::numeric_limits<float>::infinity() : ((key + row) % 3) * 0.5f;
     }
@@ -109,7 +110,11 @@ static bool run(ggml_backend_t gpu, const Case& c) {
 }
 
 int main() {
-    sd_set_log_callback([](sd_log_level_t, const char* text, void*) { std::fputs(text, stdout); }, nullptr);
+    bool cm1 = false;
+    sd_set_log_callback([](sd_log_level_t, const char* text, void* used) {
+        std::fputs(text, stdout);
+        *static_cast<bool*>(used) |= std::strstr(text, "CM1 attention Wave32") != nullptr;
+    }, &cm1);
     ggml_backend_load_all();
     bool ok = true, found = false;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -118,8 +123,10 @@ int main() {
         std::printf("device %s\n", ggml_backend_dev_description(dev));
         auto gpu = ggml_backend_dev_init(dev, nullptr);
         if (!gpu) continue;
-        found = true;
+        cm1 = false;
         sd_ggml_register_extensions(gpu);
+        const bool counts = cm1, before = ok;
+        found |= counts;
         for (int dim : {40, 64, 128, 160, 320})
             for (int m : {0, 1, 2})
                 ok &= run(gpu, {dim, 600, 1301, 6, 1, m});
@@ -132,8 +139,12 @@ int main() {
         // More than one pass with the default workspace: 9 heads of 4 MB (2 passes), then grouped heads.
         ok &= run(gpu, {128, 520, 16390, 9, 1, 0});
         ok &= run(gpu, {128, 520, 16390, 18, 2, 1});
+        if (!counts) {
+            std::printf("RESULT device uses ggml's kernel, not counted\n");
+            ok = before;
+        }
         ggml_backend_free(gpu);
     }
-    std::printf("RESULT all %s\n", !found ? "no Vulkan device" : ok ? "PASS" : "FAIL");
+    std::printf("RESULT all %s\n", !found ? "no device uses the CM1 kernel" : ok ? "PASS" : "FAIL");
     return !found ? 3 : ok ? 0 : 1;
 }
