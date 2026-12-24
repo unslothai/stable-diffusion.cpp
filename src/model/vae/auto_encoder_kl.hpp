@@ -818,6 +818,10 @@ struct AutoEncoderKL : public VAE {
         if (setting != nullptr && atoi(setting) == 0) {
             return false;
         }
+        // SD 1.x / 2.x: the first pass misjudges their VAE, tiles would be further off than on their own. SD3 is untested.
+        if (!sd_version_is_sdxl(version) && !sd_version_uses_flux_vae(version) && !sd_version_uses_flux2_vae(version)) {
+            return false;
+        }
         if (ae.has_video_decoder() || latent.dim() < 3 || latent.numel() != latent.shape()[0] * latent.shape()[1] * latent.shape()[2]) {
             return false;
         }

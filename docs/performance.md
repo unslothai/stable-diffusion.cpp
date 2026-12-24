@@ -69,7 +69,7 @@ pixels per axis (or the full axis when it is smaller) are rejected. Encoding and
 decoding use the same spatial sizes, without an additional encoding multiplier.
 Inputs that fit within a tile are processed as one tile.
 
-VAEs with group norm (SD, SDXL, SD3, FLUX, Z-Image) normalize every tile with the
+The VAEs of SDXL, FLUX and Z-Image normalize every tile with the
 statistics of the whole picture, so tiles keep its colours. They then need less
 overlap: the default of 0.5 becomes 0.25. `SD_TILE_SHARED_NORM=0` restores tiles
 that are normalized on their own.
