@@ -1,0 +1,71 @@
+# Builds the Apple Silicon bundle the way unsloth-sd-prebuilt.yml does (Metal, our ggml patches) on every change, and
+# runs the Metal and loader tests. CI's own macOS job (build.yml) has neither the patches nor these tests.
+name: macOS Metal
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: &paths
+      - ".github/workflows/unsloth-macos-metal.yml"
+      - ".github/workflows/unsloth-sd-prebuilt.yml"
+      - "scripts/unsloth/ggml-patches/**"
+      - "scripts/unsloth/test-*.cpp"
+      - "scripts/unsloth/assert_macho_minos.sh"
+      - "ggml"
+      - "**/CMakeLists.txt"
+      - "**/*.h"
+      - "**/*.hpp"
+      - "**/*.c"
+      - "**/*.cpp"
+      - "**/*.m"
+      - "**/*.mm"
+      - "**/*.metal"
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  macos-metal:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - name: ggml with our patches
+        run: |
+          set -eux
+          git submodule update --init --recursive --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+
+      - name: Build with the release's options
+        run: |
+          set -eux
+          # Read from the release workflow, so the two cannot drift apart.
+          DEFINES="$(sed -n '/label: Darwin-macOS-arm64/,/defines:/s/.*defines: "\(.*\)"/\1/p' .github/workflows/unsloth-sd-prebuilt.yml)"
+          case "$DEFINES" in *-DSD_METAL=ON*) ;; *) echo "::error::release options not found"; exit 1 ;; esac
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF \
+            -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_LIBS=ON \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=@loader_path $DEFINES
+          cmake --build build -j "$(sysctl -n hw.logicalcpu)" --target sd-cli sd-server
+          bash scripts/unsloth/assert_macho_minos.sh build/bin arm64 "$(echo "$DEFINES" | sed -E 's/.*DEPLOYMENT_TARGET=([0-9.]+).*/\1/')"
+          build/bin/sd-cli --version
+
+      - name: Metal and loader tests
+        run: |
+          set -eux
+          for t in metal-rope loader-wait; do
+            clang++ -O2 -std=c++17 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include "scripts/unsloth/test-$t.cpp" \
+              -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-$t"
+          done
+          # Metal compiles its kernels when it starts, so this also catches a patch that breaks one.
+          "$RUNNER_TEMP/test-metal-rope"
+          GGML_METAL_FUSION_DISABLE=1 "$RUNNER_TEMP/test-metal-rope"
+          "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 3000
