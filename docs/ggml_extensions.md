@@ -517,7 +517,7 @@ the application's compiled CUDA target as well as the physical device.
 `sd_ggml_register_vulkan_sage` when SageAttention is requested, because it submits a layout probe. FP8 matrix
 shapes come from `scripts/unsloth/ggml-patches/0092`.
 
-CPU, HIP, MUSA, and Vulkan do not implement this NVIDIA-specific kernel. Existing
+CPU, HIP, MUSA, and other backends have no SageAttention kernel. Existing
 model-level capability checks retain flash/default attention for unsupported
 layers; a custom Sage node itself does not silently change algorithms.
 
