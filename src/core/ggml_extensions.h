@@ -5,6 +5,13 @@
 
 void sd_ggml_register_extensions(ggml_backend_t backend);
 
+// Registers the Vulkan SageAttention kernels on first use, false when the device has no matching cooperative
+// matrices. Called only when SageAttention is requested: it submits a small layout probe.
+bool sd_ggml_register_vulkan_sage(ggml_backend_t backend);
+
+// Whether those kernels read a chunked QKV projection without joining it first.
+bool sd_ggml_vulkan_sage_reads_chunks(ggml_backend_t backend);
+
 #ifndef SD_USE_UPSTREAM_GGML
 #include "ggml-ext.h"
 
@@ -112,13 +119,6 @@ bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* 
 
 // Also F32 or F16 views with contiguous rows and arbitrary higher strides, read by the Vulkan kernels.
 bool sd_ggml_sage_attn_describe_views(const ggml_tensor* node, SDSageAttentionParams* params);
-
-// Registers the Vulkan SageAttention kernels on first use, false when the device has no matching cooperative
-// matrices. Called only when SageAttention is requested: it submits a small layout probe.
-bool sd_ggml_register_vulkan_sage(ggml_backend_t backend);
-
-// Whether those kernels read a chunked QKV projection without joining it first.
-bool sd_ggml_vulkan_sage_reads_chunks(ggml_backend_t backend);
 
 struct SDSolAttentionParams {
     float scale;

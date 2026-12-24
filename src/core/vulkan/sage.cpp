@@ -7,7 +7,7 @@
 #include "rms_rope_sage_q.h"
 #include "rms_rope_sage_sums.h"
 #include "rms_rope_sage_sums_split.h"
-#include "rope.hpp"
+#include "rope.h"
 #include "sage_cm1_k16.h"
 #include "sage_cm1_k16_fp8.h"
 #include "sage_cm1_k16_fp8_half.h"
@@ -688,6 +688,7 @@ namespace sd_vulkan_sage {
         }
     }
 
+    static std::mutex kernels_mutex;
     static std::map<ggml_backend_dev_t, Kernel> kernels;
 
     static void register_kernel(ggml_backend_t backend) {
@@ -783,9 +784,8 @@ namespace sd_vulkan_sage {
 }
 
 bool sd_ggml_register_vulkan_sage(ggml_backend_t backend) {
-    static std::mutex mutex;
     static std::map<ggml_backend_dev_t, bool> registered;
-    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<std::mutex> lock(sd_vulkan_sage::kernels_mutex);
     auto device     = ggml_backend_get_device(backend);
     const auto done = registered.emplace(device, false);
     if (done.second) {
@@ -797,6 +797,7 @@ bool sd_ggml_register_vulkan_sage(ggml_backend_t backend) {
 
 bool sd_ggml_vulkan_sage_reads_chunks(ggml_backend_t backend) {
     using namespace sd_vulkan_sage;
+    std::lock_guard<std::mutex> lock(kernels_mutex);
     const auto it = kernels.find(ggml_backend_get_device(backend));
     return it != kernels.end() && split_enabled() && use_paired_kv(it->second, it->second.select(GGML_SAGE_ATTN_AUTO));
 }

@@ -1,4 +1,4 @@
-#include "rope.hpp"
+#include "rope.h"
 #include "core/ggml_extensions.h"
 #include "rms_rope_apply.h"
 #include "rms_rope_cast.h"

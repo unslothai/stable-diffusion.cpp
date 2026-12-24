@@ -1,4 +1,5 @@
-#pragma once
+#ifndef __SD_CORE_VULKAN_ROPE_H__
+#define __SD_CORE_VULKAN_ROPE_H__
 
 #include "ggml-ext-vulkan.h"
 
@@ -9,3 +10,5 @@ namespace sd_vulkan_rope {
     // asks for 32 lanes itself, so the device default may differ.
     bool fused_supports(ggml_backend_dev_t device, const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* rope, bool sized = false);
 }
+
+#endif
