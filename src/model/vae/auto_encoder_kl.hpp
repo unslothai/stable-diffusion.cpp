@@ -707,6 +707,7 @@ struct AutoEncoderKL : public VAE {
     // The early layers (at the latent's resolution) hold about 3 feature maps, a tile about 8 of its own at full
     // resolution: up to this many tile areas they need no more memory than one tile.
     static constexpr int64_t HEAD_MAX_TILES = 21;
+    static constexpr int64_t HEAD_ATTN_ROWS = 512;
     enum class DecodePart { ALL,
                             HEAD,
                             TAIL };
@@ -774,7 +775,10 @@ struct AutoEncoderKL : public VAE {
     }
 
     ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
-        ggml_cgraph* gf = ggml_new_graph(compute_ctx);
+        // Up to 4 tokens per latent (FLUX.2) and 6 nodes per HEAD_ATTN_ROWS tokens.
+        ggml_cgraph* gf = decode_part == DecodePart::HEAD
+                              ? new_graph_custom(VAE_GRAPH_SIZE + z_tensor.shape()[0] * z_tensor.shape()[1] * 32 / HEAD_ATTN_ROWS)
+                              : ggml_new_graph(compute_ctx);
         ggml_tensor* z  = make_input(z_tensor);
 
         auto runner_ctx = get_context();
@@ -789,7 +793,7 @@ struct AutoEncoderKL : public VAE {
             out = ae.encode(&runner_ctx, z);
         } else if (decode_part == DecodePart::HEAD) {
             // One score matrix over the whole latent would be many times larger than everything else here.
-            runner_ctx.attn_max_rows = 512;
+            runner_ctx.attn_max_rows = HEAD_ATTN_ROWS;
             out                      = ae.decode_head(&runner_ctx, z, true);
         } else if (decode_part == DecodePart::TAIL) {
             out = ae.decode_tail(&runner_ctx, z);
