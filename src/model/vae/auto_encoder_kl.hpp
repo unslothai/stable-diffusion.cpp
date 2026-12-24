@@ -876,8 +876,9 @@ struct AutoEncoderKL : public VAE {
     }
 
     void end_tiles() override {
-        tile_stats_active = false;
-        decode_part       = DecodePart::ALL;
+        tile_stats_active    = false;
+        tile_stats.recording = false;
+        decode_part          = DecodePart::ALL;
     }
 
     sd::Tensor<float> _compute(const int n_threads,

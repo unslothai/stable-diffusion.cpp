@@ -163,6 +163,15 @@ protected:
         // Full-width axes wrap in convolutions; split axes wrap between tiles.
         set_circular_axes(circular_x && p_tile_size_w >= latent_width,
                           circular_y && p_tile_size_h >= latent_height);
+        struct TilesGuard {
+            VAE& vae;
+            bool circular_x;
+            bool circular_y;
+            ~TilesGuard() {
+                vae.end_tiles();
+                vae.set_circular_axes(circular_x, circular_y);
+            }
+        } tiles_guard{*this, original_circular_x, original_circular_y};
         const bool several_tiles = p_tile_size_w < latent_width || p_tile_size_h < latent_height;
         sd::Tensor<float> tile_input;
         if (several_tiles && !circular_x && !circular_y &&
@@ -175,20 +184,17 @@ protected:
                 tile_overlap_factor = overlap;
             }
         }
-        auto output = ::process_tiles_2d(tile_input.empty() ? input : tile_input,
-                                         output_width,
-                                         output_height,
-                                         scale,
-                                         p_tile_size_w,
-                                         p_tile_size_h,
-                                         tile_overlap_factor,
-                                         circular_x && p_tile_size_w < latent_width,
-                                         circular_y && p_tile_size_h < latent_height,
-                                         on_processing,
-                                         silent);
-        end_tiles();
-        set_circular_axes(original_circular_x, original_circular_y);
-        return output;
+        return ::process_tiles_2d(tile_input.empty() ? input : tile_input,
+                                  output_width,
+                                  output_height,
+                                  scale,
+                                  p_tile_size_w,
+                                  p_tile_size_h,
+                                  tile_overlap_factor,
+                                  circular_x && p_tile_size_w < latent_width,
+                                  circular_y && p_tile_size_h < latent_height,
+                                  on_processing,
+                                  silent);
     }
 
 public:
