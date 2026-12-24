@@ -264,6 +264,14 @@ ggml_tensor* ggml_ext_layer_norm(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* b,
                                  float eps = EPS);
 
+// Group norm that records its statistics, or applies the recorded ones (see GroupNormStats).
+ggml_tensor* ggml_ext_group_norm_shared(GGMLRunnerContext* runner_ctx,
+                                        ggml_tensor* x,
+                                        ggml_tensor* w,
+                                        ggml_tensor* b,
+                                        int num_groups,
+                                        float eps);
+
 ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* x,
                                  ggml_tensor* w,

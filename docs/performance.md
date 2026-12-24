@@ -69,6 +69,11 @@ pixels per axis (or the full axis when it is smaller) are rejected. Encoding and
 decoding use the same spatial sizes, without an additional encoding multiplier.
 Inputs that fit within a tile are processed as one tile.
 
+The VAEs of SDXL, FLUX and Z-Image normalize every tile with the
+statistics of the whole picture, so tiles keep its colours. They then need less
+overlap: the default of 0.5 becomes 0.25. `SD_TILE_SHARED_NORM=0` restores tiles
+that are normalized on their own.
+
 For a 512x512 image with the default 50% overlap, both encoding and decoding use
 3x3 tiles. A 256-pixel tile corresponds to 32 latent pixels for an 8x VAE, 16 for
 a 16x VAE, and 8 for a 32x VAE. Smaller tiles reduce each graph's memory demand,

@@ -2,6 +2,7 @@
 #define __SD_RUNTIME_TILING_H__
 
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include "core/tensor.hpp"
@@ -43,6 +44,9 @@ sd::Tensor<float> process_tiles_2d_batched(const sd::Tensor<float>& input,
                                            const TileBatchSizeCallback& batch_size,
                                            const TileBatchProcessCallback& on_processing,
                                            bool silent = false);
+
+// Splits an axis into the fewest parts of nearly equal size that do not overlap: {offset, size}, size <= max_size.
+std::vector<std::pair<int, int>> sd_tiling_split_axis(int dimension, int max_size);
 
 // tile_size adjusted so tiles never barely overlap; max_tile_size > 0 (OOM retry) caps it, never below 4.
 int sd_tiling_seam_safe_tile_size(int small_dim, int tile_size, float tile_overlap_factor, int max_tile_size = 0);

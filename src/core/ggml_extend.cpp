@@ -917,7 +917,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         if (mask == nullptr) {
             const int64_t row_elems = L_k * q->ne[2] * q->ne[3];
             chunk                   = std::max<int64_t>(1, (int64_t(1) << 29) / std::max<int64_t>(1, row_elems));
-            chunk                   = std::min(chunk, L_q);
+            chunk                   = std::min({chunk, L_q, runner_ctx->attn_max_rows});
             chunk                   = attention_query_chunk_for_backend(runner_ctx->backend, q, k, v, chunk);
         }
         chunk = std::max<int64_t>(1, chunk);
@@ -1151,6 +1151,51 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
         x = ggml_add_inplace(ctx, x, b);
     }
     return x;
+}
+
+ggml_tensor* ggml_ext_group_norm_shared(GGMLRunnerContext* runner_ctx,
+                                        ggml_tensor* x,
+                                        ggml_tensor* w,
+                                        ggml_tensor* b,
+                                        int num_groups,
+                                        float eps) {
+    auto ctx               = runner_ctx->ggml_ctx;
+    GroupNormStats& stats  = *runner_ctx->group_norm_stats;
+    const int64_t channels = x->ne[2];
+    GGML_ASSERT(x->ne[3] == 1 && channels % num_groups == 0);
+    if (stats.recording) {
+        if (!ggml_is_contiguous(x)) {
+            x = ggml_cont(ctx, x);
+        }
+        const int64_t count = x->ne[0] * x->ne[1] * (channels / num_groups);
+        auto groups         = ggml_reshape_3d(ctx, x, count, 1, num_groups);
+        auto mean           = ggml_reshape_1d(ctx, ggml_mean(ctx, groups), num_groups);
+        auto squares        = ggml_reshape_1d(ctx, ggml_mul_mat(ctx, groups, groups), num_groups);
+        auto both           = ggml_concat(ctx, mean, squares, 0);
+        stats.recorded      = stats.recorded == nullptr ? both : ggml_concat(ctx, stats.recorded, both, 0);
+        stats.counts.push_back(count);
+        stats.epsilons.push_back(eps);
+        GroupNormStats::Norm norm;
+        norm.channels = channels;
+        stats.norms.push_back(std::move(norm));
+        return ggml_ext_group_norm(runner_ctx, x, w, b, num_groups, eps);
+    }
+    GGML_ASSERT(stats.next < stats.norms.size());
+    const auto& norm = stats.norms[stats.next++];
+    GGML_ASSERT(norm.channels == channels && static_cast<int64_t>(norm.mean.size()) == channels);
+    auto mean  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, channels, 1);
+    auto scale = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, channels, 1);
+    runner_ctx->set_backend_tensor_data(mean, norm.mean.data());
+    runner_ctx->set_backend_tensor_data(scale, norm.inv_std.data());
+    // (x - mean) * inv_std * w + b as one multiply and one add over the picture.
+    if (w != nullptr) {
+        scale = ggml_mul(ctx, scale, ggml_reshape_4d(ctx, w, 1, 1, channels, 1));
+    }
+    auto shift = ggml_neg(ctx, ggml_mul(ctx, mean, scale));
+    if (b != nullptr) {
+        shift = ggml_add(ctx, shift, ggml_reshape_4d(ctx, b, 1, 1, channels, 1));
+    }
+    return ggml_add_inplace(ctx, ggml_mul(ctx, x, scale), shift);
 }
 
 bool ggml_ext_group_norm_batches_dim3(ggml_backend_t backend) {
