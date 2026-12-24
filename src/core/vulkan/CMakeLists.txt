@@ -81,6 +81,8 @@ sd_vulkan_shader(mul_mat_i8_swiglu_split_cm2 mul_mat_i8_tensorwise_cm2 ${SD_VK_C
 sd_vulkan_shader(mul_mat_i8_residual_cm2 mul_mat_i8_tensorwise_cm2 ${SD_VK_CM2} -O -DRESIDUAL=1)
 # Flash attention on AMD. Compiled without -O like the other cooperative matrix shaders.
 sd_vulkan_shader(attention_cm1_amd attention_cm1_amd ${SD_VK_CM1})
+sd_vulkan_shader(attention_cm1_unrolled_64 attention_cm1_unrolled ${SD_VK_CM1} -DDIM=64)
+sd_vulkan_shader(attention_cm1_unrolled_128 attention_cm1_unrolled ${SD_VK_CM1} -DDIM=128)
 sd_vulkan_shader(attention_cm1_wave64 attention_cm1_wave64 ${SD_VK_CM1})
 sd_vulkan_shader(attention_cm1_probe attention_cm1_probe ${SD_VK_CM1})
 sd_vulkan_shader(attention_pack_v attention_pack_v ${SD_VK_CM1} -O)

@@ -374,6 +374,11 @@ bool sd_backend_is_amd_vulkan(ggml_backend_dev_t device) {
            name.find("radv") != std::string::npos;
 }
 
+bool sd_backend_is_radv(ggml_backend_dev_t device) {
+    return sd_backend_is_amd_vulkan(device) &&
+           lower_copy(ggml_backend_dev_description(device)).find("radv") != std::string::npos;
+}
+
 static std::string get_default_backend_name() {
     ggml_backend_load_all_once();
     // should pick the same backend preference as ggml_backend_init_best

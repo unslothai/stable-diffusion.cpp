@@ -1,0 +1,180 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+// Same algorithm and layout constants as attention_cm1_amd.comp, for drivers whose compiler crashes on cooperative
+// matrix arrays (AMD's own driver, Windows). Every matrix is a variable of its own, so the head size is fixed at build time.
+#if DIM == 128
+#define EACH_CHANNEL(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#define EACH_CHANNEL_KEY(M, t) M(0, t) M(1, t) M(2, t) M(3, t) M(4, t) M(5, t) M(6, t) M(7, t)
+#elif DIM == 64
+#define EACH_CHANNEL(M) M(0) M(1) M(2) M(3)
+#define EACH_CHANNEL_KEY(M, t) M(0, t) M(1, t) M(2, t) M(3, t)
+#endif
+#define EACH_KEY(M) M(0) M(1) M(2) M(3)
+
+const uint KEYS = 64;
+layout(constant_id = 2) const uint INPUT_LAYOUT = 1;
+layout(constant_id = 3) const uint ACC_LAYOUT   = 8;
+layout(constant_id = 4) const bool MASKED       = false;
+
+const uint CHANNEL_TILES = DIM / 16;
+const uint KEY_TILES     = KEYS / 16;
+const uint STRIDE        = CHANNEL_TILES * 2 + 1;
+const bool REPLICATED    = INPUT_LAYOUT == 4;
+const bool INPUT_ODD     = INPUT_LAYOUT == 2;
+const bool ACC_ODD       = ACC_LAYOUT == 16;
+layout(binding = 0, std430) readonly buffer Q {
+    vec4 q[];
+};
+layout(binding = 1, std430) readonly buffer K {
+    uvec4 k[];
+};
+layout(binding = 2, std430) readonly buffer Packed {
+    uvec4 packed_v[];
+};
+layout(binding = 3, std430) writeonly buffer D {
+    float dst[];
+};
+layout(binding = 4, std430) readonly buffer Mask {
+    float16_t mask[];
+};
+layout(push_constant) uniform Parameters {
+    uint queries, keys, queries_per_kv;
+    float scale;
+    uint mask_stride, mask_heads;
+    float output_scale;
+    uint heads, first_head;
+}
+p;
+
+#define A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// An extra 16 bytes per key spread the cooperative loads across LDS banks.
+shared uvec4 key_tile[KEYS * STRIDE];
+
+void main() {
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint part  = lane / 16;
+    const uint first = ACC_ODD ? part : part * 8;
+    const uint step  = ACC_ODD ? 2 : 1;
+    const uint row   = gl_WorkGroupID.x * 128 + gl_SubgroupID * 16 + lane % 16;
+    const uint head  = gl_WorkGroupID.y + p.first_head;
+    const uint kv    = head / p.queries_per_kv;
+    const uint peer  = lane ^ 16;
+    const uint qbase = (head * p.queries + min(row, p.queries - 1)) * (DIM / 4);
+
+#define LOAD_QUERY(d)                                                              \
+    B query##d = B(0);                                                             \
+    C result##d = C(0);                                                            \
+    [[unroll]] for (int i = 0; i < query##d.length(); ++i) {                       \
+        const uint channel = REPLICATED ? uint(i) : INPUT_ODD ? part + 2 * i       \
+                                                              : part * 8 + i;      \
+        query##d[i] = float16_t(q[qbase + d * 4 + channel / 4][channel % 4]);      \
+    }
+    EACH_CHANNEL(LOAD_QUERY)
+
+    const uint mask_base = MASKED ? ((head % p.mask_heads) * p.mask_stride + min(row, p.queries - 1)) * p.keys : 0;
+    // A finite initial maximum keeps an entirely masked first tile at zero probability.
+    float maximum = MASKED ? -3.402823466e38 : -1.0 / 0.0;
+    float sum     = 0.0;
+    for (uint base = 0; base < p.keys; base += KEYS) {
+        const uint vbase = ((kv - p.first_head / p.queries_per_kv) * ((p.keys + KEYS - 1) / KEYS) + base / KEYS) * (CHANNEL_TILES * 2 * KEYS);
+        barrier();
+        [[unroll]] for (uint i = 0; i < (KEYS * (CHANNEL_TILES * 2) + 255) / 256; ++i) {
+            const uint index               = gl_LocalInvocationIndex + i * 256;
+            const uint token               = index / (CHANNEL_TILES * 2);
+            const uint col                 = index % (CHANNEL_TILES * 2);
+            const uint key                 = kv * p.keys + min(base + token, p.keys - 1);
+            key_tile[token * STRIDE + col] = k[key * (DIM / 8) + col];
+        }
+        barrier();
+
+#define SCORE(d, t)                                                                                            \
+    {                                                                                                          \
+        A keys;                                                                                                \
+        coopMatLoad(keys, key_tile, t * 16 * STRIDE + d * 2, STRIDE, gl_CooperativeMatrixLayoutRowMajor);      \
+        scores##t = coopMatMulAdd(keys, query##d, scores##t);                                                  \
+    }
+        // Only the last unmasked tile can contain padding.
+#define SCORES(t)                                                              \
+    C scores##t = C(0);                                                        \
+    EACH_CHANNEL_KEY(SCORE, t)                                                 \
+    scores##t *= p.scale * 1.44269504089;                                      \
+    if (MASKED || base + KEYS > p.keys) {                                      \
+        [[unroll]] for (uint i = 0; i < 8; ++i) {                              \
+            const uint key = base + t * 16 + first + i * step;                 \
+            if (key >= p.keys)                                                 \
+                scores##t[i] = -1.0 / 0.0;                                     \
+            else if (MASKED)                                                   \
+                scores##t[i] += float(mask[mask_base + key]) * 1.44269504089;  \
+        }                                                                      \
+    }                                                                          \
+    [[unroll]] for (uint i = 0; i < 8; ++i)                                    \
+        high = max(high, scores##t[i]);
+        float high = maximum;
+        EACH_KEY(SCORES)
+        high                = max(high, subgroupShuffle(high, peer));
+        const float rescale = exp2(maximum - high);
+        maximum             = high;
+
+        // RDNA3 can split scores into even and odd rows while the next
+        // WMMA needs a complete 16-element B fragment in both lanes.
+        float subtotal = 0.0;
+#define PROBABILITIES(t)                                                                           \
+    B probabilities##t = B(0);                                                                     \
+    {                                                                                              \
+        float pair[16];                                                                            \
+        [[unroll]] for (uint i = 0; i < 8; ++i) {                                                  \
+            const float prob = exp2(scores##t[i] - high);                                          \
+            subtotal += prob;                                                                      \
+            if (!REPLICATED && INPUT_ODD == ACC_ODD) {                                             \
+                probabilities##t[i] = float16_t(prob);                                             \
+            } else {                                                                               \
+                const float other                 = subgroupShuffle(prob, peer);                   \
+                pair[ACC_ODD ? 2 * i : i]         = part == 0 ? prob : other;                      \
+                pair[ACC_ODD ? 2 * i + 1 : i + 8] = part == 0 ? other : prob;                      \
+            }                                                                                      \
+        }                                                                                          \
+        if (REPLICATED || INPUT_ODD != ACC_ODD) {                                                  \
+            [[unroll]] for (int i = 0; i < probabilities##t.length(); ++i)                         \
+                probabilities##t[i] = float16_t(pair[REPLICATED ? uint(i) : INPUT_ODD ? part + 2 * i \
+                                                                                      : part * 8 + i]); \
+        }                                                                                          \
+    }
+        EACH_KEY(PROBABILITIES)
+        sum = fma(sum, rescale, subtotal + subgroupShuffle(subtotal, peer));
+
+        // Skip identity rescales only when the entire subgroup agrees. Matrix
+        // operations must execute in uniform control flow.
+        if (subgroupMax(uint(rescale != 1.0)) != 0) {
+#define RESCALE(d) result##d *= rescale;
+            EACH_CHANNEL(RESCALE)
+        }
+#define ATTEND(t, d)                                                                                                                     \
+    {                                                                                                                                    \
+        A values;                                                                                                                        \
+        coopMatLoad(values, packed_v, vbase + d * 16 * (KEYS / 8) + t * 2, KEYS / 8, gl_CooperativeMatrixLayoutRowMajor);                \
+        result##d = coopMatMulAdd(values, probabilities##t, result##d);                                                                  \
+    }
+#define ATTEND_CHANNEL(d) ATTEND(0, d) ATTEND(1, d) ATTEND(2, d) ATTEND(3, d)
+        EACH_CHANNEL(ATTEND_CHANNEL)
+    }
+    if (row < p.queries) {
+        const uint out_base = (row * p.heads + head) * DIM + first;
+#define STORE(d)                              \
+    [[unroll]] for (uint i = 0; i < 8; ++i)   \
+        dst[out_base + d * 16 + i * step] = MASKED && sum == 0.0 ? 0.0 : (result##d[i] / sum) * p.output_scale;
+        EACH_CHANNEL(STORE)
+    }
+}

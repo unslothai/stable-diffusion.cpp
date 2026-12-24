@@ -1,5 +1,7 @@
 #include "attention_cm1_amd.h"
 #include "attention_cm1_probe.h"
+#include "attention_cm1_unrolled_128.h"
+#include "attention_cm1_unrolled_64.h"
 #include "attention_cm1_wave64.h"
 #include "attention_pack_v.h"
 #include "core/ggml_extend_backend.h"
@@ -80,6 +82,8 @@ namespace sd_vulkan_attention {
         uint32_t input, accumulator;
         bool packed_keys = false;
         bool wave64      = false;
+        // AMD's own driver crashes while it compiles cooperative matrix arrays (ggml-org/llama.cpp #32466).
+        bool unrolled = false;
     };
 
     static uint32_t probe(ggml_backend_t backend, const ggml_ext_vulkan_pipeline& pipeline) {
@@ -158,7 +162,9 @@ namespace sd_vulkan_attention {
                bytes <= info.max_buffer_range / 2 && bytes <= ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) / 2;
     }
 
-    static bool supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void*) {
+    static bool supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void* user_data) {
+        if (static_cast<const Layout*>(user_data)->unrolled && dst->src[0]->ne[0] != 64 && dst->src[0]->ne[0] != 128)
+            return false;
         const auto* q    = dst->src[0];
         const auto* k    = dst->src[1];
         const auto* v    = dst->src[2];
@@ -220,7 +226,7 @@ namespace sd_vulkan_attention {
     static int64_t kv_heads_per_pass(const ggml_tensor* v, bool tiled) {
         static const size_t limit = [] {
             const char* value = std::getenv("SD_VULKAN_CM1_ATTN_WORKSPACE_MB");
-            return size_t(value ? std::max(0, std::atoi(value)) : 16) << 20;
+            return size_t(value ? std::max(0, std::atoi(value)) : 32) << 20;
         }();
         const size_t head = packed_bytes(v) / v->ne[2] * (tiled ? 2 : 1);
         return limit == 0 ? v->ne[2] : std::clamp<int64_t>(int64_t(limit / head), 1, v->ne[2]);
@@ -262,16 +268,22 @@ namespace sd_vulkan_attention {
         const ggml_ext_vulkan_pipeline pack           = {"sd.attention_pack_v.vulkan", attention_pack_v, sizeof(attention_pack_v),
                                                          4, 2 * sizeof(uint32_t), pack_constants, 3, 0, false};
         const ggml_ext_vulkan_binding bindings[]      = {{q}, keys, packed, {nodes[count - 1]}, {mask ? mask : k}};
-        const ggml_ext_vulkan_pipeline pipeline       = tiled && layout.wave64
+        ggml_ext_vulkan_pipeline pipeline             = tiled && layout.wave64
                                                             ? ggml_ext_vulkan_pipeline{"sd.attention_cm1_wave64.vulkan", attention_cm1_wave64, sizeof(attention_cm1_wave64),
                                                                                        4, sizeof(pc), constants, 2, 64, true}
                                                             : ggml_ext_vulkan_pipeline{"sd.attention_cm1_amd.vulkan", attention_cm1_amd, sizeof(attention_cm1_amd),
                                                                                        5, sizeof(pc), constants, 6, 32, true};
+        if (layout.unrolled) {
+            const bool wide     = q->ne[0] == 128;
+            pipeline.name       = wide ? "sd.attention_cm1_unrolled_128.vulkan" : "sd.attention_cm1_unrolled_64.vulkan";
+            pipeline.spirv      = wide ? attention_cm1_unrolled_128 : attention_cm1_unrolled_64;
+            pipeline.spirv_size = wide ? sizeof(attention_cm1_unrolled_128) : sizeof(attention_cm1_unrolled_64);
+        }
         for (int64_t first = 0; first < v->ne[2]; first += kv_heads) {
-            const uint32_t heads       = uint32_t(std::min(kv_heads, v->ne[2] - first));
-            const uint32_t pack_pc[]   = {pc.keys, uint32_t(first)};
-            const uint32_t grid[]      = {uint32_t(pack_groups(v)), heads, 1};
-            const ggml_status status   = service->dispatch(e->backend, &pack, pack_bindings, pack_pc, grid);
+            const uint32_t heads     = uint32_t(std::min(kv_heads, v->ne[2] - first));
+            const uint32_t pack_pc[] = {pc.keys, uint32_t(first)};
+            const uint32_t grid[]    = {uint32_t(pack_groups(v)), heads, 1};
+            const ggml_status status = service->dispatch(e->backend, &pack, pack_bindings, pack_pc, grid);
             if (status != GGML_STATUS_SUCCESS)
                 return status;
             pc.first_head              = uint32_t(first) * pc.queries_per_kv;
@@ -294,10 +306,18 @@ void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
         LOG_VERBOSE("%s: unsupported CM1 fragment layout, using native attention", ggml_backend_name(backend));
         return;
     }
-    LOG_VERBOSE("%s: CM1 attention Wave32, input=%s, accumulator=%s, paired Wave64=%s", ggml_backend_name(backend),
+    if (!sd_backend_is_radv(device)) {
+        // Only the RDNA3 layout was run on that driver.
+        if (layout->input != replicated_b || layout->accumulator != interleaved_c) {
+            LOG_VERBOSE("%s: CM1 attention was not tested with this driver and card, using native attention", ggml_backend_name(backend));
+            return;
+        }
+        layout->unrolled = true;
+    }
+    LOG_VERBOSE("%s: CM1 attention Wave32, input=%s, accumulator=%s, paired Wave64=%s, matrix arrays=%s", ggml_backend_name(backend),
                 layout->input == packed_b ? "packed" : layout->input == interleaved_b ? "interleaved"
                                                                                       : "replicated",
-                layout->accumulator == packed_c ? "packed" : "interleaved", layout->wave64 ? "yes" : "no");
+                layout->accumulator == packed_c ? "packed" : "interleaved", layout->wave64 ? "yes" : "no", layout->unrolled ? "no" : "yes");
     ggml_ext_kernel_desc desc = {};
     desc.user_data            = layout;
     desc.abi_version          = GGML_EXT_ABI_VERSION;
