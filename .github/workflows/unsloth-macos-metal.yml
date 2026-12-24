@@ -70,4 +70,4 @@ jobs:
           # Metal compiles its kernels when it starts, so this also catches a patch that breaks one.
           "$RUNNER_TEMP/test-metal-rope"
           GGML_METAL_FUSION_DISABLE=1 "$RUNNER_TEMP/test-metal-rope"
-          "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 3000
+          "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 5000

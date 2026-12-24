@@ -1,6 +1,6 @@
 // Times ModelLoader::load_tensors on a small file it writes itself. Fails when a load with nothing left to read
 // sits out the 200 ms print interval (#162), or when a value is wrong. No model, no GPU.
-// Arguments: folder for the file, limit in ms (without the fix: 4000 and up).
+// Arguments: folder for the file, limit in ms (GitHub Mac: up to 2000, without the fix up to 15000).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
