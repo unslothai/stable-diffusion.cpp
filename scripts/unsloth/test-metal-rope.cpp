@@ -1,5 +1,5 @@
 // Error of sd.rope_apply (alone, and fused with RMS norm) on the GPU against double precision. No model.
-// Cases this GPU cannot run are skipped by name: GitHub's virtual Macs have no kernel for the RMS norm.
+// Only a missing RMS norm kernel (GitHub's virtual Macs) skips a case; any other unsupported op fails.
 #include "core/ggml_extensions.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -101,7 +101,9 @@ static bool run(const Case& c, const std::vector<float>& in, const std::vector<f
     for (int i = 0; i < ggml_graph_n_nodes(b.gf); ++i) {
         auto* n = ggml_graph_node(b.gf, i);
         if (!ggml_backend_supports_op(g_metal, n)) {
-            std::printf("%-28s SKIP: this GPU cannot run %s\n", c.name, ggml_op_name(n->op));
+            const bool skip = n->op == GGML_OP_RMS_NORM;
+            std::printf("%-28s %s: this GPU cannot run %s\n", c.name, skip ? "SKIP" : "FAIL", ggml_op_name(n->op));
+            g_fail += !skip;
             ggml_free(b.ctx);
             return false;
         }

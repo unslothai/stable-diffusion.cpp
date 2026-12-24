@@ -14,6 +14,8 @@ on:
       - "scripts/unsloth/assert_macho_minos.sh"
       - "ggml"
       - "**/CMakeLists.txt"
+      - "cmake/**"
+      - "**/*.in"
       - "**/*.h"
       - "**/*.hpp"
       - "**/*.c"
