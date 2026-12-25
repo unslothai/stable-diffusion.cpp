@@ -1384,7 +1384,7 @@ HTTP-only output fields:
 image bytes, for clients that run the VAE themselves. The latent is in the diffusion model's latent space
 (before the VAE's scale, shift or normalization), as `latent.b64` (base64 of little-endian float32 values),
 `latent.dtype` (`"float32"`) and `latent.shape` (outermost dimension first, `[N, C, H, W]`).
-`features_by_mode.img_gen.output_latent` is `true` when the loaded model supports it. The request is rejected
+`features_by_mode.img_gen.output_latent` is `true` when the running server accepts it. The request is rejected
 for layered, AnimateDiff, P-H3-Image and pixel-space models, and when ADetailer is configured.
 
 ### Optional Field Handling

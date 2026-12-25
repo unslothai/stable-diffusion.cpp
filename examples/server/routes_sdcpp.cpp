@@ -372,7 +372,7 @@ static json make_capabilities_json(ServerRuntime& runtime) {
             features["mask_image"]       = generation_features.at("mask_image").get<bool>() && generation_features.at("img2img").get<bool>();
             features["control_image"]    = generation_features.at("controlnet").get<bool>() || generation_features.at("control_image").get<bool>();
             features["ip_adapter_image"] = generation_features.at("ip_adapter");
-            features["output_latent"]    = sd_ctx_supports_latent_output(runtime.sd_ctx);
+            features["output_latent"]    = defaults.ad_model_path.empty() && sd_ctx_supports_latent_output(runtime.sd_ctx);
         }
         return features;
     };
