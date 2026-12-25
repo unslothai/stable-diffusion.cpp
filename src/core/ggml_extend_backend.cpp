@@ -359,6 +359,26 @@ bool sd_backend_is(ggml_backend_t backend, const std::string& name) {
     return lower_copy(dev_name).find(lower_copy(name)) != std::string::npos;
 }
 
+bool sd_backend_is_amd_vulkan(ggml_backend_dev_t device) {
+    if (device == nullptr)
+        return false;
+    const auto reg = ggml_backend_dev_backend_reg(device);
+    if (reg == nullptr || std::strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0)
+        return false;
+    const char* description = ggml_backend_dev_description(device);
+    if (description == nullptr)
+        return false;
+    const auto name = lower_copy(description);
+    return name.find("amd") != std::string::npos ||
+           name.find("radeon") != std::string::npos ||
+           name.find("radv") != std::string::npos;
+}
+
+bool sd_backend_is_radv(ggml_backend_dev_t device) {
+    return sd_backend_is_amd_vulkan(device) &&
+           lower_copy(ggml_backend_dev_description(device)).find("radv") != std::string::npos;
+}
+
 static std::string get_default_backend_name() {
     ggml_backend_load_all_once();
     // should pick the same backend preference as ggml_backend_init_best

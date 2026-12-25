@@ -587,6 +587,10 @@ void sd_ggml_register_extensions(ggml_backend_t backend) {
         for (auto register_backend : sd_backend_extensions)
             register_backend(device);
 #endif
+#ifdef SD_VULKAN_SAGE
+        if (std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0)
+            sd_ggml_register_vulkan_attention(backend);
+#endif
         return;
     }
     sd_cpu::register_extensions(device);
@@ -601,6 +605,9 @@ bool sd_ggml_register_vulkan_sage(ggml_backend_t) {
     return false;
 }
 bool sd_ggml_vulkan_sage_reads_chunks(ggml_backend_t) {
+    return false;
+}
+bool sd_ggml_vulkan_attention_registered(ggml_backend_t) {
     return false;
 }
 #endif

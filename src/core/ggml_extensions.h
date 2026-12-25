@@ -8,6 +8,9 @@ void sd_ggml_register_extensions(ggml_backend_t backend);
 // Registers the Vulkan SageAttention kernels on first use, false when the device has no matching cooperative
 // matrices. Called only when SageAttention is requested: it submits a small layout probe.
 bool sd_ggml_register_vulkan_sage(ggml_backend_t backend);
+// Flash attention kernel for AMD cards with 16x16x16 FP16 cooperative matrices; SD_VULKAN_DISABLE_CM1_ATTN=1 keeps ggml's.
+void sd_ggml_register_vulkan_attention(ggml_backend_t backend);
+bool sd_ggml_vulkan_attention_registered(ggml_backend_t backend);
 
 // Whether those kernels read a chunked QKV projection without joining it first.
 bool sd_ggml_vulkan_sage_reads_chunks(ggml_backend_t backend);
