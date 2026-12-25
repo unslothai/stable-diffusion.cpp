@@ -16,6 +16,7 @@
 #include <cstring>
 #include <exception>
 #include <map>
+#include <mutex>
 #include <optional>
 
 // Port of leejet/stable-diffusion.cpp #2647 and #2692 (src/core/vulkan/attention.cpp), flash attention part.
@@ -293,6 +294,14 @@ namespace sd_vulkan_attention {
     }
 }
 
+static std::mutex attention_mutex;
+static std::map<ggml_backend_dev_t, sd_vulkan_attention::Layout> attention_layouts;
+
+bool sd_ggml_vulkan_attention_registered(ggml_backend_t backend) {
+    std::lock_guard<std::mutex> lock(attention_mutex);
+    return attention_layouts.count(ggml_backend_get_device(backend)) != 0;
+}
+
 void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
     using namespace sd_vulkan_attention;
     auto device = ggml_backend_get_device(backend);
@@ -317,9 +326,9 @@ void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
         probed->unrolled = true;
     }
     // One entry per device, kept for the registered kernel's user_data: fragment ordering is driver-defined, even for
-    // the same physical GPU. The caller serializes registration.
-    static std::map<ggml_backend_dev_t, Layout> layouts;
-    auto* layout = &layouts.insert_or_assign(device, *probed).first->second;
+    // the same physical GPU.
+    std::lock_guard<std::mutex> lock(attention_mutex);
+    auto* layout = &attention_layouts.insert_or_assign(device, *probed).first->second;
     LOG_VERBOSE("%s: CM1 attention Wave32, input=%s, accumulator=%s, paired Wave64=%s, matrix arrays=%s", ggml_backend_name(backend),
                 layout->input == packed_b ? "packed" : layout->input == interleaved_b ? "interleaved"
                                                                                       : "replicated",

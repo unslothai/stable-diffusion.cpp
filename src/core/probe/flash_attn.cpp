@@ -9,6 +9,7 @@
 
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
+#include "core/ggml_extensions.h"
 #include "core/ggml_runner.h"
 #include "core/probe/backend_probe.h"
 #include "core/util.h"
@@ -96,6 +97,11 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
         }
         if (is_vulkan_nvidia_rtx(backend)) {
             LOG_INFO("flash attention auto: %s -> on (Vulkan NVIDIA RTX)", name);
+            return true;
+        }
+        // The shapes below are too small for this kernel: on Windows they lose to the softmax path, long sequences win.
+        if (sd_ggml_vulkan_attention_registered(backend)) {
+            LOG_INFO("flash attention auto: %s -> on (Vulkan CM1 attention)", name);
             return true;
         }
         std::vector<BackendProbeCase> cases;

@@ -1,12 +1,15 @@
 // ggml_flash_attn_ext on a Vulkan device against double precision: head sizes, masks, grouped heads, short inputs.
 // Only devices that use the CM1 kernel decide the exit code; 3 means that none does.
+// --time prints milliseconds per call for short and medium inputs instead.
 // SD_VULKAN_DISABLE_CM1_ATTN=1 runs ggml's kernel, SD_VULKAN_CM1_ATTN_WORKSPACE_MB changes the heads per pass.
 #include "core/ggml_extensions.h"
+#include "core/probe/flash_attn.h"
 #include "core/util.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -19,7 +22,7 @@ struct Case {
     int dim, queries, keys, heads, ratio, mask;  // mask: 0 none, 1 one for all heads, 2 one per head
 };
 
-static bool run(ggml_backend_t gpu, const Case& c) {
+static bool run(ggml_backend_t gpu, const Case& c, bool timing = false) {
     const int kv_heads = c.heads / c.ratio, mask_heads = c.mask == 2 ? c.heads : 1;
     std::mt19937 rng(7);
     std::normal_distribution<float> normal(0.f, 1.f);
@@ -65,11 +68,22 @@ static bool run(ggml_backend_t gpu, const Case& c) {
     std::vector<float> got(ggml_nelements(out));
     bool ok = ggml_backend_sched_alloc_graph(sched, graph) && ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS;
     if (ok) ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+    if (ok && timing) {
+        std::vector<double> ms;
+        for (int r = 0; r < 41; ++r) {
+            const auto start = std::chrono::steady_clock::now();
+            ok &= ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS;
+            ggml_backend_sched_synchronize(sched);
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+        std::sort(ms.begin(), ms.end());
+        std::printf("RESULT time dim=%d queries=%d keys=%d heads=%d ms=%.3f min=%.3f\n", c.dim, c.queries, c.keys, c.heads, ms[20], ms[0]);
+    }
 
     double num = 0, den = 0;
     int bad = 0;
     std::vector<double> s(c.keys), y(c.dim);
-    for (int h = 0; ok && h < c.heads; ++h) {
+    for (int h = 0; ok && !timing && h < c.heads; ++h) {
         const size_t kv = size_t(h / c.ratio) * c.keys * c.dim;
         for (int i = 0; i < c.queries; ++i) {
             const float* a = &q[(size_t(h) * c.queries + i) * c.dim];
@@ -96,9 +110,9 @@ static bool run(ggml_backend_t gpu, const Case& c) {
             }
         }
     }
-    const double error = ok ? std::sqrt(num / den) : -1;
+    const double error = ok && !timing ? std::sqrt(num / den) : 0;
     ok                 = ok && !bad && error < 5e-3;
-    std::printf("RESULT dim=%d queries=%d keys=%d heads=%d ratio=%d mask=%d error=%.3e nonfinite=%d %s\n", c.dim, c.queries, c.keys,
+    if (!timing) std::printf("RESULT dim=%d queries=%d keys=%d heads=%d ratio=%d mask=%d error=%.3e nonfinite=%d %s\n", c.dim, c.queries, c.keys,
                 c.heads, c.ratio, c.mask, error, bad, ok ? "PASS" : "FAIL");
     std::fflush(stdout);
     ggml_backend_sched_free(sched);
@@ -109,7 +123,8 @@ static bool run(ggml_backend_t gpu, const Case& c) {
     return ok;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool timing = argc > 1 && std::strcmp(argv[1], "--time") == 0;
     bool cm1 = false;
     sd_set_log_callback([](sd_log_level_t, const char* text, void* used) {
         std::fputs(text, stdout);
@@ -127,6 +142,14 @@ int main() {
         sd_ggml_register_extensions(gpu);
         const bool counts = cm1, before = ok;
         found |= counts;
+        std::printf("RESULT auto=%s\n", sd_probe_flash_attention(gpu, 4) ? "on" : "off");
+        if (timing) {
+            for (int dim : {64, 128})
+                for (int heads : {4, 10, 24})
+                    for (int tokens : {512, 768, 1024, 1536, 2048, 4096}) ok &= run(gpu, {dim, tokens, tokens, heads, 1, 0}, true);
+            ggml_backend_free(gpu);
+            continue;
+        }
         for (int dim : {40, 64, 128, 160, 320})
             for (int m : {0, 1, 2})
                 ok &= run(gpu, {dim, 600, 1301, 6, 1, m});

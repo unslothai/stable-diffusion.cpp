@@ -607,4 +607,7 @@ bool sd_ggml_register_vulkan_sage(ggml_backend_t) {
 bool sd_ggml_vulkan_sage_reads_chunks(ggml_backend_t) {
     return false;
 }
+bool sd_ggml_vulkan_attention_registered(ggml_backend_t) {
+    return false;
+}
 #endif
