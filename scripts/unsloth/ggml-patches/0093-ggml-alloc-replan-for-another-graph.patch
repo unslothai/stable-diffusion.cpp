@@ -1,0 +1,258 @@
+ggml-alloc: plan again when a graph reads other tensors than the one the plan was made for.
+- ggml_gallocr_alloc_graph used the plan of the last graph for the next one if both had as many nodes and leafs and every tensor fit. But the plan
+  gives the memory of a tensor away after its last reader, so a graph that reads it later found other data there. Now the plan remembers until
+  which node it keeps each tensor, and a graph that needs one longer gets a plan of its own.
+- GGML_ALLOC_CHECK_GRAPH=0: only counts, sizes and output flags decide, as before.
+diff --git a/src/ggml-alloc.c b/src/ggml-alloc.c
+index 3da14d5b..68ccfec0 100644
+--- a/src/ggml-alloc.c
++++ b/src/ggml-alloc.c
+@@ -463,6 +463,8 @@ struct hash_node {
+     int buffer_id;
+     struct buffer_address addr;
+     bool allocated;
++    int index;    // place in the graph, counted from 1: the nodes, then the leafs
++    int in_place; // j + 1: the node took over the memory of src[j]
+ };
+ 
+ struct tensor_alloc {
+@@ -471,15 +473,23 @@ struct tensor_alloc {
+     size_t size_max; // 0 = pre-allocated, unused, or view
+     bool skipped;
+     bool output;
++    int owner; // index of the tensor that holds the memory (the view_src of a view), 0 = allocated elsewhere, -1 = not in the graph
+ };
+ 
+ struct leaf_alloc {
+     struct tensor_alloc leaf;
++    int hold; // the last node that reads the leaf in the planned graph, INT_MAX = its memory is never given away
+ };
+ 
+ struct node_alloc {
+     struct tensor_alloc dst;
+     struct tensor_alloc src[GGML_MAX_SRC];
++    int hold; // as in leaf_alloc
++    int op;
++    int in_place; // as in hash_node
++    size_t in_place_offs;
++    bool input; // allocated before the first node
++    bool read;  // used by ggml_gallocr_plan_fits
+ };
+ 
+ struct ggml_gallocr {
+@@ -497,6 +507,8 @@ struct ggml_gallocr {
+ 
+     struct leaf_alloc * leaf_allocs; // [n_leafs]
+     int n_leafs;
++
++    bool check_graph; // GGML_ALLOC_CHECK_GRAPH=0: only counts and sizes decide whether a plan is used again
+ };
+ 
+ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
+@@ -532,6 +544,9 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
+     }
+     galloc->n_buffers = n_bufs;
+ 
++    const char * check_graph = getenv("GGML_ALLOC_CHECK_GRAPH");
++    galloc->check_graph = check_graph == NULL || atoi(check_graph) != 0;
++
+     return galloc;
+ }
+ 
+@@ -696,6 +711,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+                             hn->addr = p_hn->addr;
+                             p_hn->allocated = false; // avoid freeing the parent
+                             view_src_hn->allocated = false;
++                            hn->in_place = i + 1;
+                             ggml_gallocr_free_extra_space(galloc, node, view_src);
+                             return;
+                         }
+@@ -704,6 +720,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+                         hn->buffer_id = p_hn->buffer_id;
+                         hn->addr = p_hn->addr;
+                         p_hn->allocated = false; // avoid freeing the parent
++                        hn->in_place = i + 1;
+                         ggml_gallocr_free_extra_space(galloc, node, parent);
+                         return;
+                     }
+@@ -853,6 +870,25 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
+     }
+ }
+ 
++// the tensor whose memory t uses, NULL if that is allocated elsewhere
++static struct ggml_tensor * get_owner(struct ggml_tensor * t) {
++    t = t->view_src != NULL ? t->view_src : t;
++    return t->data != NULL || t->buffer != NULL ? NULL : t;
++}
++
++static int ggml_gallocr_owner_index(ggml_gallocr_t galloc, struct ggml_tensor * t) {
++    struct ggml_tensor * owner = get_owner(t);
++    if (owner == NULL) {
++        return 0;
++    }
++    const int index = ggml_hash_contains(&galloc->hash_set, owner) ? ggml_gallocr_hash_get(galloc, owner)->index : 0;
++    return index > 0 ? index : -1;
++}
++
++static int * ggml_gallocr_hold(ggml_gallocr_t galloc, int index) {
++    return index <= galloc->n_nodes ? &galloc->node_allocs[index - 1].hold : &galloc->leaf_allocs[index - galloc->n_nodes - 1].hold;
++}
++
+ static bool ggml_gallocr_reserve_n_impl(
+         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
+     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
+@@ -878,6 +914,13 @@ static bool ggml_gallocr_reserve_n_impl(
+     // allocate in hash table
+     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+ 
++    for (int i = 0; i < graph->n_leafs; i++) {
++        ggml_gallocr_hash_get(galloc, graph->leafs[i])->index = graph->n_nodes + i + 1;
++    }
++    for (int i = 0; i < graph->n_nodes; i++) {
++        ggml_gallocr_hash_get(galloc, graph->nodes[i])->index = i + 1;
++    }
++
+     // set the node_allocs from the hash table
+     if (galloc->n_nodes < graph->n_nodes) {
+         free(galloc->node_allocs);
+@@ -890,6 +933,12 @@ static bool ggml_gallocr_reserve_n_impl(
+         struct node_alloc * node_alloc = &galloc->node_allocs[i];
+         node_alloc->dst.skipped = ggml_gallocr_is_skipped(galloc, node);
+         node_alloc->dst.output = (node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
++        node_alloc->dst.owner = ggml_gallocr_owner_index(galloc, node);
++        node_alloc->hold = INT_MAX;
++        node_alloc->op = node->op;
++        node_alloc->input = (node->flags & GGML_TENSOR_FLAG_INPUT) != 0;
++        node_alloc->in_place = ggml_gallocr_hash_get(galloc, node)->in_place;
++        node_alloc->in_place_offs = node_alloc->in_place ? node->src[node_alloc->in_place - 1]->view_offs : 0;
+         if (node->view_src || node->data || node_alloc->dst.skipped) {
+             node_alloc->dst.buffer_id = -1;
+             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
+@@ -904,6 +953,7 @@ static bool ggml_gallocr_reserve_n_impl(
+             struct ggml_tensor * src = node->src[j];
+             node_alloc->src[j].skipped = src && ggml_gallocr_is_skipped(galloc, src);
+             node_alloc->src[j].output = src && (src->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
++            node_alloc->src[j].owner = src ? ggml_gallocr_owner_index(galloc, src) : 0;
+             if (!src || src->view_src || src->data || node_alloc->src[j].skipped) {
+                 node_alloc->src[j].buffer_id = -1;
+                 node_alloc->src[j].addr = GGML_BUFFER_ADDRESS_INVALID;
+@@ -927,6 +977,8 @@ static bool ggml_gallocr_reserve_n_impl(
+         struct hash_node * hn = ggml_gallocr_hash_get(galloc, leaf);
+         galloc->leaf_allocs[i].leaf.skipped = ggml_gallocr_is_skipped(galloc, leaf);
+         galloc->leaf_allocs[i].leaf.output = (leaf->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
++        galloc->leaf_allocs[i].leaf.owner = ggml_gallocr_owner_index(galloc, leaf);
++        galloc->leaf_allocs[i].hold = INT_MAX;
+         if (leaf->view_src || leaf->data || galloc->leaf_allocs[i].leaf.skipped) {
+             galloc->leaf_allocs[i].leaf.buffer_id = -1;
+             galloc->leaf_allocs[i].leaf.addr = GGML_BUFFER_ADDRESS_INVALID;
+@@ -938,6 +990,16 @@ static bool ggml_gallocr_reserve_n_impl(
+         }
+     }
+ 
++    // the memory of a tensor is given away after the last node that reads it, that of an output never
++    for (int i = 0; i < graph->n_nodes; i++) {
++        for (int j = 0; j < GGML_MAX_SRC; j++) {
++            const int owner = galloc->node_allocs[i].src[j].owner;
++            if (owner > 0 && !(get_owner(graph->nodes[i]->src[j])->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                *ggml_gallocr_hold(galloc, owner) = i;
++            }
++        }
++    }
++
+     // reallocate buffers if needed
+     for (int i = 0; i < galloc->n_buffers; i++) {
+         // if the buffer type is used multiple times, we reuse the same buffer
+@@ -1057,6 +1119,79 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
+     return talloc->size_max >= node_size;
+ }
+ 
++// as ggml_gallocr_owner_index, for a graph that is not planned. index: where the planned graph had it, n: the node that reads it
++static int graph_owner_index(const struct ggml_cgraph * graph, struct ggml_tensor * t, int index, int n) {
++    const struct ggml_tensor * owner = get_owner(t);
++    if (owner == NULL) {
++        return 0;
++    }
++    if (index > 0 && (index <= graph->n_nodes ? graph->nodes[index - 1] : graph->leafs[index - graph->n_nodes - 1]) == owner) {
++        return index;
++    }
++    for (int i = n - 1; i >= 0; i--) {
++        if (graph->nodes[i] == owner) {
++            return i + 1;
++        }
++    }
++    for (int i = 0; i < graph->n_leafs; i++) {
++        if (graph->leafs[i] == owner) {
++            return graph->n_nodes + i + 1;
++        }
++    }
++    return -1;
++}
++
++// can the graph run in the plan of another graph with as many nodes? The nodes may read other tensors, but none after the plan gave its memory away
++static bool ggml_gallocr_plan_fits(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
++    for (int i = 0; i < graph->n_nodes; i++) {
++        struct ggml_tensor * node = graph->nodes[i];
++        struct node_alloc * node_alloc = &galloc->node_allocs[i];
++        node_alloc->read = false;
++        if (node_alloc->op != (int) node->op || node_alloc->input != ((node->flags & GGML_TENSOR_FLAG_INPUT) != 0)) {
++            return false;
++        }
++        int owners[GGML_MAX_SRC] = { 0 };
++        for (int j = 0; j < GGML_MAX_SRC; j++) {
++            struct ggml_tensor * src = node->src[j];
++            if (src == NULL) {
++                continue;
++            }
++            owners[j] = graph_owner_index(graph, src, node_alloc->src[j].owner, i);
++            if (owners[j] > 0) {
++                if (*ggml_gallocr_hold(galloc, owners[j]) < i) {
++                    return false;
++                }
++                if (owners[j] <= graph->n_nodes) {
++                    galloc->node_allocs[owners[j] - 1].read = true;
++                }
++            } else if (owners[j] < 0 && node_alloc->src[j].owner >= 0) {
++                return false;
++            }
++        }
++        // the plan writes the node over one of its sources: only if that is still the same one, and nothing else is read from there in another order
++        if (node_alloc->in_place > 0 && get_owner(node) == node) {
++            const int j0 = node_alloc->in_place - 1;
++            if (node->src[j0] == NULL || owners[j0] != node_alloc->src[j0].owner) {
++                return false;
++            }
++            for (int j = 0; j < GGML_MAX_SRC; j++) {
++                struct ggml_tensor * src = node->src[j];
++                if (src != NULL && owners[j] == owners[j0] && (src->view_offs != node_alloc->in_place_offs || !ggml_are_same_layout(node, src))) {
++                    return false;
++                }
++            }
++        }
++    }
++
++    // nobody in this graph reads the node, so it is a result and must stay, but the plan gave its memory away
++    for (int i = 0; i < graph->n_nodes; i++) {
++        if (!galloc->node_allocs[i].read && galloc->node_allocs[i].hold != INT_MAX && get_owner(graph->nodes[i]) == graph->nodes[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+     if (galloc->n_nodes != graph->n_nodes) {
+ #ifndef NDEBUG
+@@ -1103,6 +1238,13 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+         }
+     }
+ 
++    if (galloc->check_graph && !ggml_gallocr_plan_fits(galloc, graph)) {
++#ifndef NDEBUG
++        GGML_LOG_DEBUG("%s: the plan was made for another graph\n", __func__);
++#endif
++        return true;
++    }
++
+     return false;
+ }
+ 

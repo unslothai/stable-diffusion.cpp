@@ -258,6 +258,15 @@ jobs:
           g++ -std=c++17 -Iggml/src/ggml-cpu/tiled scripts/unsloth/test-tiled-default.cpp -o "${RUNNER_TEMP}/test-tiled-default"
           "${RUNNER_TEMP}/test-tiled-default"
           rm -f "${RUNNER_TEMP:?}/test-tiled-default"
+          # ggml-patches/0093: no graph runs in a memory plan that gives a tensor away before its last reader.
+          cmake -S ggml -B "${RUNNER_TEMP}/ggml-base" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_CPU=OFF -DGGML_OPENMP=OFF
+          cmake --build "${RUNNER_TEMP}/ggml-base" -j "$(nproc)" --target ggml-base
+          g++ -O1 -std=c++17 -Iggml/include -Iggml/src scripts/unsloth/test-alloc-plan.cpp "${RUNNER_TEMP}/ggml-base/src/libggml-base.a" \
+            -lpthread -ldl -o "${RUNNER_TEMP}/test-alloc-plan"
+          "${RUNNER_TEMP}/test-alloc-plan"
+          # Control: without the check the test must fail.
+          if GGML_ALLOC_CHECK_GRAPH=0 "${RUNNER_TEMP}/test-alloc-plan"; then exit 1; fi
+          rm -rf "${RUNNER_TEMP:?}/ggml-base" "${RUNNER_TEMP:?}/test-alloc-plan"
           COMMIT="$(git rev-parse HEAD)"
           SRC_ARTIFACT="sd-source-${TAG}"
           if [ "$EXISTS" != "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
