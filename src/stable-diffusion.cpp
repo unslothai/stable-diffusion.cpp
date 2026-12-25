@@ -869,7 +869,6 @@ SD_API bool generate_image(sd_ctx_t* sd_ctx,
         memcpy(data, latent.data(), latent.numel() * sizeof(float));
         result->items[i].latent      = data;
         result->items[i].latent_dims = dims;
-        // sd::Tensor lists the fastest-varying dimension first; the result lists the outermost first.
         for (int d = 0; d < dims; ++d) {
             result->items[i].latent_shape[d] = latent.shape()[dims - 1 - d];
         }

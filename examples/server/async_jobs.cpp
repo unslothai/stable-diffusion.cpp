@@ -349,7 +349,6 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
     return result;
 }
 
-// Base64 float32 latents for an output_latent job; frees the result.
 static bool collect_latent_outputs(const ServerRuntime& runtime,
                                    AsyncGenerationJob& job,
                                    sd_image_generation_result_t* generated,
