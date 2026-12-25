@@ -1316,10 +1316,10 @@ bool StableDiffusionGGML::validate_and_load_runners() {
         audio_encoder->set_flash_attention_enabled(flash_attention_for(SDBackendModule::AUDIO_ENCODER));
     }
     // The H3 video VAE decoder is a ViT whose f32 L x L attention scores dominate decode time, so on CUDA, ROCm, Metal,
-    // x86-64 CPU, Windows ARM64 CPU and AMD cards with sd.cpp's own Vulkan attention and FP16 multiply (gfx1151: 67 s
-    // instead of 120 s) --diffusion-fa covers it too, without switching the text encoder. It decoded slower with ggml's
-    // Vulkan attention and on the Apple Silicon CPU, and other CPUs are unmeasured, so they keep the old path unless
-    // SD_H3_VAE_FLASH_ATTN=1; =0 restores it everywhere.
+    // x86-64 CPU, Windows ARM64 CPU and AMD cards with sd.cpp's own Vulkan attention and FP16 multiply --diffusion-fa
+    // covers it too, without switching the text encoder. It decoded slower with ggml's Vulkan attention and on the Apple
+    // Silicon CPU, and other CPUs are unmeasured, so they keep the old path unless SD_H3_VAE_FLASH_ATTN=1; =0 restores it
+    // everywhere.
     // Keyed on the resolved per-module state: the CLI now spells --diffusion-fa as --flash-attn off,diffusion=on and
     // never sets the legacy diffusion_flash_attn flag. An explicit vae= assignment is the user's choice and wins.
     const bool vae_fa_assigned = std::string(SAFE_STR(sd_ctx_params->flash_attn_mode)).find("vae=") != std::string::npos;
