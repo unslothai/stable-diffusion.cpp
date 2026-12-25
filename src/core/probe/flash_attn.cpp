@@ -99,7 +99,7 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
             LOG_INFO("flash attention auto: %s -> on (Vulkan NVIDIA RTX)", name);
             return true;
         }
-        // The shapes below are too small for this kernel: on Windows they lose to the softmax path, long sequences win.
+        // The timing below picked off for this kernel on Windows, although it beats ggml's from 512 tokens on.
         if (sd_ggml_vulkan_attention_registered(backend)) {
             LOG_INFO("flash attention auto: %s -> on (Vulkan CM1 attention)", name);
             return true;
