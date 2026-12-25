@@ -276,6 +276,10 @@ typedef struct {
     sd_image_t image;
     // Owned UTF-8 JSON using the sdcpp.generation/v1 schema.
     char* generation_info;
+    // Set with output_latent (image.data is NULL): final latent before the VAE's scale/shift, float32, outermost dim first.
+    float* latent;
+    int latent_dims;
+    int64_t latent_shape[5];
 } sd_image_result_t;
 
 typedef struct {
@@ -460,6 +464,7 @@ typedef struct {
     bool circular_y;
     sd_image_preprocess_params_t image_preprocess;
     enum sd_control_type_t control_type;
+    bool output_latent;
 } sd_img_gen_params_t;
 
 typedef struct {
@@ -539,6 +544,7 @@ SD_API int32_t sd_get_num_physical_cores();
 SD_API const char* sd_get_system_info();
 SD_API bool sd_ctx_supports_image_generation(const sd_ctx_t* sd_ctx);
 SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx);
+SD_API bool sd_ctx_supports_latent_output(const sd_ctx_t* sd_ctx);
 
 // ControlNet hot-swap APIs are not safe to call while generation is in flight.
 SD_API bool sd_ctx_load_control_net(sd_ctx_t* sd_ctx, const char* path);
