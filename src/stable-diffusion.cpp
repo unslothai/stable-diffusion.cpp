@@ -766,6 +766,10 @@ SD_API bool sd_ctx_supports_image_generation(const sd_ctx_t* sd_ctx) {
     return sd_version_supports_image_generation(sd_ctx->sd->version);
 }
 
+SD_API bool sd_ctx_supports_latent_output(const sd_ctx_t* sd_ctx) {
+    return sd_ctx != nullptr && sd_ctx->sd != nullptr && sd::pipeline::supports_latent_output(sd_ctx->sd);
+}
+
 SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx) {
     if (sd_ctx == nullptr || sd_ctx->sd == nullptr) {
         return false;

@@ -1042,6 +1042,7 @@ Fields returned in `features_by_mode.img_gen`:
 - `cancel_queued`
 - `cancel_generating`
 - `preview`
+- `output_latent`
 
 Fields returned in `features_by_mode.vid_gen`:
 
@@ -1382,9 +1383,9 @@ HTTP-only output fields:
 `output_latent: true` skips the VAE decode: each result item carries the final denoised latent instead of
 image bytes, for clients that run the VAE themselves. The latent is in the diffusion model's latent space
 (before the VAE's scale, shift or normalization), as `latent.b64` (base64 of little-endian float32 values),
-`latent.dtype` (`"float32"`) and `latent.shape` (outermost dimension first, `[N, C, H, W]`). Servers that
-support it list `features_by_mode.img_gen.output_latent: true`. It is rejected for layered, AnimateDiff and
-pixel-space models, and when ADetailer is configured.
+`latent.dtype` (`"float32"`) and `latent.shape` (outermost dimension first, `[N, C, H, W]`).
+`features_by_mode.img_gen.output_latent` is `true` when the loaded model supports it. The request is rejected
+for layered, AnimateDiff, P-H3-Image and pixel-space models, and when ADetailer is configured.
 
 ### Optional Field Handling
 

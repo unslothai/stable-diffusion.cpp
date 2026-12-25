@@ -58,6 +58,9 @@ namespace sd::pipeline {
         }
     };
 
+    // False for models without a VAE and where one latent is not one image.
+    bool supports_latent_output(const StableDiffusionGGML* sd);
+
     // Callers hold ExecutionScope; AnimateDiff reuses the image path within the same scope.
     // With sd_img_gen_params->output_latent, latents_out receives the final latents and the
     // returned images are pixel-less placeholders (data NULL), one per latent.

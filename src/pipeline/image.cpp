@@ -939,10 +939,11 @@ namespace sd::pipeline {
     }
 
     // The final latent is the whole result only where one latent decodes to one image.
-    static bool image_latent_output_supported(const StableDiffusionGGML* sd) {
-        return !(sd_version_is_pid(sd->version) || sd_version_is_minit2i(sd->version) ||
-                 sd->version == VERSION_IRIS || sd->version == VERSION_QWEN_IMAGE_LAYERED ||
-                 sd->version == VERSION_P_H3_IMAGE || sd->animatediff_num_frames > 1);
+    bool supports_latent_output(const StableDiffusionGGML* sd) {
+        const auto* traits = find_model_traits(sd->version);
+        return traits != nullptr && !traits->fake_vae && !traits->supports_video_generation &&
+               !sd_version_is_pid(sd->version) && sd->version != VERSION_QWEN_IMAGE_LAYERED &&
+               sd->version != VERSION_P_H3_IMAGE && sd->animatediff_num_frames <= 1;
     }
 
     static sd_image_t* latent_output_placeholders(const GenerationRequest& request,
@@ -958,9 +959,10 @@ namespace sd::pipeline {
         if (results == nullptr) {
             return nullptr;
         }
+        const bool hires = request.hires.enabled && request.hires.target_width > 0;
         for (int i = 0; i < count; i++) {
-            results[i].width   = static_cast<uint32_t>(request.width);
-            results[i].height  = static_cast<uint32_t>(request.height);
+            results[i].width   = static_cast<uint32_t>(hires ? request.hires.target_width : request.width);
+            results[i].height  = static_cast<uint32_t>(hires ? request.hires.target_height : request.height);
             results[i].channel = 3;
         }
         *latents_out = std::move(final_latents);
@@ -996,7 +998,7 @@ namespace sd::pipeline {
                       sd_version_name(sd->version));
             return false;
         }
-        if (sd_img_gen_params->output_latent && !image_latent_output_supported(sd)) {
+        if (sd_img_gen_params->output_latent && !supports_latent_output(sd)) {
             LOG_ERROR("output_latent is not available for %s", sd_version_name(sd->version));
             return false;
         }
