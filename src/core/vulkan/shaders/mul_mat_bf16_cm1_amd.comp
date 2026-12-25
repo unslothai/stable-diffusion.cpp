@@ -107,6 +107,47 @@ void store_panel(uint r, uint c, uvec2 value) {
     packed_result[(c / width * p.rows + r) * width + c % width] = value;
 }
 
+#ifdef UNROLLED
+// For drivers whose compiler crashes on cooperative matrix arrays (AMD's own driver, Windows): every matrix is a
+// variable of its own. FP16 only, and TILE_ROWS is 128, so there are always 4 x 4 tiles per wave.
+#define SUM ACC(ACC_TYPE)
+#define EACH_TILE(M) M(0, 0) M(0, 1) M(0, 2) M(0, 3) M(1, 0) M(1, 1) M(1, 2) M(1, 3) M(2, 0) M(2, 1) M(2, 2) M(2, 3) M(3, 0) M(3, 1) M(3, 2) M(3, 3)
+
+void store_tile(SUM low, SUM up_sum, uint row, uint col) {
+    if (row >= p.rows)
+        return;
+    const uint base = gl_SubgroupID * 256;
+    const uint i    = gl_SubgroupInvocationID;
+    const uint j    = base + i * 4;
+    const uint r    = row + i / 4;
+    const uint c    = col / 4 + i % 4;
+    coopMatStore(low, tail, base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    if (SWIGLU)
+        coopMatStore(up_sum, up_tile, base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    if (r < p.rows) {
+        const uint idx = r * (p.cols / 4) + c;
+        // Match the native FP16 accumulator clamp before any FP32 post-processing.
+        precise vec4 v = clamp(vec4(tail[j], tail[j + 1], tail[j + 2], tail[j + 3]), -65504.0, 65504.0);
+        if (HAS_BIAS)
+            v += bias[c];
+        if (SWIGLU) {
+            const vec4 other = clamp(vec4(up_tile[j], up_tile[j + 1], up_tile[j + 2], up_tile[j + 3]), -65504.0, 65504.0);
+            precise vec4 up  = HAS_BIAS ? other + bias[c + p.cols / 4] : other;
+            v                = v / (1.0 + exp(-v)) * up;
+        }
+        if (RESIDUAL)
+            v = skip[idx] + v * scale[c];
+        if (OUT_VECTORS != 0)
+            store_panel(r, c, pack_output(v));
+        else
+            out4[idx] = v;
+    }
+    subgroupBarrier();
+}
+#endif
+
 void main() {
     // Reuse a weight tile across neighboring groups of activation rows.
     const uint first    = gl_WorkGroupID.y / ROW_TILES * ROW_TILES;
@@ -135,11 +176,16 @@ void main() {
         next_w[i]      = weights[offset_w[i]];
     }
 
+#ifdef UNROLLED
+#define ZERO(m, n) SUM sum##m##n = SUM(0);
+    EACH_TILE(ZERO)
+#else
     ACC(ACC_TYPE)
     sums[ROW_BLOCKS * 4];
     [[unroll]] for (uint i = 0; i < ROW_BLOCKS * 4; ++i) {
         sums[i] = ACC(ACC_TYPE)(0);
     }
+#endif
     for (uint base = 0; base < stride; base += PANELS * VECTORS) {
         [[unroll]] for (uint panel = 0; panel < PANELS; ++panel) {
             const uint k = base + panel * VECTORS;
@@ -166,6 +212,16 @@ void main() {
             if (OVERLAP)
                 barrier();
             [[unroll]] for (uint j = 0; j < VECTORS; j += 2) {
+#ifdef UNROLLED
+#define LOAD_A(m)                                                       \
+    coopmat<ELEMENT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a##m;     \
+    coopMatLoad(a##m, tile_a, (wave_row + m * 16) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+#define LOAD_B(n)                                                       \
+    coopmat<ELEMENT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b##n;     \
+    coopMatLoad(b##n, tile_w, (wave_col + (SWIGLU ? n % 2 * 16 + n / 2 * (TILE / 2) : n * 16)) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                LOAD_A(0) LOAD_A(1) LOAD_A(2) LOAD_A(3)
+                LOAD_B(0) LOAD_B(1) LOAD_B(2) LOAD_B(3)
+#else
                 coopmat<ELEMENT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[ROW_BLOCKS];
                 coopmat<ELEMENT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[4];
                 [[unroll]] for (uint i = 0; i < ROW_BLOCKS; ++i) {
@@ -176,19 +232,35 @@ void main() {
                     const uint col = SWIGLU ? i % 2 * 16 + i / 2 * (TILE / 2) : i * 16;
                     coopMatLoad(b[i], tile_w, (wave_col + col) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
                 }
+#endif
                 // Once every wave has read its last fragment, the next panel's
                 // stores can overlap the remaining matrix operations.
                 if (OVERLAP && j + 2 == VECTORS)
                     barrier();
+#ifdef UNROLLED
+#define MULTIPLY(m, n) sum##m##n = coopMatMulAdd(a##m, b##n, sum##m##n);
+                EACH_TILE(MULTIPLY)
+#else
                 [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
                     [[unroll]] for (uint n = 0; n < 4; ++n) {
                         sums[m * 4 + n] = coopMatMulAdd(a[m], b[n], sums[m * 4 + n]);
                     }
                 }
+#endif
             }
         }
     }
 
+#ifdef UNROLLED
+#define STORE_ROW(m)                                                                                 \
+    store_tile(sum##m##0, sum##m##2, row_base + wave_row + m * 16, col_base + wave_col);             \
+    store_tile(sum##m##1, sum##m##3, row_base + wave_row + m * 16, col_base + wave_col + 16);        \
+    if (!SWIGLU) {                                                                                   \
+        store_tile(sum##m##2, sum##m##2, row_base + wave_row + m * 16, col_base + wave_col + 32);    \
+        store_tile(sum##m##3, sum##m##3, row_base + wave_row + m * 16, col_base + wave_col + 48);    \
+    }
+    STORE_ROW(0) STORE_ROW(1) STORE_ROW(2) STORE_ROW(3)
+#else
     [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
         const uint row = row_base + wave_row + m * 16;
         [[unroll]] for (uint n = 0; n < WAVE_COLS / 16; ++n) {
@@ -263,4 +335,5 @@ void main() {
             subgroupBarrier();
         }
     }
+#endif
 }

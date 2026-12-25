@@ -93,6 +93,7 @@ sd_vulkan_shader(attention_pack_v attention_pack_v ${SD_VK_CM1} -O)
 sd_vulkan_shader(pack_f16 pack_bf16 ${SD_VK_CM1} -O -DFP16)
 sd_vulkan_shader(rms_pack_f16 rms_pack_f16 ${SD_VK_CM1} -O)
 sd_vulkan_shader(mul_mat_f16_cm1_amd mul_mat_bf16_cm1_amd ${SD_VK_CM1} -DFP16)
+sd_vulkan_shader(mul_mat_f16_cm1_unrolled mul_mat_bf16_cm1_amd ${SD_VK_CM1} -DFP16 -DUNROLLED)
 # SageAttention, registered only for --sage-attn. Compiled without -O like the other cooperative matrix shaders.
 sd_vulkan_shader(sage_stats sage_pack ${SD_VK_CM1} -O -DSTATS)
 sd_vulkan_shader(sage_pack_qk sage_pack ${SD_VK_CM1} -O)

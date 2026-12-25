@@ -3,12 +3,13 @@
 #include "core/util.h"
 #include "ggml-ext-vulkan.h"
 #include "mul_mat_f16_cm1_amd.h"
+#include "mul_mat_f16_cm1_unrolled.h"
 #include "pack_f16.h"
 #include "rms_pack_f16.h"
 #include "shaders/rms_limits.h"
 
-#include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <numeric>
@@ -22,13 +23,22 @@ namespace sd_vulkan_f16 {
         uint32_t cols, rows, k;
     };
 
+    // How the shader is built for a device, the registered kernel's user_data.
+    struct Config {
+        bool large_tile = false, rms_pack = false;
+        // Panels of 32 instead of 64 values of K, for drivers with 32 KiB of shared memory (AMD's own, Windows).
+        bool small_panel = false;
+        // AMD's own driver crashes while it compiles cooperative matrix arrays (ggml-org/llama.cpp #32466).
+        bool unrolled = false;
+    };
+
     static const ggml_ext_vulkan_api* api(ggml_backend_dev_t dev) {
         auto query = reinterpret_cast<ggml_ext_vulkan_api_fn>(ggml_backend_reg_get_proc_address(
             ggml_backend_dev_backend_reg(dev), "ggml_ext_vulkan_v1"));
         return query ? query() : nullptr;
     }
 
-    static bool available(ggml_backend_dev_t dev, bool* large_tile, bool* rms_pack) {
+    static bool available(ggml_backend_dev_t dev, Config* config) {
         if (sizeof(sd_vulkan_shaders::mul_mat_f16_cm1_amd) <= 4 || !sd_backend_is_amd_vulkan(dev))
             return false;
         const auto* service = api(dev);
@@ -41,16 +51,18 @@ namespace sd_vulkan_f16 {
             ggml_backend_dev_backend_reg(dev), "ggml_ext_vulkan_compute_v1"));
         const auto* compute = query ? query() : nullptr;
         ggml_ext_vulkan_compute_info properties;
-        // Two padded 128x64 panels plus two FP16 tiles per wave.
-        if (!compute || !compute->properties(dev, &properties) || properties.shared_memory < 40 * 1024 ||
+        // Two padded 128x32 panels plus two FP16 tiles per wave. 128x64 panels need 40 KiB.
+        if (!compute || !compute->properties(dev, &properties) || properties.shared_memory < 24 * 1024 ||
             !info.float16)
             return false;
-        *rms_pack = sizeof(sd_vulkan_shaders::rms_pack_f16) > 4 && properties.subgroup_arithmetic &&
-                    info.subgroup_min_size >= 32 && info.subgroup_max_size <= 64 &&
-                    info.max_group_size[0] >= SD_RMS_THREADS && info.max_group_invocations >= SD_RMS_THREADS;
+        config->small_panel = properties.shared_memory < 40 * 1024;
+        config->unrolled    = !sd_backend_is_radv(dev);
+        config->rms_pack    = sizeof(sd_vulkan_shaders::rms_pack_f16) > 4 && properties.subgroup_arithmetic &&
+                              info.subgroup_min_size >= 32 && info.subgroup_max_size <= 64 &&
+                              info.max_group_size[0] >= SD_RMS_THREADS && info.max_group_invocations >= SD_RMS_THREADS;
         // 128x64 activation and 256x64 weight panels with row padding, plus 8 KiB of scratch.
-        *large_tile = info.max_group_size[0] >= 512 && info.max_group_invocations >= 512 &&
-                      properties.shared_memory >= 62 * 1024;
+        config->large_tile = info.max_group_size[0] >= 512 && info.max_group_invocations >= 512 &&
+                             properties.shared_memory >= 62 * 1024;
         ggml_ext_vulkan_matrix_properties prop;
         for (uint32_t i = 0; compute->matrix_properties(dev, i, &prop); ++i) {
             if (!prop.flexible && !prop.workgroup_scope && !prop.saturating &&
@@ -248,10 +260,10 @@ namespace sd_vulkan_f16 {
         return service->dispatch(e->backend, &pipeline, bindings, &stride, groups);
     }
 
-    template <bool LargeTile>
-    static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
+    static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void* user_data) {
         using namespace sd_vulkan_shaders;
-        const auto* norm = nodes[0]->op == GGML_OP_RMS_NORM ? nodes[0] : nullptr;
+        const auto& config = *static_cast<const Config*>(user_data);
+        const auto* norm   = nodes[0]->op == GGML_OP_RMS_NORM ? nodes[0] : nullptr;
         if (norm) {
             nodes += 2;
             count -= 2;
@@ -272,10 +284,10 @@ namespace sd_vulkan_f16 {
             constexpr uint32_t wide             = 2 * tile_size;
             constexpr uint32_t max_small_groups = 16;
             const auto cols                     = nodes[i]->ne[0];
-            return LargeTile && cols % wide == 0 && cols / wide * row_groups > max_small_groups ? wide : tile_size;
+            return config.large_tile && cols % wide == 0 && cols / wide * row_groups > max_small_groups ? wide : tile_size;
         };
         auto panel_vectors = [&](int i) {
-            return nodes[i]->src[0]->ne[0] % 64 == 0 ? 8u : 4u;
+            return nodes[i]->src[0]->ne[0] % 64 == 0 && !config.small_panel ? 8u : 4u;
         };
         auto project = [&](int i, ggml_ext_vulkan_binding input, ggml_ext_vulkan_binding output) {
             const auto* weight      = nodes[i]->src[0];
@@ -304,7 +316,9 @@ namespace sd_vulkan_f16 {
                     bindings[5] = {nodes[i + 3]->src[0]};
                 }
             }
-            const ggml_ext_vulkan_pipeline pipeline = {"sd.matmul_f16_cm1_amd.vulkan", mul_mat_f16_cm1_amd, sizeof(mul_mat_f16_cm1_amd),
+            const ggml_ext_vulkan_pipeline pipeline = {config.unrolled ? "sd.matmul_f16_cm1_unrolled.vulkan" : "sd.matmul_f16_cm1_amd.vulkan",
+                                                       config.unrolled ? mul_mat_f16_cm1_unrolled : mul_mat_f16_cm1_amd,
+                                                       config.unrolled ? sizeof(mul_mat_f16_cm1_unrolled) : sizeof(mul_mat_f16_cm1_amd),
                                                        6, sizeof(params), constants, 10, 64, true};
             const uint32_t groups[]                 = {uint32_t(weight->ne[1] / cols), row_groups, 1};
             return service->dispatch(e->backend, &pipeline, bindings, &params, groups);
@@ -320,11 +334,18 @@ namespace sd_vulkan_f16 {
 
 void sd_ggml_register_vulkan_f16_matmul(ggml_backend_dev_t device) {
     using namespace sd_vulkan_f16;
-    bool large_tile = false, rms_pack = false;
-    if (std::getenv("SD_VULKAN_DISABLE_CM1_F16_MATMUL") || !available(device, &large_tile, &rms_pack))
+    if (std::getenv("SD_VULKAN_DISABLE_CM1_F16_MATMUL"))
         return;
-    LOG_VERBOSE("%s: CM1 FP16 matrix multiply, tile columns up to %d", ggml_backend_dev_name(device), large_tile ? 256 : 128);
+    // Registered kernels live as long as the device.
+    auto* config = new Config();
+    if (!available(device, config)) {
+        delete config;
+        return;
+    }
+    LOG_VERBOSE("%s: CM1 FP16 matrix multiply, tile columns up to %d, panels of %d, matrix arrays=%s", ggml_backend_dev_name(device), config->large_tile ? 256 : 128,
+                config->small_panel ? 32 : 64, config->unrolled ? "no" : "yes");
     ggml_ext_kernel_desc desc = {};
+    desc.user_data            = config;
     desc.abi_version          = GGML_EXT_ABI_VERSION;
     desc.name                 = "sd.matmul_f16_cm1_amd.vulkan.v1";
     desc.op                   = GGML_OP_MUL_MAT;
@@ -333,10 +354,10 @@ void sd_ggml_register_vulkan_f16_matmul(ggml_backend_dev_t device) {
     desc.preferred            = supports;
     desc.match                = match;
     desc.prepare              = prepare;
-    desc.execute              = large_tile ? execute<true> : execute<false>;
+    desc.execute              = execute;
     desc.destroy              = destroy;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
-    if (rms_pack) {
+    if (config->rms_pack) {
         desc.name      = "sd.rms_matmul_f16_cm1_amd.vulkan.v1";
         desc.op        = GGML_OP_RMS_NORM;
         desc.supports  = nullptr;
