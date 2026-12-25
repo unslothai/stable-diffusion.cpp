@@ -601,6 +601,9 @@ void sd_ggml_register_extensions(ggml_backend_t) {}
 #endif
 
 #ifndef SD_VULKAN_SAGE
+bool sd_ggml_vulkan_has_amd_kernels(ggml_backend_t) {
+    return false;
+}
 bool sd_ggml_register_vulkan_sage(ggml_backend_t) {
     return false;
 }

@@ -1,5 +1,6 @@
 #include "core/ggml_compat.h"
 #include "core/ggml_extend_backend.h"
+#include "core/ggml_extensions.h"
 #include "core/util.h"
 #include "ggml-ext-vulkan.h"
 #include "mul_mat_f16_cm1_amd.h"
@@ -12,12 +13,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
 #include <numeric>
+#include <unordered_set>
 
 // Port of leejet/stable-diffusion.cpp #2711 (src/core/vulkan/bf16.cpp), the FP16 weights only.
 
 namespace sd_vulkan_f16 {
     constexpr uint32_t tile_size = 128;
+
+    static std::mutex devices_mutex;
+    static std::unordered_set<ggml_backend_dev_t> devices;  // with the kernel registered
 
     struct Parameters {
         uint32_t cols, rows, k;
@@ -332,6 +338,11 @@ namespace sd_vulkan_f16 {
     }
 }
 
+bool sd_ggml_vulkan_has_amd_kernels(ggml_backend_t backend) {
+    std::lock_guard<std::mutex> lock(sd_vulkan_f16::devices_mutex);
+    return sd_vulkan_f16::devices.count(ggml_backend_get_device(backend)) != 0 && sd_ggml_vulkan_attention_registered(backend);
+}
+
 void sd_ggml_register_vulkan_f16_matmul(ggml_backend_dev_t device) {
     using namespace sd_vulkan_f16;
     if (std::getenv("SD_VULKAN_DISABLE_CM1_F16_MATMUL"))
@@ -357,6 +368,10 @@ void sd_ggml_register_vulkan_f16_matmul(ggml_backend_dev_t device) {
     desc.execute              = execute;
     desc.destroy              = destroy;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+    {
+        std::lock_guard<std::mutex> lock(devices_mutex);
+        devices.insert(device);
+    }
     if (config->rms_pack) {
         desc.name      = "sd.rms_matmul_f16_cm1_amd.vulkan.v1";
         desc.op        = GGML_OP_RMS_NORM;
