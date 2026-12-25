@@ -46,12 +46,24 @@ static const char * overwritten(ggml_cgraph * graph) {
     std::vector<const ggml_tensor *> all(graph->leafs, graph->leafs + graph->n_leafs);
     all.insert(all.end(), graph->nodes, graph->nodes + graph->n_nodes);
     const int n_leafs = graph->n_leafs;
+    auto index = [&](const ggml_tensor * t) { return std::find(all.begin(), all.end(), t) - all.begin(); };
     std::vector<int> last(all.size(), -1);
+    std::vector<bool> read(all.size()), result(all.size());
     for (int i = 0; i < graph->n_nodes; ++i) {
         for (const ggml_tensor * src : graph->nodes[i]->src) {
             if (src) {
-                last.at(std::find(all.begin(), all.end(), root(src)) - all.begin()) = i;
+                last.at(index(root(src))) = i;
+                read.at(index(src))       = true;
             }
+        }
+    }
+    // a node that nobody reads is a result, and so is the memory that it is a view of
+    for (size_t j = 0; j < all.size(); ++j) {
+        if ((int) j >= n_leafs && !read[j]) {
+            result.at(index(root(all[j]))) = true;
+        }
+        if (all[j]->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            result[j] = true;
         }
     }
     auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
@@ -70,12 +82,11 @@ static const char * overwritten(ggml_cgraph * graph) {
         const ggml_tensor * node = graph->nodes[i];
         for (int j = 0; !node->view_src && j < n_leafs + i; ++j) {
             const ggml_tensor * t = all[j];
-            const bool result = (t->flags & GGML_TENSOR_FLAG_OUTPUT) || (j >= n_leafs && last[j] < 0);
-            if (t->view_src || (!result && last[j] < i) || !overlap(node, t)) {
+            if (t->view_src || (!result[j] && last[j] < i) || !overlap(node, t)) {
                 continue;
             }
             // in place: the node may replace a source that it reads in the same order
-            bool in_place = !result && last[j] == i && ggml_op_can_inplace(node->op);
+            bool in_place = !result[j] && last[j] == i && ggml_op_can_inplace(node->op);
             for (const ggml_tensor * src : node->src) {
                 in_place = in_place && (!src || root(src) != t || (ggml_are_same_layout(src, node) && src->data == node->data));
             }
@@ -220,6 +231,15 @@ int main() {
         ggml_tensor * x  = b.node(ggml_dup(b.ctx, in));
         ggml_tensor * y  = ggml_dup(b.ctx, i == 0 ? x : in);
         b.output(ggml_add(b.ctx, ggml_dup(b.ctx, y), in));
+    }) && ok;
+
+    // the same if only a view of x is a result
+    ok = check("view that nobody reads", 2, 2, [](graph_builder & b, int i) {
+        ggml_tensor * in = b.input(16);
+        ggml_tensor * v  = b.node(ggml_view_1d(b.ctx, ggml_dup(b.ctx, in), 16, 0));
+        ggml_tensor * w  = b.node(ggml_view_1d(b.ctx, in, 16, 0));
+        ggml_tensor * y  = ggml_dup(b.ctx, i == 0 ? v : w);
+        b.output(ggml_add(b.ctx, ggml_dup(b.ctx, y), w));
     }) && ok;
 
     ok = random_graphs() && ok;
