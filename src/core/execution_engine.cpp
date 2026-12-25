@@ -44,7 +44,9 @@ namespace sd {
         bool assign_graph_cut_layer_split_backends(ggml_cgraph* graph);
         ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr);
         // pending_cache_bytes is charged to the session's backend, cut_bytes to cut_backend (null = the session's backend).
+        // graph (null = none) adds what its kernels allocate while they run.
         std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes,
+                                                         ggml_cgraph* graph,
                                                          ggml_backend_t cut_backend = nullptr, size_t cut_bytes = 0) const;
         std::vector<BackendBufferSize> empty_buffer_sizes() const;
         bool fits(const std::vector<DeviceMemoryRequest>& requests, const std::vector<ggml_tensor*>& params) const;
@@ -425,6 +427,7 @@ namespace sd {
     std::vector<DeviceMemoryRequest> GraphExecution::memory_requests(
         const std::vector<BackendBufferSize>& sizes,
         size_t pending_cache_bytes,
+        ggml_cgraph* graph,
         ggml_backend_t cut_backend,
         size_t cut_bytes) const {
         if (cut_backend == nullptr) {
@@ -449,7 +452,8 @@ namespace sd {
                 }
             }
             requests.push_back({size.backend, session_.owner_id(), pending,
-                                retained, limit, session_.reuse_device_query_});
+                                retained, limit, session_.reuse_device_query_,
+                                sd_backend_graph_scratch_size(size.backend, graph)});
         }
         return requests;
     }
@@ -610,7 +614,7 @@ namespace sd {
                                   cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
         // An empty workspace request is a lower bound on the full graph's memory demand. A layer-split session
         // skips it: its whole-graph run may still fit after reclamation (see below).
-        bool segmented = can_segment && !layer_split && !fits(memory_requests(empty_buffer_sizes(), 0), params);
+        bool segmented = can_segment && !layer_split && !fits(memory_requests(empty_buffer_sizes(), 0, nullptr), params);
         ComputeWorkspace::Measurement full_measurement;
         if (!segmented) {
             full_measurement = measure(graph);
@@ -631,7 +635,7 @@ namespace sd {
                 // does not fit even after the reclamation its own capacity check would do. No planning headroom,
                 // so a run that fit before keeps its path.
                 segmented = !whole_graph_fits_after_reclamation(
-                    full_measurement.buffers, memory_requests(full_measurement.buffers, session_.cache_.pending_bytes(graph)), params);
+                    full_measurement.buffers, memory_requests(full_measurement.buffers, session_.cache_.pending_bytes(graph), graph), params);
                 if (segmented && task_.smaller_graph_fallback) {
                     // The whole-graph run would fail its capacity check here and the caller would retry smaller.
                     LOG_INFO("%s does not fit as a whole graph; letting the caller retry with a smaller graph", task_.description.c_str());
@@ -641,7 +645,7 @@ namespace sd {
             } else if (can_segment) {
                 // Planning headroom absorbs allocation estimate drift; execution keeps the normal limits.
                 constexpr size_t planning_headroom = 128ULL * 1024ULL * 1024ULL;
-                auto requests                      = memory_requests(full_measurement.buffers, session_.cache_.pending_bytes(graph));
+                auto requests                      = memory_requests(full_measurement.buffers, session_.cache_.pending_bytes(graph), graph);
                 for (auto& request : requests) {
                     request.pending_allocation_bytes = add_bytes(request.pending_allocation_bytes, planning_headroom);
                 }
@@ -759,13 +763,13 @@ namespace sd {
             size_t runner_bytes      = session_.cache_.pending_bytes(segment_graph);
             auto ensure_capacity     = [&]() {
                 sync_runtime_residency();
-                auto requests = memory_requests(measurement.buffers, runner_bytes, device, cut_bytes);
+                auto requests = memory_requests(measurement.buffers, runner_bytes, segment_graph, device, cut_bytes);
                 if (fits(requests, weights.params(index))) {
                     return true;
                 }
                 if (session_.workspace_.release_excess(measurement)) {
                     sync_runtime_residency();
-                    requests = memory_requests(measurement.buffers, runner_bytes, device, cut_bytes);
+                    requests = memory_requests(measurement.buffers, runner_bytes, segment_graph, device, cut_bytes);
                 }
                 const bool ready = weights.ensure_segment_capacity(index, requests);
                 if (!ready && manager != nullptr) {
@@ -806,7 +810,7 @@ namespace sd {
                 return fail_segment("allocated capacity check");
             }
             copy_data_to_backend_tensor(segment_graph);
-            auto prefetch_requests = memory_requests(measurement.buffers, runner_bytes, device, cut_bytes);
+            auto prefetch_requests = memory_requests(measurement.buffers, runner_bytes, segment_graph, device, cut_bytes);
             if (!prefetch_requests.empty()) {
                 weights.enqueue_next(index, prefetch_requests);
             }

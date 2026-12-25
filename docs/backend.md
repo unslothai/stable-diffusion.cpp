@@ -173,6 +173,9 @@ the runner's graph-cut capacity checks.
 
 Runtime capacity checks also leave 512 MiB of currently free device memory for
 backend scratch buffers and pipelines, including with explicit backend assignments.
+Direct 2D and 3D convolutions on CUDA and ROCm need more on large images (about 2 GiB
+for a whole 2048x2048 FLUX VAE decode): the backend reports that size, idle weights
+are released for it, and a VAE pass that still runs out of memory is retried in tiles.
 They cap free-memory reports by the device's total memory minus tracked
 resident allocations. Vulkan reports exceeding total memory are rejected on
 discrete GPUs because its heap-budget subtraction can underflow. On integrated

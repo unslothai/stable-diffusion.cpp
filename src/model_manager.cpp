@@ -2137,6 +2137,7 @@ ModelManager::CapacityCheck ModelManager::check_capacity(
         safety_margin = 1024ULL * 1024ULL * 1024ULL;
     }
 #endif
+    safety_margin = device_safety_margin(safety_margin, request.scratch_bytes);
     result.required_device_bytes = add(add(request.pending_allocation_bytes, missing), safety_margin);
     result.required_budget_bytes = add(request.runtime_peak_bytes(), missing);
     std::map<ggml_backend_t, size_t> split_devices;
@@ -2161,7 +2162,8 @@ ModelManager::CapacityCheck ModelManager::check_capacity(
         }
         size_t free_bytes = 0, total_bytes = 0;
         // only checks that allocate nothing reuse a reading, so it never predates this owner's growth
-        const bool reusable  = request.reuse_device_query && request.pending_allocation_bytes == 0 && missing == 0;
+        const bool reusable  = request.reuse_device_query && request.pending_allocation_bytes == 0 && missing == 0 &&
+                              request.scratch_bytes == 0;
         const auto cache_key = std::make_pair(request.owner_id, device);
         auto cached          = device_query_cache_.find(cache_key);
         bool fresh           = false;

@@ -114,6 +114,8 @@ void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled);
 void sd_backend_clear_buffer_cache(ggml_backend_t backend);
 // Returns false (no-op) on backends without a budgeted buffer cache.
 bool sd_backend_set_buffer_cache_budget(ggml_backend_t backend, size_t bytes);
+// Device memory the graph's kernels need outside its compute buffer and do not hold yet; 0 where the backend cannot tell.
+size_t sd_backend_graph_scratch_size(ggml_backend_t backend, ggml_cgraph* graph);
 
 ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
                                                         ggml_cgraph* gf,

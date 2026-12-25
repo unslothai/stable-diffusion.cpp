@@ -799,6 +799,17 @@ bool sd_backend_set_buffer_cache_budget(ggml_backend_t backend, size_t bytes) {
     return true;
 }
 
+size_t sd_backend_graph_scratch_size(ggml_backend_t backend, ggml_cgraph* graph) {
+    auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+    if (dev == nullptr || graph == nullptr) {
+        return 0;
+    }
+    auto reg               = ggml_backend_dev_backend_reg(dev);
+    using GraphScratchSize = size_t (*)(ggml_backend_t, ggml_cgraph*);
+    auto fn                = reinterpret_cast<GraphScratchSize>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_scratch_size"));
+    return fn != nullptr ? fn(backend, graph) : 0;
+}
+
 ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
                                                         ggml_cgraph* gf,
                                                         sd_graph_eval_callback_t callback_eval,

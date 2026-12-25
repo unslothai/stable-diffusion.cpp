@@ -267,6 +267,10 @@ jobs:
           # Control: without the check the test must fail.
           if GGML_ALLOC_CHECK_GRAPH=0 "${RUNNER_TEMP}/test-alloc-plan"; then exit 1; fi
           rm -rf "${RUNNER_TEMP:?}/ggml-base" "${RUNNER_TEMP:?}/test-alloc-plan"
+          # ggml-patches/0095: work memory of the CUDA convolutions and the room the planner keeps for it.
+          g++ -std=c++17 -Iggml/src/ggml-cuda -Iggml/include -Isrc scripts/unsloth/test-conv-scratch.cpp -o "${RUNNER_TEMP}/test-conv-scratch"
+          "${RUNNER_TEMP}/test-conv-scratch"
+          rm -f "${RUNNER_TEMP:?}/test-conv-scratch"
           COMMIT="$(git rev-parse HEAD)"
           SRC_ARTIFACT="sd-source-${TAG}"
           if [ "$EXISTS" != "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then

@@ -1,0 +1,412 @@
+ggml-cuda: the direct convolutions' work memory can be planned, and running out of it fails the graph.
+- conv2d / conv3d with an F16 kernel take a padded F16 copy of the input (and partial sums) from the memory pool,
+  outside the graph's compute buffer: 2052 MiB for the last layers of a 2048x2048 FLUX VAE decode.
+- conv-scratch.h (host code, scripts/unsloth/test-conv-scratch.cpp) holds the limits, the reduction split and the
+  size, used by both ops and by the new proc "ggml_backend_graph_scratch_size"(backend, graph): the device memory
+  the pool still has to allocate for the graph's largest convolution, 0 once the pool holds it.
+- A pool that gets no memory while a graph runs returns GGML_STATUS_ALLOC_FAILED from graph_compute instead of
+  aborting the process, except while a CUDA graph is captured.
+diff --git a/src/ggml-cuda/common.cuh b/src/ggml-cuda/common.cuh
+index dbcbe2f..0bad531 100644
+--- a/src/ggml-cuda/common.cuh
++++ b/src/ggml-cuda/common.cuh
+@@ -1210,6 +1210,8 @@ struct ggml_cuda_pool {
+ 
+     virtual void * alloc(size_t size, size_t * actual_size) = 0;
+     virtual void free(void * ptr, size_t size) = 0;
++    // Device memory the pool would have to allocate for size more bytes.
++    virtual size_t missing(size_t size) const = 0;
+ };
+ 
+ template<typename T>
+diff --git a/src/ggml-cuda/conv-scratch.h b/src/ggml-cuda/conv-scratch.h
+new file mode 100644
+index 0000000..bd2ed2a
+--- /dev/null
++++ b/src/ggml-cuda/conv-scratch.h
+@@ -0,0 +1,53 @@
++// Work memory of the direct F16 convolutions (conv2d.cu, conv3d.cu). They take it from the backend's memory pool,
++// outside the graph's compute buffer, so a memory planner has to ask for it. Host code only: no card needed.
++#pragma once
++
++#include <algorithm>
++#include <climits>
++#include <cstddef>
++#include <cstdint>
++
++struct ggml_cuda_conv_shape {
++    int64_t iw, ih, id;  // input
++    int64_t ow, oh, od;  // output
++    int64_t kw, kh, kd;  // kernel
++    int64_t sx, sy, sz;  // stride
++    int64_t px, py, pz;  // padding
++    int64_t dx, dy, dz;  // dilation
++    int64_t ic, oc, b;
++};
++
++struct ggml_cuda_conv_plan {
++    bool    fits    = false;  // within the kernel's index limits; otherwise the convolution needs no work memory
++    int64_t padded  = 0;      // elements of the padded F16 input
++    int     split_k = 1;      // partial sums per output element
++    size_t  scratch = 0;      // bytes from the pool
++};
++
++static inline ggml_cuda_conv_plan ggml_cuda_plan_conv(const ggml_cuda_conv_shape & s, bool use_blas, int nsm) {
++    ggml_cuda_conv_plan plan;
++    const int64_t limit = INT_MAX - 256;
++    const int64_t pw = s.iw + 2 * s.px, ph = s.ih + 2 * s.py, pd = s.id + 2 * s.pz;
++    const int64_t total = s.b * s.oc * s.ow * s.oh * s.od;
++    const bool padded_fits = pw > 0 && pw <= limit && ph > 0 && ph <= limit && pd > 0 && pd <= limit &&
++                             pw * ph <= limit / pd && s.ic * s.b <= limit / (pw * ph * pd);
++    if (!padded_fits || s.iw * s.ih * s.id * s.ic * s.b > limit || s.kw <= 0 || s.kh <= 0 || s.kd <= 0 ||
++        s.kw * s.kh * s.kd * s.ic * s.oc > limit || total > limit ||
++        s.px < 0 || s.py < 0 || s.pz < 0 || s.sx <= 0 || s.sy <= 0 || s.sz <= 0 || s.dx <= 0 || s.dy <= 0 || s.dz <= 0 ||
++        (s.ow - 1) * s.sx + (s.kw - 1) * s.dx >= pw || (s.oh - 1) * s.sy + (s.kh - 1) * s.dy >= ph ||
++        (s.od - 1) * s.sz + (s.kd - 1) * s.dz >= pd || (s.oc + 63) / 64 > 65535 || s.b > 65535) {
++        return plan;
++    }
++    plan.fits   = true;
++    plan.padded = pw * ph * pd * s.ic * s.b;
++    if (!use_blas) {
++        // Split long reductions so small spatial maps still occupy the GPU.
++        const int64_t blocks = ((s.ow * s.oh * s.od + 63) / 64) * ((s.oc + 63) / 64) * s.b;
++        const int64_t target = 8 * (int64_t) nsm;
++        plan.split_k = int(std::min({ int64_t(32), int64_t(65535) / s.b, (s.ic * s.kw * s.kh * s.kd + 63) / 64,
++                                      std::max(int64_t(1), (target + blocks - 1) / blocks) }));
++    }
++    const auto aligned = [](int64_t bytes) { return size_t((bytes + 127) / 128 * 128); };
++    plan.scratch = aligned(plan.padded * 2) + (plan.split_k > 1 ? aligned(total * plan.split_k * 4) : 0);
++    return plan;
++}
+diff --git a/src/ggml-cuda/conv2d.cu b/src/ggml-cuda/conv2d.cu
+index 9636db2..1fcb5f9 100644
+--- a/src/ggml-cuda/conv2d.cu
++++ b/src/ggml-cuda/conv2d.cu
+@@ -1,4 +1,5 @@
+ #include "conv2d.cuh"
++#include "conv-scratch.h"
+ #include "convert.cuh"
+ #include "mma.cuh"
+ 
+@@ -334,6 +335,41 @@ static void conv2d_cuda_f32(const float * X_D, const float * K_D, float * Y_D, c
+     conv2d_cuda<float>(X_D, K_D, Y_D, P, st);
+ }
+ 
++static bool conv2d_use_mma(int cc) {
++    return turing_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc);
++}
++
++static bool conv2d_use_blas(int cc, const ggml_tensor * dst) {
++    const ggml_tensor * kernel = dst->src[0];
++    const int32_t *     p      = (const int32_t *) dst->op_params;
++    return kernel->ne[0] == 1 && kernel->ne[1] == 1 && p[0] == 1 && p[1] == 1 && p[2] == 0 && p[3] == 0 &&
++           fast_fp16_hardware_available(cc);
++}
++
++// fits = false: the plain kernel runs, without work memory.
++static ggml_cuda_conv_plan conv2d_plan(int device_id, const ggml_tensor * dst) {
++    const ggml_tensor * kernel = dst->src[0];
++    const ggml_tensor * input  = dst->src[1];
++    const int32_t *     p      = (const int32_t *) dst->op_params;
++    const auto &        device = ggml_cuda_info().devices[device_id];
++    const int64_t       KW = kernel->ne[0], KH = kernel->ne[1], IC = input->ne[2], OW = dst->ne[0], OH = dst->ne[1];
++    const bool          use_mma  = conv2d_use_mma(device.cc);
++    const bool          use_blas = conv2d_use_blas(device.cc, dst);
++    // Devices without a native fragment implementation in mma.cuh can share the tiling.
++    const bool use_simt = GGML_CUDA_CC_IS_MTHREADS(device.cc) || (GGML_CUDA_CC_IS_AMD(device.cc) && !use_mma && IC * KW * KH >= 64);
++    // Short reductions on small maps do not amortize conversion and launch costs.
++    const bool small_conv = IC * KW * KH < 64 && OW * OH < 512;
++    if (kernel->type != GGML_TYPE_F16 || !(use_mma || use_blas || use_simt) || !(use_blas || !small_conv)) {
++        return {};
++    }
++    return ggml_cuda_plan_conv({ input->ne[0], input->ne[1], 1, OW, OH, 1, KW, KH, 1, p[0], p[1], 1, p[2], p[3], 0,
++                                 p[4], p[5], 1, IC, kernel->ne[3], input->ne[3] }, use_blas, device.nsm);
++}
++
++size_t ggml_cuda_conv2d_scratch_size(int device, const ggml_tensor * dst) {
++    return conv2d_plan(device, dst).scratch;
++}
++
+ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * kernel = dst->src[0];
+     const ggml_tensor * input  = dst->src[1];
+@@ -375,27 +411,13 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int64_t total  = B * OC * OH * OW;
+     conv_params   params = { IW, IH, OW, OH, KW, KH, ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, IC, OC, B, total };
+ 
+-    const auto & device = ggml_cuda_info().devices[ctx.device];
+-    const bool   use_mma =
+-        turing_mma_available(device.cc) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
+-    // Devices without a native fragment implementation in mma.cuh can share the tiling.
+-    const bool use_simt   = GGML_CUDA_CC_IS_MTHREADS(device.cc) || (GGML_CUDA_CC_IS_AMD(device.cc) && !use_mma && IC * KW * KH >= 64);
+-    const bool pointwise  = KW == 1 && KH == 1 && ST_X == 1 && ST_Y == 1 && PD_X == 0 && PD_Y == 0;
+-    const bool use_blas   = pointwise && fast_fp16_hardware_available(device.cc);
+-    // Short reductions on small maps do not amortize conversion and launch costs.
+-    const bool small_conv = IC * KW * KH < 64 && OW * OH < 512;
+-
+-    const int64_t limit    = INT_MAX - 256;
+-    const int64_t padded_w = IW + 2 * int64_t(PD_X), padded_h = IH + 2 * int64_t(PD_Y);
+-    const bool    padded_fits = padded_w > 0 && padded_w <= limit && padded_h > 0 && padded_h <= limit &&
+-                             padded_w * padded_h <= limit && IC * B <= limit / (padded_w * padded_h);
+-    if (kernel->type == GGML_TYPE_F16 && (use_mma || use_blas || use_simt) && (use_blas || !small_conv) &&
+-        ggml_nelements(input) <= limit && ggml_nelements(kernel) <= limit && total <= limit && padded_fits &&
+-        PD_X >= 0 && PD_Y >= 0 && ST_X > 0 && ST_Y > 0 && DL_X > 0 && DL_Y > 0 &&
+-        (OW - 1) * ST_X + (KW - 1) * DL_X < padded_w && (OH - 1) * ST_Y + (KH - 1) * DL_Y < padded_h &&
+-        (OC + 63) / 64 <= 65535 && B <= 65535) {
+-        const int pw = int(padded_w), ph = int(padded_h);
+-        const int padded_total = int(padded_w * padded_h * IC * B);
++    const auto &              device = ggml_cuda_info().devices[ctx.device];
++    const ggml_cuda_conv_plan plan   = conv2d_plan(ctx.device, dst);
++    if (plan.fits) {
++        const bool use_mma  = conv2d_use_mma(device.cc);
++        const bool use_blas = conv2d_use_blas(device.cc, dst);
++        const int  pw = int(IW + 2 * int64_t(PD_X)), ph = int(IH + 2 * int64_t(PD_Y));
++        const int  padded_total = int(plan.padded);
+ 
+         ggml_cuda_pool_alloc<half> x_half(ctx.pool(), padded_total);
+         // Match im2col's F16 input precision, but expand patches only in shared memory and accumulate in F32.
+@@ -418,11 +440,7 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+             }
+             return;
+         }
+-        const int64_t blocks  = ((OW * OH + 63) / 64) * ((OC + 63) / 64) * B;
+-        const int     target  = 8 * ggml_cuda_info().devices[ctx.device].nsm;
+-        // Split long reductions so small spatial maps still occupy the GPU.
+-        const int     split_k = int(std::min({ int64_t(32), int64_t(65535) / B, (IC * KW * KH + 63) / 64,
+-                                               std::max(int64_t(1), (target + blocks - 1) / blocks) }));
++        const int split_k = plan.split_k;
+ 
+         ggml_cuda_pool_alloc<float> partial(ctx.pool());
+         float *                     result = split_k == 1 ? Y_D : partial.alloc(total * split_k);
+diff --git a/src/ggml-cuda/conv2d.cuh b/src/ggml-cuda/conv2d.cuh
+index ce4802c..55bc458 100644
+--- a/src/ggml-cuda/conv2d.cuh
++++ b/src/ggml-cuda/conv2d.cuh
+@@ -3,3 +3,5 @@
+ 
+ #define CUDA_CONV2D_BLOCK_SIZE 256
+ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++// Bytes the op takes from the memory pool; depends on shapes and types only.
++size_t ggml_cuda_conv2d_scratch_size(int device, const ggml_tensor * dst);
+diff --git a/src/ggml-cuda/conv3d.cu b/src/ggml-cuda/conv3d.cu
+index 7e4bd57..943453d 100644
+--- a/src/ggml-cuda/conv3d.cu
++++ b/src/ggml-cuda/conv3d.cu
+@@ -1,4 +1,5 @@
+ #include "conv3d.cuh"
++#include "conv-scratch.h"
+ #include "convert.cuh"
+ #include "mma.cuh"
+ 
+@@ -276,6 +277,31 @@ static void conv3d_launch_implicit_gemm(const half *          input,
+     }
+ }
+ 
++static bool conv3d_use_blas(int cc, const ggml_tensor * dst) {
++    const ggml_tensor * kernel = dst->src[0];
++    const int32_t *     p      = dst->op_params;
++    return kernel->ne[0] == 1 && kernel->ne[1] == 1 && kernel->ne[2] == 1 && p[0] == 1 && p[1] == 1 && p[2] == 1 &&
++           p[3] == 0 && p[4] == 0 && p[5] == 0 && fast_fp16_hardware_available(cc);
++}
++
++// fits = false: the plain kernel runs, without work memory.
++static ggml_cuda_conv_plan conv3d_plan(int device_id, const ggml_tensor * dst) {
++    const ggml_tensor * kernel = dst->src[0];
++    const ggml_tensor * input  = dst->src[1];
++    const int32_t *     p      = dst->op_params;
++    const auto &        device = ggml_cuda_info().devices[device_id];
++    if (kernel->type != GGML_TYPE_F16) {
++        return {};
++    }
++    return ggml_cuda_plan_conv({ input->ne[0], input->ne[1], input->ne[2], dst->ne[0], dst->ne[1], dst->ne[2],
++                                 kernel->ne[0], kernel->ne[1], kernel->ne[2], p[0], p[1], p[2], p[3], p[4], p[5],
++                                 p[6], p[7], p[8], p[9], p[11], p[10] }, conv3d_use_blas(device.cc, dst), device.nsm);
++}
++
++size_t ggml_cuda_conv3d_scratch_size(int device, const ggml_tensor * dst) {
++    return conv3d_plan(device, dst).scratch;
++}
++
+ void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * kernel = dst->src[0];
+     const ggml_tensor * input  = dst->src[1];
+@@ -300,18 +326,11 @@ void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const auto &        device = ggml_cuda_info().devices[ctx.device];
+     const bool          use_mma =
+         turing_mma_available(device.cc) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
+-    const bool pointwise =
+-        KW == 1 && KH == 1 && KD == 1 && p[0] == 1 && p[1] == 1 && p[2] == 1 && p[3] == 0 && p[4] == 0 && p[5] == 0;
+-    const bool    use_blas = pointwise && fast_fp16_hardware_available(device.cc);
+-    const int64_t limit    = INT_MAX - 256;
+-    const int64_t pw = IW + 2 * int64_t(p[3]), ph = IH + 2 * int64_t(p[4]), pd = ID + 2 * int64_t(p[5]);
+-    const bool    padded_fits = pw > 0 && pw <= limit && ph > 0 && ph <= limit && pd > 0 && pd <= limit &&
+-                             pw * ph <= limit / pd && IC * B <= limit / (pw * ph * pd);
+-    if (kernel->type == GGML_TYPE_F16 && KW > 0 && KH > 0 && KD > 0 && ggml_nelements(input) <= limit &&
+-        ggml_nelements(kernel) <= limit && total <= limit && padded_fits && p[3] >= 0 && p[4] >= 0 && p[5] >= 0 &&
+-        (OW - 1) * p[0] + (KW - 1) * p[6] < pw && (OH - 1) * p[1] + (KH - 1) * p[7] < ph &&
+-        (OD - 1) * p[2] + (KD - 1) * p[8] < pd && (OC + 63) / 64 <= 65535 && B <= 65535) {
+-        const int                  padded_total = int(pw * ph * pd * IC * B);
++    const bool                use_blas = conv3d_use_blas(device.cc, dst);
++    const ggml_cuda_conv_plan plan     = conv3d_plan(ctx.device, dst);
++    if (plan.fits) {
++        const int64_t pw = IW + 2 * int64_t(p[3]), ph = IH + 2 * int64_t(p[4]), pd = ID + 2 * int64_t(p[5]);
++        const int     padded_total = int(plan.padded);
+         ggml_cuda_pool_alloc<half> x_half(ctx.pool(), padded_total);
+         // Match im2col's F16 input precision without materializing all patches in global memory.
+         if (p[3] == 0 && p[4] == 0 && p[5] == 0) {
+@@ -334,10 +353,7 @@ void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+             }
+             return;
+         }
+-        const int64_t blocks  = ((positions + 63) / 64) * ((OC + 63) / 64) * B;
+-        const int     target  = 8 * device.nsm;
+-        const int     split_k = int(std::min({ int64_t(32), int64_t(65535) / B, (IC * KW * KH * KD + 63) / 64,
+-                                               std::max(int64_t(1), (target + blocks - 1) / blocks) }));
++        const int split_k = plan.split_k;
+         ggml_cuda_pool_alloc<float> partial(ctx.pool());
+         float *                     result = split_k == 1 ? y : partial.alloc(total * split_k);
+         const dim3                  block(device.warp_size, 4);
+diff --git a/src/ggml-cuda/conv3d.cuh b/src/ggml-cuda/conv3d.cuh
+index b321dcc..ad0c1e2 100644
+--- a/src/ggml-cuda/conv3d.cuh
++++ b/src/ggml-cuda/conv3d.cuh
+@@ -4,5 +4,7 @@
+ #include "common.cuh"
+ 
+ void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++// Bytes the op takes from the memory pool; depends on shapes and types only.
++size_t ggml_cuda_conv3d_scratch_size(int device, const ggml_tensor * dst);
+ 
+ #endif
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index 75262b0..e521db6 100644
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -468,6 +468,18 @@ const ggml_cuda_device_info & ggml_cuda_info() {
+ 
+ // #define DEBUG_CUDA_MALLOC
+ 
++// Set while a graph runs whose failure the caller handles: a pool that gets no memory then fails the graph
++// (GGML_STATUS_ALLOC_FAILED) instead of ending the process.
++struct ggml_cuda_pool_out_of_memory {};
++static thread_local bool ggml_cuda_pool_failure_recoverable = false;
++
++static void ggml_cuda_pool_alloc_failed(int device, size_t size) {
++    if (ggml_cuda_pool_failure_recoverable) {
++        GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: no %.2f MiB of work memory left on the device\n", device, size/1024.0/1024.0);
++        throw ggml_cuda_pool_out_of_memory();
++    }
++}
++
+ // buffer pool for cuda (legacy)
+ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+     static const int MAX_BUFFERS = 256;
+@@ -558,6 +570,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
+             }
+         }
++        if (err == cudaErrorMemoryAllocation) {
++            (void)cudaGetLastError();
++            ggml_cuda_pool_alloc_failed(device, look_ahead_size);
++        }
+         CUDA_CHECK(err);
+         *actual_size = look_ahead_size;
+         pool_size += look_ahead_size;
+@@ -582,6 +598,15 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         CUDA_CHECK(cudaFree(ptr));
+         pool_size -= size;
+     }
++
++    size_t missing(size_t size) const override {
++        for (const ggml_cuda_buffer & b : buffer_pool) {
++            if (b.ptr != nullptr && b.size >= size) {
++                return 0;
++            }
++        }
++        return size + size / 20;
++    }
+ };
+ 
+ // pool with virtual memory
+@@ -644,6 +669,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+                 ggml_cuda_clear_reusable_buffers(device);
+                 allocation_result = cuMemCreate(&handle, reserve_size, &prop, 0);
+             }
++            if (allocation_result == CUDA_ERROR_OUT_OF_MEMORY) {
++                ggml_cuda_pool_alloc_failed(device, reserve_size);
++            }
+             CU_CHECK(allocation_result);
+ 
+             // reserve virtual address space (if not already reserved)
+@@ -737,6 +765,11 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+         // all deallocations must be in reverse order of the allocations
+         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
+     }
++
++    size_t missing(size_t size) const override {
++        const size_t avail = pool_size - pool_used;
++        return size > avail ? granularity * ((size - avail + granularity - 1) / granularity) : 0;
++    }
+ };
+ #endif // defined(GGML_USE_VMM)
+ 
+@@ -3103,6 +3136,22 @@ void ggml_backend_cuda_set_buffer_cache_budget(ggml_backend_t backend, size_t by
+     pool.trim_to_budget(0);
+ }
+ 
++// Device memory the graph's convolutions need outside its compute buffer, beyond what the pool already holds.
++static size_t ggml_backend_cuda_graph_scratch_size(ggml_backend_t backend, ggml_cgraph * cgraph) {
++    GGML_ASSERT(ggml_backend_is_cuda(backend));
++    auto * ctx = (ggml_backend_cuda_context *) backend->context;
++    size_t size = 0;
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        if (node->op == GGML_OP_CONV_2D) {
++            size = std::max(size, ggml_cuda_conv2d_scratch_size(ctx->device, node));
++        } else if (node->op == GGML_OP_CONV_3D) {
++            size = std::max(size, ggml_cuda_conv3d_scratch_size(ctx->device, node));
++        }
++    }
++    return size == 0 ? 0 : ctx->pool().missing(size);
++}
++
+ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+@@ -5538,9 +5587,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+     }
+ 
+-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
++    // While a CUDA graph is captured a failure still ends the process: the capture could not be undone here.
++    ggml_cuda_pool_failure_recoverable = !(use_cuda_graph && cuda_graph_update_required);
++    ggml_status status = GGML_STATUS_SUCCESS;
++    try {
++        ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
++    } catch (const ggml_cuda_pool_out_of_memory &) {
++        // The operations before the failed one may still run, on any stream of a concurrent region.
++        for (cudaStream_t stream : cuda_ctx->streams[cuda_ctx->device]) {
++            if (stream != nullptr) {
++                CUDA_CHECK(cudaStreamSynchronize(stream));
++            }
++        }
++        cuda_ctx->curr_stream_no = 0;
++        status = GGML_STATUS_ALLOC_FAILED;
++    }
++    ggml_cuda_pool_failure_recoverable = false;
+ 
+-    return GGML_STATUS_SUCCESS;
++    return status;
+ }
+ 
+ #if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+@@ -7154,6 +7218,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_set_buffer_cache_budget") == 0) {
+         return (void *) ggml_backend_cuda_set_buffer_cache_budget;
+     }
++    if (strcmp(name, "ggml_backend_graph_scratch_size") == 0) {
++        return (void *) ggml_backend_cuda_graph_scratch_size;
++    }
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_cuda_get_features;
+     }

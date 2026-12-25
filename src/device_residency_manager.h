@@ -1,6 +1,7 @@
 #ifndef __DEVICE_RESIDENCY_MANAGER_H__
 #define __DEVICE_RESIDENCY_MANAGER_H__
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,6 +33,14 @@ struct WeightResidencyInfo {
     size_t missing_bytes          = 0;
 };
 
+// Free device memory to keep beyond the planned allocations. base covers small kernel scratch buffers and
+// pipelines; scratch_bytes is what a graph's kernels are known to allocate while it runs. A quarter of base is
+// kept beside a large scratch: running out of memory there fails the graph, which callers can retry smaller.
+inline size_t device_safety_margin(size_t base, size_t scratch_bytes) {
+    const size_t rest = base / 4;
+    return std::max(base, scratch_bytes > SIZE_MAX - rest ? SIZE_MAX : scratch_bytes + rest);
+}
+
 struct DeviceMemoryRequest {
     ggml_backend_t compute_backend  = nullptr;
     uintptr_t owner_id              = 0;
@@ -40,6 +49,8 @@ struct DeviceMemoryRequest {
     size_t max_backend_bytes        = 0;
     // Repeated identical compute: a check that allocates nothing may reuse this owner's last free-memory reading.
     bool reuse_device_query = false;
+    // Allocated by the kernels while the graph runs, outside every buffer counted here (sd_backend_graph_scratch_size).
+    size_t scratch_bytes = 0;
 
     // Runtime buffers only; the manager accounts for weights separately.
     size_t runtime_peak_bytes() const {
