@@ -234,7 +234,11 @@ bool StableDiffusionGGML::refresh_model_sources() {
         return false;
     }
     if (!changed && runners_current(model_manager->loader())) {
-        runner_state_.catalog_revision = model_manager->loader().revision();
+        if (runner_state_.catalog_revision != model_manager->loader().revision()) {
+            // Before any plain read maps the files read-only: a LoRA may be merged into mapped weights.
+            model_manager->prepare_file_io();
+            runner_state_.catalog_revision = model_manager->loader().revision();
+        }
         return true;
     }
     ModelLoader candidate = model_manager->loader();

@@ -97,6 +97,21 @@ int main(int argc, char** argv) {
     ModelLoader fresh = files.loader();
     check(files.loader().files_changed(changed, false) && changed && fresh.refresh_files(false) && !engine.runners_current(fresh), "a-replaced-model-file-counts");
 
+    // With --mmap a LoRA is merged into the mapped weight, so the mapping must be writable. The program crashes when it is not.
+    if (!ConditioningCache::strict()) {
+        write_file(model, weight, 8);
+        ok = files.refresh_files();
+        engine.capture_runner_sources();
+        files.set_enable_mmap(true);
+        files.set_writable_mmap(true);
+        std::vector<float> values;
+        ok = ok && clip(first) && engine.refresh_model_sources() && files.load_float_tensor(weight, values) && files.load_all_params_eagerly();
+        if (ok) {
+            static_cast<volatile float*>(runners->data)[0] = 1.f;
+        }
+        check(ok, "a-mapped-weight-stays-writable");
+    }
+
     files.unregister_param_tensors(ModelComponent::Diffusion);
     engine.model_manager.reset();
     ggml_free(ctx);
