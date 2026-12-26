@@ -1,7 +1,9 @@
 Backport of ggml-org/llama.cpp#34472 (merged 2026-12-18): the AVX512-VNNI tile kernel broadcasts weights and scales from memory.
 cl.exe compiles _mm512_set1_epi32(*p) into a load to a general register plus a broadcast that needs a vector unit, next to each
-vpdpbusd of the inner loop; GCC and clang load it in one instruction. Same math: outputs are bitwise identical. Drop this file
-once the ggml pin has it.
+vpdpbusd of the inner loop; GCC and clang load it in one instruction. Same math: outputs are bitwise identical.
+One difference from upstream: _mm_cvtsi32_si128 instead of _mm_loadu_si32, which GCC 10 lacks and GCC 11.1 / 11.2 get wrong
+(GCC PR 99754: the products are lost); cl.exe emits the same code for both. Drop this file once the ggml pin has the change and
+those compilers no longer matter.
 
 diff --git a/src/ggml-cpu/tiled/tiled-kernel.cpp b/src/ggml-cpu/tiled/tiled-kernel.cpp
 index de3d684..5d04821 100644
@@ -40,7 +42,7 @@ index de3d684..5d04821 100644
 -                const uint32_t u4 = *(const uint32_t *) &src0.q[(i0 + t) * qk_stride + qk_off + kg * 4];
 -                const __m512i u4b = _mm512_set1_epi32((int) u4);
 +                // broadcast from memory: MSVC lowers _mm512_set1_epi32(*p) through a GPR
-+                const __m512i u4b = _mm512_broadcastd_epi32(_mm_loadu_si32(&src0.q[(i0 + t) * qk_stride + qk_off + kg * 4]));
++                const __m512i u4b = _mm512_broadcastd_epi32(_mm_cvtsi32_si128(*(const int *) &src0.q[(i0 + t) * qk_stride + qk_off + kg * 4]));
                  acc16[t] = _mm512_dpbusd_epi32(acc16[t], u4b, codes);
              }
          }
@@ -49,7 +51,7 @@ index de3d684..5d04821 100644
              }
              s1_acc[t] = _mm512_add_epi32(s1_acc[t],
 -                _mm512_mullo_epi32(rawi, _mm512_set1_epi32(src0.scales[ar * nb_stride + nb_off + s])));
-+                _mm512_mullo_epi32(rawi, _mm512_broadcastd_epi32(_mm_loadu_si32(&src0.scales[ar * nb_stride + nb_off + s]))));
++                _mm512_mullo_epi32(rawi, _mm512_broadcastd_epi32(_mm_cvtsi32_si128(src0.scales[ar * nb_stride + nb_off + s]))));
          }
      }
  
