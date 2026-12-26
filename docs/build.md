@@ -73,8 +73,11 @@ quantization types remain available, subject to backend operator support.
 `SD_USE_SYSTEM_GGML=ON` instead links an installed GGML CMake package, located
 with `ggml_DIR` or `CMAKE_PREFIX_PATH`. An installed patched package must include
 the extension and graph APIs; its source tree is not required for private
-headers. The installed library must use the same ABI settings as sd.cpp,
-including `GGML_MAX_NAME`. For an upstream package, also set
+headers. Its `GGML_MAX_NAME` may be llama.cpp's 64: sd.cpp shortens longer
+tensor names inside ggml and writes the full ones into converted files and
+importance matrices. If `SD_GGML_SOURCE_DIR` points to the matching source
+tree, sd.cpp finds out which operators and types that GGML lacks (for example
+E5M2 weights, which then load as F16). For an upstream package, also set
 `SD_USE_UPSTREAM_GGML=ON` and point `SD_GGML_SOURCE_DIR` to its matching source
 tree for the compatibility layer's private headers.
 
