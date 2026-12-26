@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -498,6 +499,77 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
     return x;
 }
 
+// A 3D convolution as 2D convolutions with the frames under the kernel as channels, or nullptr when it stays one.
+// Metal multiplies matrices only for 2D convolutions (ggml-patches/0072 and 0073). Its 3D kernel computes one value per
+// thread: 705 s for the decode of 17 frames at 320x576 on an M6 (leejet/stable-diffusion.cpp#2542).
+// Only for runners that ask for it (conv3d_as_2d), and only on Metal. SD_CONV3D_AS_2D=0 turns it off, 1 turns it on for
+// every runner and every backend whose 2D convolution reads strided input.
+static ggml_tensor* conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
+                                  ggml_tensor* x,
+                                  ggml_tensor* w,
+                                  int64_t IC,
+                                  int s0,
+                                  int s1,
+                                  int s2,
+                                  int p0,
+                                  int p1,
+                                  int p2,
+                                  int d0,
+                                  int d1,
+                                  int d2) {
+    auto ctx         = runner_ctx->ggml_ctx;
+    auto backend     = runner_ctx->backend;
+    const char* env  = std::getenv("SD_CONV3D_AS_2D");
+    const int64_t KD = w->ne[2];
+    if (backend == nullptr || !(env != nullptr ? std::strcmp(env, "0") != 0 : runner_ctx->conv3d_as_2d && sd_backend_is(backend, "MTL")) ||
+        x->ne[3] != IC || x->ne[2] < KD || p2 != 0 || d2 != 1 || x->type != GGML_TYPE_F32 ||
+        (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32)) {
+        return nullptr;
+    }
+    const int64_t OC = w->ne[3] / IC;
+    const int64_t OW = (x->ne[0] + 2 * p0 - d0 * (w->ne[0] - 1) - 1) / s0 + 1;
+    const int64_t OH = (x->ne[1] + 2 * p1 - d1 * (w->ne[1] - 1) - 1) / s1 + 1;
+    const int64_t OD = (x->ne[2] - KD) / s2 + 1;
+
+    // [KW, KH, KD, IC * OC] -> [KW, KH, IC * KD, OC]: all channels of the first frame, then of the next one.
+    auto kernel = ggml_reshape_4d(ctx, w, w->ne[0] * w->ne[1], KD, IC, OC);
+    kernel      = ggml_cont(ctx, ggml_permute(ctx, kernel, 0, 2, 1, 3));
+    kernel      = ggml_reshape_4d(ctx, kernel, w->ne[0], w->ne[1], IC * KD, OC);
+
+    // macOS ends a command that holds the GPU for too long.
+    constexpr int64_t max_macs  = 250LL * 1000 * 1000 * 1000;
+    constexpr int64_t max_bytes = 1024LL * 1024 * 1024;  // input of one part
+    const int64_t macs     = OW * OH * w->ne[0] * w->ne[1] * KD * IC;  // of one output channel in one frame
+    const int64_t channels = std::min(OC, std::max<int64_t>(64, max_macs / macs / 64 * 64));
+    const int64_t frames   = std::max<int64_t>(1, std::min(max_macs / (macs * OC), max_bytes / (x->ne[0] * x->ne[1] * IC * KD * 4)));
+
+    // Every part is written to its place in the output. Joining them with ggml_concat would hold the output twice.
+    auto out  = ggml_repeat_4d(ctx, ggml_view_1d(ctx, x, 1, 0), OW, OH, OD, OC);
+    auto last = out;
+    for (int64_t f = 0; f < OD; f += frames) {
+        const int64_t n = std::min(frames, OD - f);
+        auto input      = ggml_ext_slice(runner_ctx, x, 2, f * s2, (f + n - 1) * s2 + KD, false);
+        input           = ggml_cont(ctx, ggml_permute(ctx, input, 0, 1, 3, 2));  // [W, H, IC, frames]
+        // One batch per output frame. Batches overlap: each one starts s2 frames later and reads KD frames.
+        auto windows   = ggml_view_4d(ctx, input, input->ne[0], input->ne[1], IC, n, input->nb[1], input->nb[2], s2 * input->nb[3], 0);
+        windows->ne[2] = IC * KD;
+        for (int64_t c = 0; c < OC; c += channels) {
+            const int64_t m = std::min(channels, OC - c);
+            auto filters    = m == OC ? kernel : ggml_ext_slice(runner_ctx, kernel, 3, c, c + m, false);
+            auto part       = ggml_conv_2d_direct(ctx, filters, windows, s0, s1, p0, p1, d0, d1);
+            if (!ggml_backend_supports_op(backend, part)) {
+                return nullptr;
+            }
+            part         = ggml_permute(ctx, part, 0, 1, 3, 2);  // [OW, OH, n, m]
+            auto place   = ggml_view_4d(ctx, last, OW, OH, n, m, out->nb[1], out->nb[2], out->nb[3], f * out->nb[2] + c * out->nb[3]);
+            auto written = ggml_cpy(ctx, part, place);
+            // The whole output again, but after this copy. The offset goes back to its start.
+            last = ggml_view_4d(ctx, written, OW, OH, OD, OC, out->nb[1], out->nb[2], out->nb[3], size_t(0) - written->view_offs);
+        }
+    }
+    return last;
+}
+
 ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
                               ggml_tensor* x,
                               ggml_tensor* w,
@@ -527,7 +599,9 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, scale);
     }
-    if (direct && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32)) {
+    if (auto folded = conv_3d_as_2d(runner_ctx, x, w, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2)) {
+        x = folded;
+    } else if (direct && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32)) {
         int64_t OC = w->ne[3] / IC;
         int64_t N  = x->ne[3] / IC;
         x          = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
