@@ -504,7 +504,11 @@ std::vector<std::string> split_string(const std::string& str, char delimiter) {
 ggml_type sd_type_to_ggml_type(sd_type_t sdtype) {
     if (sdtype == SD_TYPE_F8_E4M3 || sdtype == SD_TYPE_F8_E5M2) {
 #ifndef SD_USE_UPSTREAM_GGML
+#ifdef SD_FP8_E5M2_AS_F16
+        return sdtype == SD_TYPE_F8_E4M3 ? GGML_TYPE_F8_E4M3 : GGML_TYPE_COUNT;
+#else
         return sdtype == SD_TYPE_F8_E4M3 ? GGML_TYPE_F8_E4M3 : GGML_TYPE_F8_E5M2;
+#endif
 #else
         return GGML_TYPE_COUNT;
 #endif

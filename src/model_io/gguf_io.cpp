@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <ostream>
 #include <string>
 #include <vector>
 
+#include "core/tensor_name.h"
 #include "core/util.h"
 #include "gguf.h"
 #include "gguf_reader_ext.h"
@@ -146,6 +148,51 @@ GGUFStreamingWriter::~GGUFStreamingWriter() {
     close();
 }
 
+// ggml writes the names that its tensors carry, and a long one is shortened there (sd_set_tensor_name). Puts the whole
+// names into the tensor list, which is the last part of the metadata: name, dimensions, type, offset. The writer adds no
+// key-value pairs, so the list starts right behind the header.
+static bool restore_full_names(std::vector<uint8_t>& meta, size_t n_tensors, size_t alignment) {
+    size_t pos = 4 + 4 + 8;  // magic, version, tensor count
+    uint64_t n_kv = 0;
+    if (meta.size() < pos + 8) {
+        return false;
+    }
+    memcpy(&n_kv, meta.data() + pos, sizeof(n_kv));
+    pos += 8;
+    if (n_kv != 0) {
+        return false;
+    }
+    std::vector<uint8_t> out(meta.begin(), meta.begin() + pos);
+    for (size_t i = 0; i < n_tensors; i++) {
+        uint64_t length = 0;
+        uint32_t n_dims = 0;
+        if (meta.size() - pos < sizeof(length)) {
+            return false;
+        }
+        memcpy(&length, meta.data() + pos, sizeof(length));
+        pos += sizeof(length);
+        if (length > meta.size() - pos || meta.size() - pos - length < sizeof(n_dims)) {
+            return false;
+        }
+        const std::string name = sd_full_tensor_name(std::string(reinterpret_cast<const char*>(meta.data()) + pos, length));
+        pos += length;
+        memcpy(&n_dims, meta.data() + pos, sizeof(n_dims));
+        const size_t rest = sizeof(n_dims) + size_t(n_dims) * 8 + 4 + 8;
+        if (n_dims > GGML_MAX_DIMS || rest > meta.size() - pos) {
+            return false;
+        }
+        length                = name.size();
+        const uint8_t* prefix = reinterpret_cast<const uint8_t*>(&length);
+        out.insert(out.end(), prefix, prefix + sizeof(length));
+        out.insert(out.end(), name.begin(), name.end());
+        out.insert(out.end(), meta.begin() + pos, meta.begin() + pos + rest);
+        pos += rest;
+    }
+    out.resize(GGML_PAD(out.size(), alignment), 0);
+    meta = std::move(out);
+    return true;
+}
+
 bool GGUFStreamingWriter::write_metadata(const std::string& file_path,
                                          const std::vector<TensorWritePlan>& tensors,
                                          std::string* error) {
@@ -174,8 +221,16 @@ bool GGUFStreamingWriter::write_metadata(const std::string& file_path,
             close();
             return false;
         }
-        ggml_set_name(tensor, plan.name.c_str());
+        sd_set_tensor_name(tensor, plan.name);
         gguf_add_tensor(gguf_ctx_, tensor);
+    }
+
+    std::vector<uint8_t> meta(gguf_get_meta_size(gguf_ctx_));
+    gguf_get_meta_data(gguf_ctx_, meta.data());
+    if (!restore_full_names(meta, tensors.size(), gguf_get_alignment(gguf_ctx_))) {
+        set_error(error, "failed to write the tensor names of '" + file_path + "'");
+        close();
+        return false;
     }
 
     LOG_INFO("trying to save tensors to %s", file_path.c_str());
@@ -186,10 +241,8 @@ bool GGUFStreamingWriter::write_metadata(const std::string& file_path,
         return false;
     }
 
-    // ggml exposes GGUF metadata writing through FILE* only. Keep FILE usage
-    // isolated here; tensor data is written through std::fstream by the shared
-    // streaming pipeline.
-    if (!gguf_write_to_file_ptr(gguf_ctx_, file, true)) {
+    // Tensor data is written through std::fstream by the shared streaming pipeline.
+    if (fwrite(meta.data(), 1, meta.size(), file) != meta.size()) {
         fclose(file);
         set_error(error, "failed to write GGUF metadata to '" + file_path + "'");
         close();
@@ -197,7 +250,7 @@ bool GGUFStreamingWriter::write_metadata(const std::string& file_path,
     }
     fclose(file);
 
-    const uint64_t data_start = gguf_get_meta_size(gguf_ctx_);
+    const uint64_t data_start = meta.size();
     tensor_offsets_.resize(tensors.size());
     file_size_ = data_start;
     for (size_t i = 0; i < tensors.size(); i++) {

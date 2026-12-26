@@ -17,7 +17,23 @@ constexpr uint32_t GGML_PRECISION_F32_ROCM   = 1u << 1;
 
 #define EPS 1e-05f
 
+#ifdef SD_USE_SYSTEM_GGML
+// Longer names are shortened by sd_set_tensor_name.
+static_assert(GGML_MAX_NAME >= 64, "GGML_MAX_NAME must be at least 64");
+#else
 static_assert(GGML_MAX_NAME >= 160, "GGML_MAX_NAME must be at least 160");
+#endif
+
+#ifndef SD_USE_UPSTREAM_GGML
+inline bool sd_ggml_type_is_fp8(ggml_type type) {
+#ifndef SD_FP8_E5M2_AS_F16
+    if (type == GGML_TYPE_F8_E5M2) {
+        return true;
+    }
+#endif
+    return type == GGML_TYPE_F8_E4M3;
+}
+#endif
 
 ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x);
 

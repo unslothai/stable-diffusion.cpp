@@ -60,24 +60,33 @@ struct TensorStorage {
         return nelements() * ggml_type_size(type) / ggml_blck_size(type);
     }
 
+    // FP8 weights without a type of their own in this ggml are F16 in memory.
+    bool fp8_becomes_f16() const {
+#ifdef SD_FP8_E4M3_AS_F16
+        if (is_f8_e4m3) {
+            return true;
+        }
+#endif
+#ifdef SD_FP8_E5M2_AS_F16
+        if (is_f8_e5m2) {
+            return true;
+        }
+#endif
+        return false;
+    }
+
     int64_t nbytes_to_read() const {
         if (is_f64 || is_i64) {
             return nbytes() * 2;
-#ifdef SD_USE_UPSTREAM_GGML
-        } else if (is_f8_e4m3 || is_f8_e5m2) {
+        } else if (fp8_becomes_f16()) {
             return nbytes() / 2;
-#endif
         } else {
             return nbytes();
         }
     }
 
     bool maps_directly_to(const ggml_tensor* dst) const {
-        if (is_f64 || is_i64 ||
-#ifdef SD_USE_UPSTREAM_GGML
-            is_f8_e4m3 || is_f8_e5m2 ||
-#endif
-            type != dst->type) {
+        if (is_f64 || is_i64 || fp8_becomes_f16() || type != dst->type) {
             return false;
         }
         return ne[0] == dst->ne[0] && ne[1] == dst->ne[1] && ne[2] == dst->ne[2] && ne[3] == dst->ne[3] &&

@@ -237,7 +237,7 @@ public:
             return nullptr;
         }
 #ifndef SD_USE_UPSTREAM_GGML
-        if (w->type == GGML_TYPE_F8_E4M3 || w->type == GGML_TYPE_F8_E5M2) {
+        if (sd_ggml_type_is_fp8(w->type)) {
             return nullptr;
         }
 #endif

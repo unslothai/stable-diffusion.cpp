@@ -5,7 +5,7 @@
 
 #if __has_include("ggml-graph.h")
 #include "ggml-graph.h"
-#elif defined(SD_USE_UPSTREAM_GGML)
+#elif defined(SD_USE_UPSTREAM_GGML) || defined(SD_USE_SYSTEM_GGML)
 #define SD_GGML_GRAPH_COMPAT
 
 int ggml_graph_n_leafs(const struct ggml_cgraph* graph);
