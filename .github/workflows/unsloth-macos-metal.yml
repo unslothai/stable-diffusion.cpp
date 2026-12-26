@@ -63,11 +63,12 @@ jobs:
       - name: Metal and loader tests
         run: |
           set -eux
-          for t in metal-rope loader-wait; do
-            clang++ -O2 -std=c++17 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include "scripts/unsloth/test-$t.cpp" \
+          for t in metal-rope loader-wait conv3d-as-2d; do
+            clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include "scripts/unsloth/test-$t.cpp" \
               -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-$t"
           done
           # Metal compiles its kernels when it starts, so this also catches a patch that breaks one.
           "$RUNNER_TEMP/test-metal-rope"
           GGML_METAL_FUSION_DISABLE=1 "$RUNNER_TEMP/test-metal-rope"
+          "$RUNNER_TEMP/test-conv3d-as-2d"
           "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 5000
