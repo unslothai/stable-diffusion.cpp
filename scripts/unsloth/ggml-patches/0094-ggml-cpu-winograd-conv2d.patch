@@ -1,0 +1,526 @@
+ggml-cpu: 3x3 convolutions through a Winograd F(4x4, 3x3) kernel (x86 with AVX2 or AVX-512, ARM64), 4 times fewer multiplications.
+- CONV_2D with a 3x3 F16 / F32 kernel, stride 1, dilation 1, at least 64 x 64 output pixels, 8 input and 16 output channels: most of an image
+  VAE's decode. Everything else keeps the patch GEMM (patches 0014, 0054, 0088).
+- Runs in F32. The patch GEMM rounds the activations to F16 for F16 weights, so pictures change slightly and end up closer to a float64 decode.
+- The work buffer grows from 16 MB to about 40 MB, or 23 MB + one panel of tiles per thread (up to 7 MB) with many threads. Wide kernels run in
+  blocks of output channels.
+- GGML_CPU_CONV_WINOGRAD=0: the patch GEMM, as before.
+diff --git a/src/ggml-cpu/conv-winograd.h b/src/ggml-cpu/conv-winograd.h
+new file mode 100644
+index 0000000..21bc1a2
+--- /dev/null
++++ b/src/ggml-cpu/conv-winograd.h
+@@ -0,0 +1,391 @@
++#pragma once
++
++// Unsloth: Winograd minimal filtering for 3x3, stride 1, dilation 1 convolutions (Lavin and Gray, arXiv 1509.09308),
++// the convolutions that take most of an image VAE's decode. F(4x4, 3x3) needs 36 multiplications for 16 outputs where
++// the patch GEMM needs 144. Everything runs in F32; the patch path rounds the activations to F16 when the weights are F16.
++//
++// One chunk = up to `nt` tiles of the output grid, handled by one thread from input to output:
++//   V[f][q][ic][NR]  input transform, NR tiles side by side in SIMD lanes (q = panel of NR tiles)
++//   G[f][p][ic][mr]  transformed kernel, shared by all threads, built once per call
++//   U[f][q][oc][NR]  one small GEMM per frequency f
++// then the output transform writes the tiles to dst.
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#if defined(__AVX512F__) || (defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)))
++#include <immintrin.h>
++#define GGML_WINOGRAD 1
++#elif defined(__aarch64__) && defined(__ARM_NEON)
++#include <arm_neon.h>
++#define GGML_WINOGRAD 1
++#endif
++
++#ifdef GGML_WINOGRAD
++
++#if defined(_MSC_VER) && !defined(__clang__)
++#define WINO_INLINE __forceinline
++#else
++#define WINO_INLINE inline __attribute__((always_inline))
++#endif
++
++namespace ggml_winograd {
++
++#if defined(__AVX512F__)
++typedef __m512 vec;
++constexpr int VL = 16;
++constexpr int MR = 14;  // 28 sums, 2 inputs, 1 broadcast: 31 of 32 registers
++WINO_INLINE vec  load(const float * p) { return _mm512_loadu_ps(p); }
++WINO_INLINE void store(float * p, vec v) { _mm512_storeu_ps(p, v); }
++WINO_INLINE vec  set1(float x) { return _mm512_set1_ps(x); }
++WINO_INLINE vec  zero() { return _mm512_setzero_ps(); }
++WINO_INLINE vec  add(vec a, vec b) { return _mm512_add_ps(a, b); }
++WINO_INLINE vec  sub(vec a, vec b) { return _mm512_sub_ps(a, b); }
++WINO_INLINE vec  mul(vec a, vec b) { return _mm512_mul_ps(a, b); }
++WINO_INLINE vec  fma(vec a, vec b, vec c) { return _mm512_fmadd_ps(b, c, a); }  // a + b * c
++#elif defined(__AVX2__)
++typedef __m256 vec;
++constexpr int VL = 8;
++constexpr int MR = 6;  // 12 sums, 2 inputs, 1 broadcast: 15 of 16 registers
++WINO_INLINE vec  load(const float * p) { return _mm256_loadu_ps(p); }
++WINO_INLINE void store(float * p, vec v) { _mm256_storeu_ps(p, v); }
++WINO_INLINE vec  set1(float x) { return _mm256_set1_ps(x); }
++WINO_INLINE vec  zero() { return _mm256_setzero_ps(); }
++WINO_INLINE vec  add(vec a, vec b) { return _mm256_add_ps(a, b); }
++WINO_INLINE vec  sub(vec a, vec b) { return _mm256_sub_ps(a, b); }
++WINO_INLINE vec  mul(vec a, vec b) { return _mm256_mul_ps(a, b); }
++WINO_INLINE vec  fma(vec a, vec b, vec c) { return _mm256_fmadd_ps(b, c, a); }
++#else
++typedef float32x4_t vec;
++constexpr int VL = 4;
++constexpr int MR = 12;  // 24 sums, 2 inputs, 1 broadcast: 27 of 32 registers
++WINO_INLINE vec  load(const float * p) { return vld1q_f32(p); }
++WINO_INLINE void store(float * p, vec v) { vst1q_f32(p, v); }
++WINO_INLINE vec  set1(float x) { return vdupq_n_f32(x); }
++WINO_INLINE vec  zero() { return vdupq_n_f32(0.0f); }
++WINO_INLINE vec  add(vec a, vec b) { return vaddq_f32(a, b); }
++WINO_INLINE vec  sub(vec a, vec b) { return vsubq_f32(a, b); }
++WINO_INLINE vec  mul(vec a, vec b) { return vmulq_f32(a, b); }
++WINO_INLINE vec  fma(vec a, vec b, vec c) { return vfmaq_f32(a, b, c); }
++#endif
++
++constexpr int NV = 2;        // vectors of tiles per panel
++constexpr int NR = NV * VL;  // tiles per panel
++constexpr int KC = 256;      // input channels per GEMM pass: panel of V and of G stay in L1
++constexpr int64_t G_MAX = 512 * 320;  // most channel pairs in G at once (23 MB); wider kernels run in blocks of output channels
++
++// 4 x 4 floats: in[i][j] -> out[j][i]
++WINO_INLINE void transpose4(const float * r0, const float * r1, const float * r2, const float * r3,
++                            float * c0, float * c1, float * c2, float * c3) {
++#if defined(__AVX2__) || defined(__AVX512F__)
++    const __m128 a = _mm_loadu_ps(r0), b = _mm_loadu_ps(r1), c = _mm_loadu_ps(r2), d = _mm_loadu_ps(r3);
++    const __m128 t0 = _mm_unpacklo_ps(a, b), t1 = _mm_unpackhi_ps(a, b);
++    const __m128 t2 = _mm_unpacklo_ps(c, d), t3 = _mm_unpackhi_ps(c, d);
++    _mm_storeu_ps(c0, _mm_movelh_ps(t0, t2));
++    _mm_storeu_ps(c1, _mm_movehl_ps(t2, t0));
++    _mm_storeu_ps(c2, _mm_movelh_ps(t1, t3));
++    _mm_storeu_ps(c3, _mm_movehl_ps(t3, t1));
++#else
++    const float32x4x2_t p = vtrnq_f32(vld1q_f32(r0), vld1q_f32(r1));
++    const float32x4x2_t q = vtrnq_f32(vld1q_f32(r2), vld1q_f32(r3));
++    vst1q_f32(c0, vcombine_f32(vget_low_f32(p.val[0]), vget_low_f32(q.val[0])));
++    vst1q_f32(c1, vcombine_f32(vget_low_f32(p.val[1]), vget_low_f32(q.val[1])));
++    vst1q_f32(c2, vcombine_f32(vget_high_f32(p.val[0]), vget_high_f32(q.val[0])));
++    vst1q_f32(c3, vcombine_f32(vget_high_f32(p.val[1]), vget_high_f32(q.val[1])));
++#endif
++}
++
++constexpr int M = 4;      // output tile
++constexpr int T = M + 2;  // input tile
++constexpr int F = T * T;  // frequencies
++
++// Interpolation points 0, 1, -1, 2, -2 and infinity
++WINO_INLINE void transform_in(const vec * d, vec * t) {
++    const vec a = fma(d[4], d[2], set1(-4.0f)), b = fma(d[3], d[1], set1(-4.0f));
++    const vec c = sub(d[4], d[2]), e = mul(sub(d[3], d[1]), set1(2.0f));
++    t[0] = add(fma(mul(d[0], set1(4.0f)), d[2], set1(-5.0f)), d[4]);
++    t[1] = add(a, b);
++    t[2] = sub(a, b);
++    t[3] = add(c, e);
++    t[4] = sub(c, e);
++    t[5] = add(fma(mul(d[1], set1(4.0f)), d[3], set1(-5.0f)), d[5]);
++}
++
++WINO_INLINE void transform_out(const vec * m, vec * y) {
++    const vec s1 = add(m[1], m[2]), d1 = sub(m[1], m[2]), s2 = add(m[3], m[4]), d2 = sub(m[3], m[4]);
++    y[0] = add(add(m[0], s1), s2);
++    y[1] = fma(d1, d2, set1(2.0f));
++    y[2] = fma(s1, s2, set1(4.0f));
++    y[3] = add(fma(d1, d2, set1(8.0f)), m[5]);
++}
++
++static const float KERNEL_T[T][3] = {
++    { 1.0f / 4, 0.0f, 0.0f }, { -1.0f / 6, -1.0f / 6, -1.0f / 6 }, { -1.0f / 6, 1.0f / 6, -1.0f / 6 },
++    { 1.0f / 24, 1.0f / 12, 1.0f / 6 }, { 1.0f / 24, -1.0f / 12, 1.0f / 6 }, { 0.0f, 0.0f, 1.0f },
++};
++
++// C[RM][NR] (+)= sum over k of G[k][RM] * V[k][NR]. Named variables, because MSVC and GCC on ARM keep an array of vectors in memory.
++#define WINO_ROWS(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13)
++#define WINO_LOAD(i)  vec x##i = RM > i && !first ? load(C + i * NR) : zero(), y##i = RM > i && !first ? load(C + i * NR + VL) : zero();
++#define WINO_STEP(i)  if (RM > i) { const vec g = set1(G[i]); x##i = fma(x##i, g, b0); y##i = fma(y##i, g, b1); }
++#define WINO_STORE(i) if (RM > i) { store(C + i * NR, x##i); store(C + i * NR + VL, y##i); }
++template <int RM>
++static void tile(int64_t K, const float * G, const float * V, float * C, bool first) {
++    static_assert(RM <= 14 && NR == 2 * VL, "rows of WINO_ROWS");
++    WINO_ROWS(WINO_LOAD)
++    for (int64_t k = 0; k < K; ++k, G += RM, V += NR) {
++        const vec b0 = load(V), b1 = load(V + VL);
++        WINO_ROWS(WINO_STEP)
++    }
++    WINO_ROWS(WINO_STORE)
++}
++#undef WINO_ROWS
++#undef WINO_LOAD
++#undef WINO_STEP
++#undef WINO_STORE
++
++typedef void (*tile_fn)(int64_t, const float *, const float *, float *, bool);
++
++template <int RM> struct TileTable {
++    static void fill(tile_fn * t) { t[RM] = tile<RM>; TileTable<RM - 1>::fill(t); }
++};
++template <> struct TileTable<0> {
++    static void fill(tile_fn *) {}
++};
++
++struct Args {
++    int64_t ic, oc, oc0, w, h, ow, oh, n, px, py;
++    const char * src; size_t src_nb1, src_nb2, src_nb3;  // F32 rows are contiguous
++    char *       dst; size_t dst_nb1, dst_nb2, dst_nb3;
++    const void * knl;                                    // [3, 3, ic, oc]
++    void (*to_f32)(const void * knl, int64_t first, float * out, int64_t n);  // kernel elements as F32
++};
++
++struct Plan {
++    int64_t tx, tiles, nt, chunks;       // tiles per output row, per image, per chunk; chunks over all images
++    size_t  g_f, v_f, u_f;               // floats per frequency (padded: the 36 streams must not share cache sets)
++    size_t  g_bytes, thread_bytes;
++};
++
++static int64_t oc_block(int64_t ic, int64_t oc) {
++    const int64_t most = std::max<int64_t>(MR, G_MAX / ic / MR * MR), blocks = (oc + most - 1) / most;
++    return std::min(oc, ((oc + blocks - 1) / blocks + MR - 1) / MR * MR);
++}
++
++static Plan plan(int64_t ic, int64_t oc, int64_t ow, int64_t oh, int64_t n, int nth) {
++    oc = oc_block(ic, oc);
++    Plan p;
++    p.tx    = (ow + M - 1) / M;
++    p.tiles = p.tx * ((oh + M - 1) / M);
++    // V and U: 16 MB for all threads together (they share the L3 cache), at most 8 MB and at least one panel each.
++    const int64_t room  = std::min<int64_t>(8 << 20, (16 << 20) / nth);
++    const int64_t fit   = room / (F * (ic + oc) * (int64_t) sizeof(float)) / NR * NR;
++    const int64_t share = (p.tiles * n + nth - 1) / nth;
++    p.nt     = std::max<int64_t>(NR, std::min<int64_t>({ fit, 8 * NR, (share + NR - 1) / NR * NR }));
++    p.chunks = n * ((p.tiles + p.nt - 1) / p.nt);
++    p.g_f    = (size_t) (ic * oc + 80);
++    p.v_f    = (size_t) (p.nt * ic + 80);
++    p.u_f    = (size_t) (p.nt * oc + 80);
++    p.g_bytes      = (F * p.g_f * sizeof(float) + 63) & ~(size_t) 63;
++    p.thread_bytes = (F * (p.v_f + p.u_f) * sizeof(float) + 63) & ~(size_t) 63;
++    return p;
++}
++
++// 0: too many threads would get no chunk, the patch GEMM splits its work finer.
++static size_t work_size(int64_t ic, int64_t oc, int64_t ow, int64_t oh, int64_t n, int nth) {
++    const Plan p = plan(ic, oc, ow, oh, n, nth);
++    if (3 * p.chunks < 2 * nth) { return 0; }
++    return p.g_bytes + (size_t) nth * p.thread_bytes + 64;
++}
++
++// Kernel panels [p0, p1) of MR output channels: G[f][p][ic][mr] = (Gm w Gm^T)[f]
++static void kernel_transform(const Args & a, const Plan & p, float * G, int64_t p0, int64_t p1) {
++    const auto & g = KERNEL_T;
++    float w[9 * 16];
++    for (int64_t q = p0; q < p1; ++q) {
++        const int64_t o0 = q * MR, mr = std::min<int64_t>(MR, a.oc - o0);
++        for (int64_t r = 0; r < mr; ++r) {
++            for (int64_t i0 = 0; i0 < a.ic; i0 += 16) {
++                const int64_t ni = std::min<int64_t>(16, a.ic - i0);
++                a.to_f32(a.knl, ((a.oc0 + o0 + r) * a.ic + i0) * 9, w, ni * 9);
++                for (int64_t i = 0; i < ni; ++i) {
++                    const float * k = w + i * 9;
++                    float t[T][3];
++                    for (int y = 0; y < T; ++y) {
++                        for (int x = 0; x < 3; ++x) { t[y][x] = g[y][0] * k[x] + g[y][1] * k[3 + x] + g[y][2] * k[6 + x]; }
++                    }
++                    float * out = G + o0 * a.ic + (i0 + i) * mr + r;
++                    for (int y = 0; y < T; ++y) {
++                        for (int x = 0; x < T; ++x) {
++                            out[(size_t) (y * T + x) * p.g_f] = t[y][0] * g[x][0] + t[y][1] * g[x][1] + t[y][2] * g[x][2];
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++constexpr int NT_MAX = 8 * NR;
++
++// One input plane: the T x T values of tiles [t0, t0 + n) as D[y][x][tile], zero outside the plane.
++static void gather(const Args & a, const Plan & p, const char * plane, int64_t t0, int64_t n, float * D) {
++    float pad[M * NT_MAX + 2];
++    for (int64_t s = 0; s < n;) {
++        const int64_t ty = (t0 + s) / p.tx, tx = (t0 + s) % p.tx;
++        const int64_t run = std::min<int64_t>(n - s, p.tx - tx);
++        const int64_t x0 = tx * M - a.px, len = run * M + 2;
++        for (int y = 0; y < T; ++y) {
++            const int64_t sy = ty * M - a.py + y;
++            float * d = D + y * T * NT_MAX + s;
++            if (sy < 0 || sy >= a.h) {
++                for (int x = 0; x < T; ++x) { memset(d + x * NT_MAX, 0, run * sizeof(float)); }
++                continue;
++            }
++            const float * row = (const float *) (plane + sy * a.src_nb1);
++            const float * r   = row + x0;
++            if (x0 < 0 || x0 + len > a.w) {
++                const int64_t lo = std::min<int64_t>(len, std::max<int64_t>(0, -x0));
++                const int64_t hi = std::max<int64_t>(lo, std::min<int64_t>(len, a.w - x0));
++                memset(pad, 0, len * sizeof(float));
++                if (hi > lo) { memcpy(pad + lo, row + x0 + lo, (hi - lo) * sizeof(float)); }
++                r = pad;
++            }
++            int64_t i = 0;
++            for (; i + 4 <= run; i += 4) {
++                const float * q = r + i * M;
++                transpose4(q, q + M, q + 2 * M, q + 3 * M, d + i, d + NT_MAX + i, d + 2 * NT_MAX + i, d + 3 * NT_MAX + i);
++            }
++            for (; i < run; ++i) {
++                for (int x = 0; x < M; ++x) { d[x * NT_MAX + i] = r[i * M + x]; }
++            }
++            for (int x = 0; x < 2; ++x) {  // columns 4 and 5 of a tile are columns 0 and 1 of the next
++                memcpy(d + (M + x) * NT_MAX, d + x * NT_MAX + 1, (run - 1) * sizeof(float));
++                d[(M + x) * NT_MAX + run - 1] = r[run * M + x];
++            }
++        }
++        s += run;
++    }
++}
++
++static void input_transform(const Args & a, const Plan & p, const char * img, int64_t t0, int64_t n, float * V) {
++    alignas(64) float D[T * T * NT_MAX];
++    const int64_t np = (n + NR - 1) / NR;
++    for (int64_t c = 0; c < a.ic; ++c) {
++        gather(a, p, img + c * a.src_nb2, t0, n, D);
++        if (n < np * NR) {
++            for (int i = 0; i < T * T; ++i) { memset(D + i * NT_MAX + n, 0, (np * NR - n) * sizeof(float)); }
++        }
++        for (int64_t q = 0; q < np; ++q) {
++            for (int v = 0; v < NV; ++v) {
++                const float * d = D + q * NR + v * VL;
++                vec m[T][T], in[T], out[T];
++                for (int x = 0; x < T; ++x) {
++                    for (int y = 0; y < T; ++y) { in[y] = load(d + (y * T + x) * NT_MAX); }
++                    transform_in(in, out);
++                    for (int y = 0; y < T; ++y) { m[y][x] = out[y]; }
++                }
++                float * o = V + (q * a.ic + c) * NR + v * VL;
++                for (int y = 0; y < T; ++y) {
++                    transform_in(m[y], out);
++                    for (int x = 0; x < T; ++x) { store(o + (size_t) (y * T + x) * p.v_f, out[x]); }
++                }
++            }
++        }
++    }
++}
++
++static void output_transform(const Args & a, const Plan & p, char * img, int64_t t0, int64_t n, const float * U) {
++    alignas(64) float Y[M * M * NT_MAX];
++    float row[M * NT_MAX];
++    const int64_t np = (n + NR - 1) / NR;
++    for (int64_t c = 0; c < a.oc; ++c) {
++        for (int64_t q = 0; q < np; ++q) {
++            for (int v = 0; v < NV; ++v) {
++                const float * u = U + (q * a.oc + c) * NR + v * VL;
++                vec m[M][T], in[T], out[M];
++                for (int x = 0; x < T; ++x) {
++                    for (int y = 0; y < T; ++y) { in[y] = load(u + (size_t) (y * T + x) * p.u_f); }
++                    transform_out(in, out);
++                    for (int y = 0; y < M; ++y) { m[y][x] = out[y]; }
++                }
++                float * o = Y + q * NR + v * VL;
++                for (int y = 0; y < M; ++y) {
++                    transform_out(m[y], out);
++                    for (int x = 0; x < M; ++x) { store(o + (y * M + x) * NT_MAX, out[x]); }
++                }
++            }
++        }
++        char * plane = img + c * a.dst_nb2;
++        for (int64_t s = 0; s < n;) {
++            const int64_t ty = (t0 + s) / p.tx, tx = (t0 + s) % p.tx;
++            const int64_t run = std::min<int64_t>(n - s, p.tx - tx);
++            const int64_t len = std::min<int64_t>(run * M, a.ow - tx * M);
++            for (int y = 0; y < M && ty * M + y < a.oh; ++y) {
++                float *       d = (float *) (plane + (ty * M + y) * a.dst_nb1) + tx * M;
++                float *       r = len == run * M ? d : row;
++                const float * o = Y + y * M * NT_MAX + s;
++                int64_t i = 0;
++                for (; i + 4 <= run; i += 4) {
++                    transpose4(o + i, o + NT_MAX + i, o + 2 * NT_MAX + i, o + 3 * NT_MAX + i,
++                               r + i * M, r + i * M + 4, r + i * M + 8, r + i * M + 12);
++                }
++                for (; i < run; ++i) {
++                    for (int x = 0; x < M; ++x) { r[i * M + x] = o[x * NT_MAX + i]; }
++                }
++                if (r == row) { memcpy(d, row, len * sizeof(float)); }
++            }
++            s += run;
++        }
++    }
++}
++
++static void chunk(const Args & a, const Plan & p, int64_t c, const float * G, float * V) {
++    static const struct Table { tile_fn t[MR + 1]; Table() { TileTable<MR>::fill(t); } } table;
++    const int64_t per_image = p.chunks / a.n;
++    const int64_t img = c / per_image, t0 = (c % per_image) * p.nt;
++    const int64_t n = std::min<int64_t>(p.nt, p.tiles - t0), np = (n + NR - 1) / NR;
++    float * U = V + F * p.v_f;
++    input_transform(a, p, a.src + img * a.src_nb3, t0, n, V);
++    for (int f = 0; f < F; ++f) {
++        const float * Gf = G + f * p.g_f, * Vf = V + f * p.v_f;
++        float *       Uf = U + f * p.u_f;
++        for (int64_t k0 = 0; k0 < a.ic; k0 += KC) {
++            const int64_t k = std::min<int64_t>(KC, a.ic - k0);
++            for (int64_t o = 0; o < a.oc; o += MR) {
++                const int64_t mr = std::min<int64_t>(MR, a.oc - o);
++                for (int64_t q = 0; q < np; ++q) {
++                    table.t[mr](k, Gf + o * a.ic + k0 * mr, Vf + (q * a.ic + k0) * NR, Uf + (q * a.oc + o) * NR, k0 == 0);
++                }
++            }
++        }
++    }
++    output_transform(a, p, a.dst + img * a.dst_nb3, t0, n, U);
++}
++
++// Called by every thread. barrier() waits for all of them, next(reset) hands out chunk numbers (reset by thread 0 only).
++template <typename Barrier, typename Set, typename Add>
++static void run(Args a, int ith, int nth, void * wdata, Barrier barrier, Set set, Add add) {
++    const Plan p = plan(a.ic, a.oc, a.ow, a.oh, a.n, nth);
++    char *  w = (char *) (((uintptr_t) wdata + 63) & ~(uintptr_t) 63);
++    float * G = (float *) w;
++    float * V = (float *) (w + p.g_bytes + (size_t) ith * p.thread_bytes);
++    const int64_t oc = a.oc, block = oc_block(a.ic, oc);
++    char * dst = a.dst;
++    for (a.oc0 = 0; a.oc0 < oc; a.oc0 += block) {
++        a.oc  = std::min(block, oc - a.oc0);
++        a.dst = dst + a.oc0 * a.dst_nb2;
++        if (a.oc0 > 0) { barrier(); }  // the others may still read G or count chunks
++        const int64_t panels = (a.oc + MR - 1) / MR;
++        kernel_transform(a, p, G, panels * ith / nth, panels * (ith + 1) / nth);
++        if (ith == 0) { set(nth); }
++        barrier();
++        for (int64_t c = ith; c < p.chunks; c = add(1)) { chunk(a, p, c, G, V); }
++    }
++}
++
++}  // namespace ggml_winograd
++
++#endif  // GGML_WINOGRAD
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index f26f3ce..febe765 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -3436,6 +3436,9 @@ struct ggml_cplan ggml_graph_plan(
+                 case GGML_OP_CONV_3D:
+                     {
+                         cur = GGML_IM2COL_WORK_SIZE;
++                        if (node->op == GGML_OP_CONV_2D) {
++                            cur = MAX(cur, ggml_conv_2d_winograd_work_size(node, n_tasks));
++                        }
+                     } break;
+                 case GGML_OP_CONV_TRANSPOSE_2D:
+                     {
+diff --git a/src/ggml-cpu/ops.cpp b/src/ggml-cpu/ops.cpp
+index 6b61b70..c4d92f5 100644
+--- a/src/ggml-cpu/ops.cpp
++++ b/src/ggml-cpu/ops.cpp
+@@ -4,6 +4,7 @@
+ #include "ggml-impl.h"
+ #include "ggml-quants.h"
+ #include "binary-ops.h"
++#include "conv-winograd.h"
+ #include "simd-gemm.h"
+ #include "ggml.h"
+ #include "unary-ops.h"
+@@ -7374,7 +7375,8 @@ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params
+     const int64_t patch_total     = dst->ne[3] * dst_w * dst_h;
+ 
+     const int64_t space_per_patch   = knl_n * traits->type_size + c_out * sizeof(float);
+-    const int64_t batch_size        = params->wsize / space_per_patch;
++    // At most 16 MB of patches: the buffer is larger in a graph with Winograd convolutions.
++    const int64_t batch_size        = std::min<int64_t>(params->wsize, GGML_IM2COL_WORK_SIZE) / space_per_patch;
+     const int64_t patches_per_batch = batch_size > 8 ? (batch_size / 8) * 8 : batch_size;
+     const int64_t batch_n           = (patch_total + patches_per_batch - 1) / patches_per_batch;
+ 
+@@ -7491,6 +7493,52 @@ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params
+     }
+ }
+ 
++#ifdef GGML_WINOGRAD
++// GGML_CPU_CONV_WINOGRAD=0 keeps the patch GEMM. Few output pixels do not pay for the transformed kernel (4 times the
++// F32 weights, built per call), few channels not for the transforms.
++static bool conv_2d_winograd_takes(const ggml_tensor * dst) {
++    static const bool on = [] {
++        const char * env = getenv("GGML_CPU_CONV_WINOGRAD");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    const ggml_tensor * k = dst->src[0];
++    const ggml_tensor * s = dst->src[1];
++    return on && k->ne[0] == 3 && k->ne[1] == 3 && dst->op_params[0] == 1 && dst->op_params[1] == 1 && dst->op_params[4] == 1 &&
++           dst->op_params[5] == 1 && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32) && ggml_is_contiguous(k) &&
++           s->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && s->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
++           k->ne[2] >= 8 && k->ne[3] >= 16 && dst->ne[0] * dst->ne[1] * dst->ne[3] >= 64 * 64;
++}
++
++size_t ggml_conv_2d_winograd_work_size(const ggml_tensor * dst, int n_threads) {
++    return conv_2d_winograd_takes(dst) ?
++        ggml_winograd::work_size(dst->src[0]->ne[2], dst->ne[2], dst->ne[0], dst->ne[1], dst->ne[3], n_threads) : 0;
++}
++
++static bool ggml_compute_forward_conv_2d_winograd(const ggml_compute_params * params, ggml_tensor * dst) {
++    const size_t need = params->use_ref ? 0 : ggml_conv_2d_winograd_work_size(dst, params->nth);
++    if (need == 0 || need > params->wsize) {
++        return false;
++    }
++    const ggml_tensor * k = dst->src[0];
++    const ggml_tensor * s = dst->src[1];
++    const auto f16 = [](const void * p, int64_t first, float * out, int64_t n) { ggml_fp16_to_fp32_row((const ggml_fp16_t *) p + first, out, n); };
++    const auto f32 = [](const void * p, int64_t first, float * out, int64_t n) { memcpy(out, (const float *) p + first, n * sizeof(float)); };
++    ggml_winograd::Args a = {
++        k->ne[2], k->ne[3], 0, s->ne[0], s->ne[1], dst->ne[0], dst->ne[1], dst->ne[3], dst->op_params[2], dst->op_params[3],
++        (const char *) s->data, s->nb[1], s->nb[2], s->nb[3], (char *) dst->data, dst->nb[1], dst->nb[2], dst->nb[3], k->data, f32,
++    };
++    if (k->type == GGML_TYPE_F16) { a.to_f32 = f16; }
++    const auto barrier = [params] { ggml_barrier(params->threadpool); };
++    const auto set     = [params](int v) { ggml_threadpool_chunk_set(params->threadpool, v); };
++    const auto add     = [params](int v) { return ggml_threadpool_chunk_add(params->threadpool, v); };
++    ggml_winograd::run(a, params->ith, params->nth, params->wdata, barrier, set, add);
++    return true;
++}
++#else
++size_t ggml_conv_2d_winograd_work_size(const ggml_tensor *, int) { return 0; }
++static bool ggml_compute_forward_conv_2d_winograd(const ggml_compute_params *, ggml_tensor *) { return false; }
++#endif
++
+ void ggml_compute_forward_conv_2d(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -7498,6 +7546,10 @@ void ggml_compute_forward_conv_2d(
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+ 
++    if (ggml_compute_forward_conv_2d_winograd(params, dst)) {
++        return;
++    }
++
+     ggml_compute_forward_conv_2d_impl(params, src0, src1, dst, src0->type);
+ }
+ 
+@@ -7547,7 +7599,8 @@ static void ggml_compute_forward_conv_3d_impl(const ggml_compute_params * params
+     const int64_t patch_total       = n * dst_w * dst_h * dst_d;
+ 
+     const int64_t space_per_patch   = knl_n_total * traits->type_size + oc * sizeof(float);
+-    const int64_t batch_size        = params->wsize / space_per_patch;
++    // At most 16 MB of patches: the buffer is larger in a graph with Winograd convolutions.
++    const int64_t batch_size        = std::min<int64_t>(params->wsize, GGML_IM2COL_WORK_SIZE) / space_per_patch;
+     const int64_t patches_per_batch = batch_size > 8 ? (batch_size / 8) * 8 : batch_size;
+     const int64_t batch_n           = (patch_total + patches_per_batch - 1) / patches_per_batch;
+ 
+diff --git a/src/ggml-cpu/ops.h b/src/ggml-cpu/ops.h
+index 2e5b534..807f5a1 100644
+--- a/src/ggml-cpu/ops.h
++++ b/src/ggml-cpu/ops.h
+@@ -69,6 +69,7 @@ void ggml_compute_forward_im2col_back_f32(const struct ggml_compute_params * par
+ void ggml_compute_forward_im2col_3d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_col2im_1d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_conv_2d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++size_t ggml_conv_2d_winograd_work_size(const struct ggml_tensor * dst, int n_threads); // 0: the patch GEMM runs
+ void ggml_compute_forward_conv_3d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_conv_transpose_2d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_conv_2d_dw(const struct ggml_compute_params * params, struct ggml_tensor * dst);

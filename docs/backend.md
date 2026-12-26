@@ -272,8 +272,11 @@ sd-cli -m model.safetensors -p "a cat" --conv-direct off,diffusion=on
   `on` for 2D and 3D when ggml carries the row-run direct kernels
   (`scripts/unsloth/ggml-patches/0014`, applied by the prebuilt workflow) and
   `off` otherwise: the direct kernels use a fixed patch buffer instead of the
-  full im2col matrix and match im2col bit for bit with F16 weights. Other
-  backends default to `off`. Results and decision logs are cached per compute
+  full im2col matrix and match im2col bit for bit with F16 weights, except 3x3
+  2D convolutions with stride 1: those run a Winograd kernel in 32-bit floats
+  (`0094`; x86 with AVX2 or AVX-512, ARM64; `GGML_CPU_CONV_WINOGRAD=0` turns it
+  off), which is faster and closer to the exact result. Other backends default
+  to `off`. Results and decision logs are cached per compute
   backend and dimension in the context, as with flash attention. Each dimension is selected independently,
   and all compute devices in a module must qualify. Parameter-storage devices do
   not affect this choice.
