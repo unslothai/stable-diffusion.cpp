@@ -1,0 +1,268 @@
+From a96bfcb18528ea9fbea00db0228885c4580a2f35 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Sat, 26 Dec 2026 04:43:10 -0800
+Subject: [PATCH] ggml-vulkan: Q2_K integer matmul applies scale and offset
+ once per 16 values on AMD
+
+Q2_K stores one scale and one offset per 16 weights. The integer shader
+applied both after every packed dot product of 4 values. The new variant adds
+up 16 values first and takes the sum of the activations from shared memory.
+Only AMD cards take it; other vendors keep the old shader.
+---
+ src/ggml-vulkan/ggml-vulkan.cpp               | 27 ++++++---
+ .../vulkan-shaders/mul_mmq_funcs.glsl         | 57 +++++++++++++++++++
+ .../vulkan-shaders/mul_mmq_shmem_types.glsl   |  9 +++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  3 +
+ 4 files changed, 89 insertions(+), 7 deletions(-)
+
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 0684530..30c0009 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1550,6 +1550,11 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
+     return supported;
+ }
+ 
++// Q2_K matmul shader that applies scale and offset once per 16 values. Timed on AMD only, so other vendors keep the old one.
++static bool ggml_vk_q2k_halves(const vk_device& device) {
++    return device->vendor_id == VK_VENDOR_ID_AMD;
++}
++
+ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
+ 
+     // FLOAT_TYPE in the shader is float16_t with fp16 support, otherwise float.
+@@ -1569,6 +1574,8 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
+         return (off + struct_align - 1) & ~(struct_align - 1);
+     };
+ 
++    const bool q2k_halves = src0_type == GGML_TYPE_Q2_K && ggml_vk_q2k_halves(device);
++
+     uint32_t block_a_size = 0;
+     switch (src0_type) {
+         case GGML_TYPE_Q2_0:    block_a_size = std430_size({{32, 4}, {fp_size,  fp_align}});                  break; // qs[8] + dm
+@@ -1581,7 +1588,8 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
+         case GGML_TYPE_MXFP4:   block_a_size = std430_size({{32, 4}, {fp_size,  fp_align}});                  break; // qs[8] + d
+         case GGML_TYPE_IQ4_NL:  block_a_size = std430_size({{32, 4}, {fp_size,  fp_align}});                  break; // qs[8] + d
+         case GGML_TYPE_NVFP4:   block_a_size = std430_size({{32, 4}, {fp2_size, fp2_align}});                 break; // qs[8] + d_scales(vec2)
+-        case GGML_TYPE_Q2_K:    block_a_size = std430_size({{ 8, 4}, {2, 2}, {fp2_size, fp2_align}});         break; // qs[2] + scales(u8vec2) + dm(vec2)
++        case GGML_TYPE_Q2_K:    block_a_size = q2k_halves ? std430_size({{8, 4}, {2 * fp2_size, fp2_align}})               // qs[2] + dm[2](vec2)
++                                                          : std430_size({{8, 4}, {2, 2}, {fp2_size, fp2_align}}); break; // qs[2] + scales(u8vec2) + dm(vec2)
+         case GGML_TYPE_Q3_K:    block_a_size = std430_size({{16, 4}, {fp2_size, fp2_align}});                 break; // qs[4] + d_scales(vec2)
+         case GGML_TYPE_Q4_K:    block_a_size = std430_size({{16, 4}, {fp2_size, fp2_align}});                 break; // qs[4] + dm(vec2)
+         case GGML_TYPE_Q5_K:    block_a_size = std430_size({{32, 4}, {fp2_size, fp2_align}});                 break; // qs[8] + dm(vec2)
+@@ -1594,8 +1602,9 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
+     // IQ3_S also copies its 512-entry grid into shared memory (types.glsl, init_iq_shmem)
+     const uint32_t lut_size = (src0_type == GGML_TYPE_IQ3_S) ? 4*512 : 0;
+ 
+-    // block_b_cache: { int32_t qs[8]; FLOAT_TYPEV2 ds; }
+-    const uint32_t block_b_size = std430_size({{32, 4}, {fp2_size, fp2_align}});
++    // block_b_cache: { int32_t qs[8]; FLOAT_TYPEV2 ds; }, with q2k_halves { int32_t qs[8]; FLOAT_TYPE d; int32_t sums; }
++    const uint32_t block_b_size = q2k_halves ? std430_size({{32, 4}, {fp_size, fp_align}, {4, 4}})
++                                             : std430_size({{32, 4}, {fp2_size, fp2_align}});
+ 
+     const uint32_t BM = warptile[1];
+     const uint32_t BN = warptile[2];
+@@ -2690,6 +2699,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         };
+ #endif
+ 
++#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
++        const bool q2k_halves = ggml_vk_q2k_halves(device);
++#endif
++
+         std::vector<vk_tile_config> tc_id = {{s_warptile_id, s_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
+         std::vector<vk_tile_config> tc_mmqid = {{s_warptile_mmqid, s_mmq_wg_denoms, s_align}, {m_warptile_mmqid, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid, l_mmq_wg_denoms, l_align}};
+ 
+@@ -2729,7 +2742,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 sg_create_mmq({GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q8_0_q8_1", matmul_q8_0_q8_1_len, matmul_q8_0_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_MXFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_mxfp4_q8_1", matmul_mxfp4_q8_1_len, matmul_mxfp4_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_iq4_xs_q8_1", matmul_iq4_xs_q8_1_len, matmul_iq4_xs_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+-                sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q2_k_q8_1", matmul_q2_k_q8_1_len, matmul_q2_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
++                sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q2_k_q8_1", q2k_halves ? matmul_q2_k_halves_q8_1_len : matmul_q2_k_q8_1_len, q2k_halves ? matmul_q2_k_halves_q8_1_data : matmul_q2_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_Q3_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q3_k_q8_1", matmul_q3_k_q8_1_len, matmul_q3_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q4_k_q8_1", matmul_q4_k_q8_1_len, matmul_q4_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q5_k_q8_1", matmul_q5_k_q8_1_len, matmul_q5_k_q8_1_data, sizeof(vk_mat_mat_push_constants), 3);
+@@ -2767,7 +2780,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                     sg_create_mmq({GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_q8_0_q8_1", matmul_id_subgroup_q8_0_q8_1_len, matmul_id_subgroup_q8_0_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
+                     sg_create_mmq({GGML_TYPE_MXFP4, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_mxfp4_q8_1", matmul_id_subgroup_mxfp4_q8_1_len, matmul_id_subgroup_mxfp4_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
+                     sg_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_subgroup_iq4_xs_q8_1", matmul_id_subgroup_iq4_xs_q8_1_len, matmul_id_subgroup_iq4_xs_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
+-                    sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_subgroup_q2_k_q8_1", matmul_id_subgroup_q2_k_q8_1_len, matmul_id_subgroup_q2_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
++                    sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_subgroup_q2_k_q8_1", q2k_halves ? matmul_id_subgroup_q2_k_halves_q8_1_len : matmul_id_subgroup_q2_k_q8_1_len, q2k_halves ? matmul_id_subgroup_q2_k_halves_q8_1_data : matmul_id_subgroup_q2_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
+                     sg_create_mmq({GGML_TYPE_Q3_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_subgroup_q3_k_q8_1", matmul_id_subgroup_q3_k_q8_1_len, matmul_id_subgroup_q3_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
+                     sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_subgroup_q4_k_q8_1", matmul_id_subgroup_q4_k_q8_1_len, matmul_id_subgroup_q4_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
+                     sg_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_subgroup_q5_k_q8_1", matmul_id_subgroup_q5_k_q8_1_len, matmul_id_subgroup_q5_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size_16);
+@@ -2804,7 +2817,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                     sg_create_mmq({GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_q8_0_q8_1", matmul_id_q8_0_q8_1_len, matmul_id_q8_0_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                     sg_create_mmq({GGML_TYPE_MXFP4, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_mxfp4_q8_1", matmul_id_mxfp4_q8_1_len, matmul_id_mxfp4_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                     sg_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int, "matmul_id_iq4_xs_q8_1", matmul_id_iq4_xs_q8_1_len, matmul_id_iq4_xs_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+-                    sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_q2_k_q8_1", matmul_id_q2_k_q8_1_len, matmul_id_q2_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
++                    sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_q2_k_q8_1", q2k_halves ? matmul_id_q2_k_halves_q8_1_len : matmul_id_q2_k_q8_1_len, q2k_halves ? matmul_id_q2_k_halves_q8_1_data : matmul_id_q2_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                     sg_create_mmq({GGML_TYPE_Q3_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_q3_k_q8_1", matmul_id_q3_k_q8_1_len, matmul_id_q3_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                     sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_q4_k_q8_1", matmul_id_q4_k_q8_1_len, matmul_id_q4_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                     sg_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, true, false}, tc_mmqid_int_k, "matmul_id_q5_k_q8_1", matmul_id_q5_k_q8_1_len, matmul_id_q5_k_q8_1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+@@ -2842,7 +2855,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 sg_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q5_1_q8_1", matmul_q5_1_q8_1_fp32_len, matmul_q5_1_q8_1_fp32_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q8_0_q8_1", matmul_q8_0_q8_1_fp32_len, matmul_q8_0_q8_1_fp32_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_iq4_xs_q8_1", matmul_iq4_xs_q8_1_fp32_len, matmul_iq4_xs_q8_1_fp32_data, sizeof(vk_mat_mat_push_constants), 3);
+-                sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q2_k_q8_1", matmul_q2_k_q8_1_fp32_len, matmul_q2_k_q8_1_fp32_data, sizeof(vk_mat_mat_push_constants), 3);
++                sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q2_k_q8_1", q2k_halves ? matmul_q2_k_halves_q8_1_fp32_len : matmul_q2_k_q8_1_fp32_len, q2k_halves ? matmul_q2_k_halves_q8_1_fp32_data : matmul_q2_k_q8_1_fp32_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_Q3_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q3_k_q8_1", matmul_q3_k_q8_1_fp32_len, matmul_q3_k_q8_1_fp32_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q4_k_q8_1", matmul_q4_k_q8_1_fp32_len, matmul_q4_k_q8_1_fp32_data, sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q5_k_q8_1", matmul_q5_k_q8_1_fp32_len, matmul_q5_k_q8_1_fp32_data, sizeof(vk_mat_mat_push_constants), 3);
+diff --git a/src/ggml-vulkan/vulkan-shaders/mul_mmq_funcs.glsl b/src/ggml-vulkan/vulkan-shaders/mul_mmq_funcs.glsl
+index d9f2f57..221f7d3 100644
+--- a/src/ggml-vulkan/vulkan-shaders/mul_mmq_funcs.glsl
++++ b/src/ggml-vulkan/vulkan-shaders/mul_mmq_funcs.glsl
+@@ -340,19 +340,54 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
+ 
+         buf_a[buf_ib].qs[iqs] = vals0 | (vals1 << 2) | (vals2 << 4) | (vals3 << 6);
+ 
++#if defined(Q2_K_HALVES)
++        const uint scale = uint(data_a[ib_k].scales[iqs_k / 4]);
++        buf_a[buf_ib].dm[iqs] = FLOAT_TYPEV2(vec2(data_a_packed32[ib_k].dm) * vec2(scale & 0xF, scale >> 4));
++#else
+         if (iqs == 0) {
+             buf_a[buf_ib].dm = FLOAT_TYPEV2(data_a_packed32[ib_k].dm);
+             buf_a[buf_ib].scales = unpack8(uint32_t(data_a_packed16[ib_k].scales[iqs_k / 8])).xy; // vec4 used due to #12147
+         }
++#endif
+     } else {
+         buf_a[buf_ib].qs[iqs] = 0;
+ 
++#if defined(Q2_K_HALVES)
++        buf_a[buf_ib].dm[iqs] = FLOAT_TYPEV2(0.0f);
++#else
+         if (iqs == 0) {
+             buf_a[buf_ib].dm = FLOAT_TYPEV2(0.0f);
+             buf_a[buf_ib].scales = u8vec2(0);
+         }
++#endif
++    }
++}
++
++#if defined(Q2_K_HALVES)
++void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
++    [[unroll]] for (uint iqs = 0; iqs < 2; iqs++) {
++        cache_a[reg_ib].dm[iqs] = buf_a[buf_ib].dm[iqs];
++        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
++    }
++}
++
++// Scale and offset are applied once per 16 values, not once per 4
++ACC_TYPE mmq_dot_product(const uint ib_a) {
++    int32_t sum0 = 0;
++    int32_t sum1 = 0;
++
++    [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
++        sum0 += dotPacked4x8EXT(int32_t((cache_a[ib_a].qs[0] >> (iqs * 2)) & 0x03030303), cache_b.qs[iqs]);
++        sum1 += dotPacked4x8EXT(int32_t((cache_a[ib_a].qs[1] >> (iqs * 2)) & 0x03030303), cache_b.qs[iqs + 4]);
+     }
++
++    const vec2 sums_b = vec2(float(bitfieldExtract(cache_b.sums, 0, 16)), float(bitfieldExtract(cache_b.sums, 16, 16)));
++    const vec2 dm0 = vec2(cache_a[ib_a].dm[0]);
++    const vec2 dm1 = vec2(cache_a[ib_a].dm[1]);
++
++    return ACC_TYPE(float(cache_b.d) * (dm0.x * float(sum0) + dm1.x * float(sum1) - dm0.y * sums_b.x - dm1.y * sums_b.y));
+ }
++#else
+ 
+ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+     cache_a[reg_ib].dm = buf_a[buf_ib].dm;
+@@ -379,6 +414,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
+     return ACC_TYPE(float(cache_b.ds.x) * (float(cache_a[ib_a].dm.x) * float(sum_d) - float(cache_a[ib_a].dm.y) * float(sum_m)));
+ }
+ #endif
++#endif
+ 
+ #if defined(DATA_A_Q3_K)
+ // 2-byte loads for Q3_K blocks (110 bytes)
+@@ -654,7 +690,18 @@ void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
+         const uint ib_inner = ib % 4;
+ 
+         if (iqs == 0) {
++#if defined(Q2_K_HALVES)
++            const ivec4 q0 = data_b[ib_outer].qs[ib_inner * 2];
++            const ivec4 q1 = data_b[ib_outer].qs[ib_inner * 2 + 1];
++            const int32_t sum0 = dotPacked4x8EXT(q0.x, 0x01010101) + dotPacked4x8EXT(q0.y, 0x01010101) +
++                                 dotPacked4x8EXT(q0.z, 0x01010101) + dotPacked4x8EXT(q0.w, 0x01010101);
++            const int32_t sum1 = dotPacked4x8EXT(q1.x, 0x01010101) + dotPacked4x8EXT(q1.y, 0x01010101) +
++                                 dotPacked4x8EXT(q1.z, 0x01010101) + dotPacked4x8EXT(q1.w, 0x01010101);
++            buf_b[buf_ib].d = FLOAT_TYPE(data_b[ib_outer].ds[ib_inner].x);
++            buf_b[buf_ib].sums = (sum0 & 0xFFFF) | (sum1 << 16);
++#else
+             buf_b[buf_ib].ds = FLOAT_TYPEV2(data_b[ib_outer].ds[ib_inner]);
++#endif
+         }
+ 
+         const ivec4 values = data_b[ib_outer].qs[ib_inner * 2 + iqs];
+@@ -664,7 +711,12 @@ void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
+         buf_b[buf_ib].qs[iqs * 4 + 3] = values.w;
+     } else {
+         if (iqs == 0) {
++#if defined(Q2_K_HALVES)
++            buf_b[buf_ib].d = FLOAT_TYPE(0.0f);
++            buf_b[buf_ib].sums = 0;
++#else
+             buf_b[buf_ib].ds = FLOAT_TYPEV2(0.0f);
++#endif
+         }
+ 
+         buf_b[buf_ib].qs[iqs * 4    ] = 0;
+@@ -675,7 +727,12 @@ void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
+ }
+ 
+ void block_b_to_registers(const uint ib) {
++#if defined(Q2_K_HALVES)
++    cache_b.d = buf_b[ib].d;
++    cache_b.sums = buf_b[ib].sums;
++#else
+     cache_b.ds = buf_b[ib].ds;
++#endif
+     [[unroll]] for (uint iqs = 0; iqs < BK / 4; iqs++) {
+         cache_b.qs[iqs] = buf_b[ib].qs[iqs];
+     }
+diff --git a/src/ggml-vulkan/vulkan-shaders/mul_mmq_shmem_types.glsl b/src/ggml-vulkan/vulkan-shaders/mul_mmq_shmem_types.glsl
+index 56784cf..d64c9c9 100644
+--- a/src/ggml-vulkan/vulkan-shaders/mul_mmq_shmem_types.glsl
++++ b/src/ggml-vulkan/vulkan-shaders/mul_mmq_shmem_types.glsl
+@@ -75,8 +75,12 @@ struct block_a_cache {
+ #define QUANT_R_MMQ 4
+ struct block_a_cache {
+     uint32_t qs[2];
++#if defined(Q2_K_HALVES)
++    FLOAT_TYPEV2 dm[2]; // scale and offset of the first and of the last 16 values
++#else
+     u8vec2 scales;
+     FLOAT_TYPEV2 dm;
++#endif
+ };
+ #elif defined(DATA_A_Q3_K)
+ #define QUANT_R_MMQ 2
+@@ -107,5 +111,10 @@ struct block_a_cache {
+ struct block_b_cache
+ {
+     int32_t qs[8];
++#if defined(Q2_K_HALVES)
++    FLOAT_TYPE d;
++    int32_t sums; // sum of the first and of the last 16 values, 16 bits each
++#else
+     FLOAT_TYPEV2 ds;
++#endif
+ };
+diff --git a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index daeea9c..899bfcf 100644
+--- a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -628,6 +628,9 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+         if (!f16acc && !coopmat && !coopmat2 && !dot2 && (is_legacy_quant(tname) || is_k_quant(tname) || tname == "mxfp4" || tname == "iq3_s" || tname == "iq4_xs")) {
+             string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"},}), fp16, coopmat, coopmat2, f16acc);
++            if (tname == "q2_k") {
++                string_to_spv(shader_name + "_q2_k_halves_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"Q2_K_HALVES", "1"}, {"D_TYPE", "float"},}), fp16, coopmat, coopmat2, f16acc);
++            }
+         }
+ #endif
+ 
+-- 
+2.98.0
+
