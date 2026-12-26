@@ -29,6 +29,10 @@ ggml_tensor* ggml_ext_torch_permute(GGMLRunnerContext* runner_ctx,
                                     int axis2,
                                     int axis3);
 
+// [C, W, H, T] -> [W, H, T, C]. On Vulkan as a 2D transpose, which is copied in tiles. The 4D permute has its innermost
+// axis in dimension 3, takes ggml's value by value copy, and that is 20 times slower on a Radeon.
+ggml_tensor* ggml_ext_channels_last(GGMLRunnerContext* runner_ctx, ggml_tensor* x);
+
 ggml_tensor* ggml_ext_slice(GGMLRunnerContext* runner_ctx,
                             ggml_tensor* x,
                             int dim,

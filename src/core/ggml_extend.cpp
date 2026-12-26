@@ -44,6 +44,15 @@ ggml_tensor* ggml_ext_torch_permute(GGMLRunnerContext* runner_ctx,
     return ggml_permute(ctx, x, ggml_axes[0], ggml_axes[1], ggml_axes[2], ggml_axes[3]);
 }
 
+ggml_tensor* ggml_ext_channels_last(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
+    if (runner_ctx->backend == nullptr || !sd_backend_is(runner_ctx->backend, "Vulkan") || !ggml_is_contiguous(x)) {
+        return ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 1, 2, 3, 0));
+    }
+    auto ctx  = runner_ctx->ggml_ctx;
+    auto flat = ggml_reshape_2d(ctx, x, x->ne[0], x->ne[1] * x->ne[2] * x->ne[3]);
+    return ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_transpose(ctx, flat)), x->ne[1], x->ne[2], x->ne[3], x->ne[0]);
+}
+
 ggml_tensor* ggml_ext_slice(GGMLRunnerContext* runner_ctx,
                             ggml_tensor* x,
                             int dim,
