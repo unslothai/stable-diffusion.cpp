@@ -1266,14 +1266,15 @@ struct LTXVideoVAE : public VAE {
     }
 
     ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
-        ggml_cgraph* gf       = new_graph_custom(20480);
+        ggml_cgraph* gf       = new_graph_custom(65536);
         ggml_tensor* z        = make_input(z_tensor);
         ggml_tensor* timestep = nullptr;
         if (timestep_conditioning) {
             timestep = make_input(decode_timestep_tensor);
         }
 
-        auto runner_ctx = get_context();
+        auto runner_ctx         = get_context();
+        runner_ctx.conv3d_as_2d = true;
         ggml_tensor* out;
         out = decode_graph ? vae.decode(&runner_ctx, z, timestep) : vae.encode(&runner_ctx, z);
         ggml_build_forward_expand(gf, out);
@@ -1284,7 +1285,7 @@ struct LTXVideoVAE : public VAE {
     ggml_cgraph* build_temporal_tile_graph(const sd::Tensor<float>& z_chunk_tensor,
                                            int chunk_idx,
                                            int chunk_overlap) {
-        ggml_cgraph* gf       = new_graph_custom(20480);
+        ggml_cgraph* gf       = new_graph_custom(65536);
         ggml_tensor* z        = make_input(z_chunk_tensor);
         ggml_tensor* timestep = nullptr;
         if (timestep_conditioning) {
@@ -1296,15 +1297,16 @@ struct LTXVideoVAE : public VAE {
             feat_map[feat_idx] = get_cache_tensor_by_name(temporal_feat_cache_name(feat_idx));
         }
 
-        auto runner_ctx  = get_context(gf);
-        int feat_count   = 0;
-        ggml_tensor* out = vae.decode_tiled_chunk(&runner_ctx,
-                                                  z,
-                                                  timestep,
-                                                  feat_map,
-                                                  chunk_idx,
-                                                  chunk_overlap,
-                                                  feat_count);
+        auto runner_ctx         = get_context(gf);
+        runner_ctx.conv3d_as_2d = true;
+        int feat_count          = 0;
+        ggml_tensor* out        = vae.decode_tiled_chunk(&runner_ctx,
+                                                         z,
+                                                         timestep,
+                                                         feat_map,
+                                                         chunk_idx,
+                                                         chunk_overlap,
+                                                         feat_count);
 
         for (int feat_idx = 0; feat_idx < feat_count && feat_idx < static_cast<int>(feat_map.size()); ++feat_idx) {
             ggml_tensor* feat_cache = feat_map[static_cast<size_t>(feat_idx)];

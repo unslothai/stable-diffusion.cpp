@@ -1466,10 +1466,11 @@ namespace WAN {
         }
 
         ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
-            ggml_cgraph* gf = new_graph_custom(10240 * z_tensor.shape()[2]);
+            ggml_cgraph* gf = new_graph_custom((decode_graph ? 20480 : 10240) * z_tensor.shape()[2]);
             ggml_tensor* z  = make_input(z_tensor);
 
-            auto runner_ctx = get_context();
+            auto runner_ctx         = get_context();
+            runner_ctx.conv3d_as_2d = true;
 
             ggml_tensor* out = decode_graph ? ae.decode(&runner_ctx, z) : ae.encode(&runner_ctx, z);
 
@@ -1479,7 +1480,7 @@ namespace WAN {
         }
 
         ggml_cgraph* build_temporal_tile_graph(const sd::Tensor<float>& z_tensor, int chunk_idx, int decode_frames) {
-            ggml_cgraph* gf = new_graph_custom(std::max<size_t>(20480, 10240 * z_tensor.shape()[2]));
+            ggml_cgraph* gf = new_graph_custom(std::max<size_t>(20480, 20480 * z_tensor.shape()[2]));
 
             ae.clear_cache();
 
@@ -1490,7 +1491,8 @@ namespace WAN {
 
             ggml_tensor* z = make_input(z_tensor);
 
-            auto runner_ctx = get_context(gf);
+            auto runner_ctx         = get_context(gf);
+            runner_ctx.conv3d_as_2d = true;
 
             ggml_tensor* out = ae.decode_tiled_chunk(&runner_ctx, z, chunk_idx, 1,
                                                      version == VERSION_WAN2_2_TI2V ? decode_frames : 1);
