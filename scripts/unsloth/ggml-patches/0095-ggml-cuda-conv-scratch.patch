@@ -279,7 +279,7 @@ index b321dcc..ad0c1e2 100644
  
  #endif
 diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
-index 75262b0..00ed8a3 100644
+index 75262b0..e521db6 100644
 --- a/src/ggml-cuda/ggml-cuda.cu
 +++ b/src/ggml-cuda/ggml-cuda.cu
 @@ -468,6 +468,18 @@ const ggml_cuda_device_info & ggml_cuda_info() {
@@ -373,7 +373,7 @@ index 75262b0..00ed8a3 100644
  static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
-@@ -5538,9 +5587,28 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -5538,9 +5587,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
          CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
      }
  
@@ -391,10 +391,6 @@ index 75262b0..00ed8a3 100644
 +            }
 +        }
 +        cuda_ctx->curr_stream_no = 0;
-+#ifdef USE_CUDA_GRAPH
-+        // Not a warmup run: the same graph would be captured next time, where running out of memory aborts.
-+        cuda_ctx->cuda_graphs.erase(graph_key);
-+#endif
 +        status = GGML_STATUS_ALLOC_FAILED;
 +    }
 +    ggml_cuda_pool_failure_recoverable = false;
@@ -404,7 +400,7 @@ index 75262b0..00ed8a3 100644
  }
  
  #if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-@@ -7154,6 +7222,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -7154,6 +7218,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_set_buffer_cache_budget") == 0) {
          return (void *) ggml_backend_cuda_set_buffer_cache_budget;
      }
