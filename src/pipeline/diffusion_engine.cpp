@@ -213,12 +213,28 @@ bool StableDiffusionGGML::reset_runners(const RunnerGroups& groups) {
     return true;
 }
 
+// A latent upscaler's file joins the catalog for one step of a clip and leaves it again. That moves the revision, but
+// every runner still reads the same files, so nothing has to be rebuilt and the encoded prompts stay valid.
+bool StableDiffusionGGML::runners_current(const ModelLoader& loader) const {
+    if (!runner_state_.ready) {
+        return false;
+    }
+    if (runner_state_.catalog_revision == loader.revision()) {
+        return true;
+    }
+    return !ConditioningCache::strict() && loader.get_sd_version() == version &&
+           std::all_of(runner_state_.sources.begin(), runner_state_.sources.end(), [&](const auto& entry) {
+               return entry.second == runner_source_versions(entry.first, loader);
+           });
+}
+
 bool StableDiffusionGGML::refresh_model_sources() {
     bool changed;
     if (!model_manager->loader().files_changed(changed, false)) {
         return false;
     }
-    if (!changed && runner_state_.ready && runner_state_.catalog_revision == model_manager->loader().revision()) {
+    if (!changed && runners_current(model_manager->loader())) {
+        runner_state_.catalog_revision = model_manager->loader().revision();
         return true;
     }
     ModelLoader candidate = model_manager->loader();
