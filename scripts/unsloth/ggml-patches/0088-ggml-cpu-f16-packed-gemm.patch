@@ -115,15 +115,18 @@ diff --git a/src/ggml-cpu/llamafile/sgemm.cpp b/src/ggml-cpu/llamafile/sgemm.cpp
 index 056da9c..71628d8 100644
 --- a/src/ggml-cpu/llamafile/sgemm.cpp
 +++ b/src/ggml-cpu/llamafile/sgemm.cpp
-@@ -56,6 +56,7 @@
+@@ -56,6 +56,10 @@
  
  #include <array>
  #include <type_traits>
 +#include <vector>
++
++// not in the anonymous namespace: GCC 15.1 and 15.2 mangle the name there (PR c++/117133) and the library does not load
++extern "C" bool ggml_cpu_f16_packed;
  
  #ifdef _MSC_VER
  #define NOINLINE __declspec(noinline)
-@@ -742,6 +743,166 @@ class tinyBLAS {
+@@ -742,6 +746,165 @@ class tinyBLAS {
      const int64_t ldc;
  };
  
@@ -133,7 +136,6 @@ index 056da9c..71628d8 100644
 +// GCC 11 and cl.exe its accumulators also leave the registers. Every output is still one FMA chain per lane over the
 +// inner size in the same order, with the same final reduction, so the bits are those of tinyBLAS.
 +// f16-packed.h picks the CPUs; GGML_CPU_F16_PACKED=0 goes back to tinyBLAS / vec_dot.
-+extern "C" bool ggml_cpu_f16_packed;
 +
 +template <typename T, typename V>
 +class packed_gemm {
@@ -290,7 +292,7 @@ index 056da9c..71628d8 100644
  #if defined(__riscv_v_intrinsic)
  template <typename D, typename V, typename TA, typename TB, typename TC>
  class tinyBLAS_RVV {
-@@ -4389,6 +4550,11 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+@@ -4389,6 +4552,11 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
      }
  
      case GGML_TYPE_BF16: {
@@ -302,7 +304,7 @@ index 056da9c..71628d8 100644
  #if defined(__AVX512BF16__)
          if (Btype == GGML_TYPE_BF16) {
              tinyBLAS<32, __m512, __m512bh, ggml_bf16_t, ggml_bf16_t, float> tb{ params, k,
-@@ -4462,6 +4628,11 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+@@ -4462,6 +4630,11 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
      }
  
      case GGML_TYPE_F16: {
