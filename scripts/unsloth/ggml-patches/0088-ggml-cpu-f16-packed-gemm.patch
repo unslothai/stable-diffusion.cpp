@@ -121,7 +121,7 @@ index 056da9c..71628d8 100644
  #include <type_traits>
 +#include <vector>
 +
-+// outside the anonymous namespace below: in it GCC 15 takes the name for a local one and the library does not load
++// not in the anonymous namespace: GCC 15 mangles the name there and the library does not load
 +extern "C" bool ggml_cpu_f16_packed;
  
  #ifdef _MSC_VER

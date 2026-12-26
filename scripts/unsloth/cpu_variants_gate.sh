@@ -62,8 +62,7 @@ case "$mode" in
         rp="$(readelf -d "$f" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*\[\(.*\)\]/\1=\2/p')"
         if [ "$rp" != 'RPATH=$ORIGIN' ]; then echo "ERROR: $(basename "$f") has '${rp:-no rpath}', want RPATH=\$ORIGIN" >&2; fail=1; fi
       done
-      # ggml skips a variant that cannot be loaded without a word, and the host then runs a slower one: resolve every
-      # symbol of each variant, also of those this runner would never pick.
+      # ggml skips a variant that does not load and silently runs a slower one.
       for f in "$dir"/libggml-cpu-*.so; do
         [ -f "$f" ] || continue
         missing="$(ldd -r "$f" 2>&1 | grep -E 'undefined symbol|not found' || true)"
