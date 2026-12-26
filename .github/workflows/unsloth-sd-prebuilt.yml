@@ -538,11 +538,10 @@ jobs:
              archs: "86-real;89-real;90-real;100;120-real"}
           - {line: cuda13, cuda: "13.3",   profile: cuda13-portable, klass: portable, rank: 60, asset: bin-Linux-Ubuntu-22.04-x86_64-cuda13, ext: zip,
              archs: "75-real;80-real;86-real;89-real;90-real;100;120-real"}
-          # Arm hosts with an NVIDIA GPU: Grace Hopper (90), Thor (101) and Grace Blackwell (100), DGX Spark (121).
-          # llama.cpp's arm64 row. The only bundle for arm64, so it is a portable one: the .zip name is what
-          # Studio looks for. ubuntu-24.04-arm: glibc 2.39. Every such host has a CPU with dotprod and FP16.
+          # Arm hosts with an NVIDIA GPU. The only arm64 bundle, so a portable one, and Studio picks it by its .zip
+          # name for every card: unlike llama.cpp's arm64 row it needs code for the older ones too (T4G, A100, Orin, L4).
           - {line: cuda13, cuda: "13.3",   profile: cuda13-portable, klass: portable, rank: 60, asset: bin-Linux-Ubuntu-24.04-aarch64-cuda13, ext: zip,
-             archs: "90-real;100;120-real;121-real", arch: arm64, runner: ubuntu-24.04-arm, cpu: "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16"}
+             archs: "75-real;80-real;86-real;87-real;89-real;90-real;100;120-real;121-real", arch: arm64, runner: ubuntu-24.04-arm, cpu: "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16"}
     # The ccache key tracks both, since both change the objects.
     env:
       CUDA_VERSION: ${{ matrix.cuda }}
@@ -780,8 +779,7 @@ jobs:
           } > "$LICENSE_FILE"
           python3 tooling/scripts/unsloth/package_bundle.py
 
-      # The runner has no GPU and no driver. The toolkit's stub stands in for libcuda.so.1: it reports no device.
-      # This checks that every other library is found and that the programs start and exit cleanly.
+      # The runner has no driver: the toolkit's stub stands in for libcuda.so.1 and reports no device.
       - name: Start the arm64 bundle
         if: ${{ matrix.arch == 'arm64' }}
         run: |
