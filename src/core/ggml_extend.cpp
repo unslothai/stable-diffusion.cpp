@@ -580,8 +580,8 @@ static ggml_tensor* conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
 }
 
 // A 3D convolution cut into parts of a few output frames, or nullptr when it is short enough. whole: the uncut one, its
-// parts are computed the same way. A driver resets the card when one step holds it for too long, and the clip is lost.
-// SD_VULKAN_CONV3D_GFLOP sets the most work of one part, 0 never cuts.
+// parts are computed the same way. amdgpu resets the card when one job runs for 2 s (Linux 6.19, 10 s before), and the
+// clip is lost. SD_VULKAN_CONV3D_GFLOP sets the most work of one part, 0 never cuts.
 static ggml_tensor* conv_3d_in_parts(GGMLRunnerContext* runner_ctx,
                                      ggml_tensor* whole,
                                      ggml_tensor* x,
