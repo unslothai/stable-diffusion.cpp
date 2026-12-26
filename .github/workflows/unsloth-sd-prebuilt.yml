@@ -276,6 +276,10 @@ jobs:
           "${RUNNER_TEMP}/test-winograd-conv"
           if GGML_CPU_CONV_WINOGRAD=0 "${RUNNER_TEMP}/test-winograd-conv"; then exit 1; fi
           rm -rf "${RUNNER_TEMP:?}/ggml-cpu" "${RUNNER_TEMP:?}/test-winograd-conv"
+          # ggml-patches/0095: work memory of the CUDA convolutions and the room the planner keeps for it.
+          g++ -std=c++17 -Iggml/src/ggml-cuda -Iggml/include -Isrc scripts/unsloth/test-conv-scratch.cpp -o "${RUNNER_TEMP}/test-conv-scratch"
+          "${RUNNER_TEMP}/test-conv-scratch"
+          rm -f "${RUNNER_TEMP:?}/test-conv-scratch"
           COMMIT="$(git rev-parse HEAD)"
           SRC_ARTIFACT="sd-source-${TAG}"
           if [ "$EXISTS" != "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
