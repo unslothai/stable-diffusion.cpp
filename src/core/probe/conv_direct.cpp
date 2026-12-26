@@ -108,6 +108,7 @@ bool sd_probe_conv_direct(ggml_backend_t backend, bool conv3d) {
             // 256-channel one. With F16 weights (every Conv2d / Conv3d block) they produce the same values as im2col +
             // mul_mat, bit for bit; F32 weights (runtime LoRA tensors) and depthwise convs keep F32 activations where
             // im2col rounds them to F16, so those come out closer to the exact result rather than identical.
+            // So do 3x3 Conv2d, which run a Winograd kernel (ggml-patches/0094).
             LOG_INFO("conv%dd direct auto: %s -> on (CPU)", dims, name);
             return true;
 #else
@@ -124,6 +125,7 @@ bool sd_probe_conv_direct(ggml_backend_t backend, bool conv3d) {
             // 256-channel one. With F16 weights (every Conv2d / Conv3d block) they produce the same values as im2col +
             // mul_mat, bit for bit; F32 weights (runtime LoRA tensors) and depthwise convs keep F32 activations where
             // im2col rounds them to F16, so those come out closer to the exact result rather than identical.
+            // So do 3x3 Conv2d, which run a Winograd kernel (ggml-patches/0094).
             LOG_INFO("conv%dd direct auto: %s -> on (CPU)", dims, name);
             return true;
 #else
@@ -140,6 +142,7 @@ bool sd_probe_conv_direct(ggml_backend_t backend, bool conv3d) {
             // 256-channel one. With F16 weights (every Conv2d / Conv3d block) they produce the same values as im2col +
             // mul_mat, bit for bit; F32 weights (runtime LoRA tensors) and depthwise convs keep F32 activations where
             // im2col rounds them to F16, so those come out closer to the exact result rather than identical.
+            // So do 3x3 Conv2d, which run a Winograd kernel (ggml-patches/0094).
             LOG_INFO("conv%dd direct auto: %s -> on (CPU)", dims, name);
             return true;
 #else

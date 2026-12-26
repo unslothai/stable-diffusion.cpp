@@ -62,6 +62,12 @@ case "$mode" in
         rp="$(readelf -d "$f" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*\[\(.*\)\]/\1=\2/p')"
         if [ "$rp" != 'RPATH=$ORIGIN' ]; then echo "ERROR: $(basename "$f") has '${rp:-no rpath}', want RPATH=\$ORIGIN" >&2; fail=1; fi
       done
+      # ggml skips a variant that does not load and silently runs a slower one.
+      for f in "$dir"/libggml-cpu-*.so; do
+        [ -f "$f" ] || continue
+        missing="$(ldd -r "$f" 2>&1 | grep -E 'undefined symbol|not found' || true)"
+        if [ -n "$missing" ]; then echo "ERROR: $(basename "$f") does not load: $missing" >&2; fail=1; fi
+      done
     elif [ "$(uname -s)" = "Darwin" ]; then
       for f in "$dir"/sd-cli "$dir"/sd-server "$dir"/*.dylib "$dir"/*.so; do
         [ -f "$f" ] || continue

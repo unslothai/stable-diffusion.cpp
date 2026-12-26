@@ -267,6 +267,15 @@ jobs:
           # Control: without the check the test must fail.
           if GGML_ALLOC_CHECK_GRAPH=0 "${RUNNER_TEMP}/test-alloc-plan"; then exit 1; fi
           rm -rf "${RUNNER_TEMP:?}/ggml-base" "${RUNNER_TEMP:?}/test-alloc-plan"
+          # ggml-patches/0094: 3x3 convolutions against float64, and the control without the Winograd kernel must fail.
+          cmake -S ggml -B "${RUNNER_TEMP}/ggml-cpu" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF
+          cmake --build "${RUNNER_TEMP}/ggml-cpu" -j "$(nproc)" --target ggml
+          L="${RUNNER_TEMP}/ggml-cpu/src"
+          g++ -O2 -std=c++17 -Iggml/include scripts/unsloth/test-winograd-conv.cpp "$L/libggml.a" "$L/libggml-cpu.a" "$L/libggml-base.a" \
+            -lpthread -ldl -o "${RUNNER_TEMP}/test-winograd-conv"
+          "${RUNNER_TEMP}/test-winograd-conv"
+          if GGML_CPU_CONV_WINOGRAD=0 "${RUNNER_TEMP}/test-winograd-conv"; then exit 1; fi
+          rm -rf "${RUNNER_TEMP:?}/ggml-cpu" "${RUNNER_TEMP:?}/test-winograd-conv"
           # ggml-patches/0095: work memory of the CUDA convolutions and the room the planner keeps for it.
           g++ -std=c++17 -Iggml/src/ggml-cuda -Iggml/include -Isrc scripts/unsloth/test-conv-scratch.cpp -o "${RUNNER_TEMP}/test-conv-scratch"
           "${RUNNER_TEMP}/test-conv-scratch"
