@@ -21,6 +21,7 @@ struct Case {
     const char* name;
     int64_t w, h, d, ic, oc;  // d counts the frames that the causal padding adds
     int kw, kd, s, sd, pad;
+    int time_pad = 0;  // zero frames on both ends
 };
 
 static const Case cases[] = {
@@ -31,11 +32,14 @@ static const Case cases[] = {
     {"time-only", 24, 20, 6, 64, 128, 1, 3, 1, 1, 0},
     {"shortcut", 24, 20, 4, 128, 64, 1, 1, 1, 1, 0},
     {"winograd-size", 98, 82, 6, 32, 32, 3, 3, 1, 1, 0},
+    {"padded-in-time", 30, 16, 7, 64, 64, 3, 3, 1, 1, 1, 1},
+    {"one-frame-padded-in-time", 30, 16, 1, 64, 64, 3, 3, 1, 1, 1, 1},
 };
-// LTX-2.5 at 512x320 with 25 frames: one layer of each of the two widest stages.
+// LTX-2.5 at 512x320 with 25 frames: one layer of each of the two widest stages, and one of its latent upscaler.
 static const Case layers[] = {
     {"ltx-512", 64, 40, 15, 512, 512, 3, 3, 1, 1, 1},
     {"ltx-128", 128, 80, 27, 128, 128, 3, 3, 1, 1, 1},
+    {"upscaler-1024", 40, 22, 6, 1024, 1024, 3, 3, 1, 1, 1, 1},
 };
 
 static void as_2d(const char* value) {
@@ -68,7 +72,7 @@ static Result run(ggml_backend_t backend, ggml_backend_t cpu, const Case& c, boo
     runner.backend  = backend;
     runner.ggml_ctx = ctx;
     runner.conv3d_as_2d = decoder;
-    auto out = ggml_ext_conv_3d(&runner, tx, tw, nullptr, c.ic, c.s, c.s, c.sd, c.pad, c.pad, 0, 1, 1, 1, false, false);
+    auto out = ggml_ext_conv_3d(&runner, tx, tw, nullptr, c.ic, c.s, c.s, c.sd, c.pad, c.pad, c.time_pad, 1, 1, 1, false, false);
     ggml_set_output(out);
     auto graph = ggml_new_graph_custom(ctx, 512, false);
     ggml_build_forward_expand(graph, out);
@@ -109,7 +113,7 @@ static void inputs(const Case& c, std::vector<float>& x, std::vector<float>& w) 
 // Relative error of got. rounded: the error that exact arithmetic makes when only the input is rounded to 16 bits, which
 // is what the matrix kernels do.
 static double error(const Case& c, const std::vector<float>& x, const std::vector<float>& w, const std::vector<float>& got, double* rounded = nullptr) {
-    const int64_t OW = (c.w + 2 * c.pad - c.kw) / c.s + 1, OH = (c.h + 2 * c.pad - c.kw) / c.s + 1, OD = (c.d - c.kd) / c.sd + 1;
+    const int64_t OW = (c.w + 2 * c.pad - c.kw) / c.s + 1, OH = (c.h + 2 * c.pad - c.kw) / c.s + 1, OD = (c.d + 2 * c.time_pad - c.kd) / c.sd + 1;
     if ((int64_t)got.size() != OW * OH * OD * c.oc) return 1e9;
     double num = 0, den = 0, half = 0;
     for (int64_t i = 0; i < (int64_t)got.size(); i += 13) {
@@ -119,9 +123,9 @@ static double error(const Case& c, const std::vector<float>& x, const std::vecto
             for (int64_t z = 0; z < c.kd; ++z)
                 for (int64_t y = 0; y < c.kw; ++y)
                     for (int64_t v = 0; v < c.kw; ++v) {
-                        const int64_t iw = ow * c.s + v - c.pad, ih = oh * c.s + y - c.pad;
-                        if (iw < 0 || ih < 0 || iw >= c.w || ih >= c.h) continue;
-                        const float value = x[((ic * c.d + od * c.sd + z) * c.h + ih) * c.w + iw], weight = w[(((oc * c.ic + ic) * c.kd + z) * c.kw + y) * c.kw + v];
+                        const int64_t iw = ow * c.s + v - c.pad, ih = oh * c.s + y - c.pad, id = od * c.sd + z - c.time_pad;
+                        if (iw < 0 || ih < 0 || id < 0 || iw >= c.w || ih >= c.h || id >= c.d) continue;
+                        const float value = x[((ic * c.d + id) * c.h + ih) * c.w + iw], weight = w[(((oc * c.ic + ic) * c.kd + z) * c.kw + y) * c.kw + v];
                         sum += double(value) * weight;
                         sum16 += double(ggml_fp16_to_fp32(ggml_fp32_to_fp16(value))) * weight;
                     }
