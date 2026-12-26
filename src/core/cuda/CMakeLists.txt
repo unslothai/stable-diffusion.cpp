@@ -1,8 +1,14 @@
 cmake_policy(SET CMP0079 NEW)
 
+# ggml-patches/0007 brings the channel norm of the video decoders into the ggml built here; an installed one lacks it.
+set(SD_CUDA_EXTRA_OPS)
+if(SD_USE_SYSTEM_GGML)
+    set(SD_CUDA_EXTRA_OPS norm_channel)
+endif()
+
 function(sd_cuda_sources VENDOR LANGUAGE)
     set(SOURCES)
-    foreach(OP rope int8 w4 convrot affine modulate bf16 rms_affine vae_pad vae_frame_norm registration)
+    foreach(OP rope int8 w4 convrot affine modulate bf16 rms_affine vae_pad vae_frame_norm ${SD_CUDA_EXTRA_OPS} registration)
         set(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/${OP}_${VENDOR}.cu")
         string(TOUPPER "${VENDOR}" UPPER_VENDOR)
         file(GENERATE OUTPUT "${SOURCE}" CONTENT "#define SD_CUDA_VENDOR_${UPPER_VENDOR} 1\n#include \"core/cuda/${OP}.cu\"\n")
