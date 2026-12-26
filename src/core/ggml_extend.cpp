@@ -579,6 +579,54 @@ static ggml_tensor* conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
     return last;
 }
 
+// A 3D convolution cut into parts of a few output frames, or nullptr when it is short enough. whole: the uncut one, its
+// parts are computed the same way. amdgpu resets the card when one job runs for 2 s (Linux 6.19, 10 s before), and the
+// clip is lost. SD_VULKAN_CONV3D_GFLOP sets the most work of one part, 0 never cuts.
+static ggml_tensor* conv_3d_in_parts(GGMLRunnerContext* runner_ctx,
+                                     ggml_tensor* whole,
+                                     ggml_tensor* x,
+                                     ggml_tensor* w,
+                                     int64_t IC,
+                                     int s0,
+                                     int s1,
+                                     int s2,
+                                     int p0,
+                                     int p1,
+                                     int p2,
+                                     int d0,
+                                     int d1,
+                                     int d2) {
+    if (runner_ctx->backend == nullptr || !sd_backend_is(runner_ctx->backend, "Vulkan") || p2 != 0 || x->ne[3] != IC) {
+        return nullptr;
+    }
+    auto ctx            = runner_ctx->ggml_ctx;
+    const char* env     = std::getenv("SD_VULKAN_CONV3D_GFLOP");
+    const double gflop  = env != nullptr ? std::atof(env) : 1000;
+    const int64_t OD    = whole->ne[2];
+    const int64_t flops = 2 * whole->ne[0] * whole->ne[1] * ggml_nelements(w);  // of one output frame
+    const int64_t n     = std::max<int64_t>(1, int64_t(gflop * 1e9 / double(flops)));
+    if (gflop <= 0 || OD <= n) {
+        return nullptr;
+    }
+    const bool direct = whole->op == GGML_OP_CONV_3D;
+    const int64_t OC  = w->ne[3] / IC;
+    const int64_t KD  = d2 * (w->ne[2] - 1) + 1;
+    // Every part is written to its place in the output. Joining them with ggml_concat would hold the output twice.
+    auto out  = ggml_repeat_4d(ctx, ggml_view_1d(ctx, x, 1, 0), whole->ne[0], whole->ne[1], OD, OC);
+    auto last = out;
+    for (int64_t f = 0; f < OD; f += n) {
+        const int64_t frames = std::min(n, OD - f);
+        auto input           = ggml_ext_slice(runner_ctx, x, 2, f * s2, (f + frames - 1) * s2 + KD);
+        auto part            = direct ? ggml_conv_3d_direct(ctx, w, input, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, 1, (int)OC)
+                                      : ggml_conv_3d(ctx, w, input, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
+        auto place           = ggml_view_4d(ctx, last, part->ne[0], part->ne[1], frames, OC, out->nb[1], out->nb[2], out->nb[3], f * out->nb[2]);
+        auto written         = ggml_cpy(ctx, part, place);
+        // The whole output again, but after this copy. The offset goes back to its start.
+        last = ggml_view_4d(ctx, written, out->ne[0], out->ne[1], OD, OC, out->nb[1], out->nb[2], out->nb[3], size_t(0) - written->view_offs);
+    }
+    return last;
+}
+
 ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
                               ggml_tensor* x,
                               ggml_tensor* w,
@@ -613,7 +661,9 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
     } else if (direct && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32)) {
         int64_t OC = w->ne[3] / IC;
         int64_t N  = x->ne[3] / IC;
-        x          = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
+        auto whole = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
+        auto parts = conv_3d_in_parts(runner_ctx, whole, x, w, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
+        x          = parts != nullptr ? parts : whole;
     } else if (force_prec_f32) {
         ggml_tensor* im2col = ggml_im2col_3d(ctx, w, x, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2, w->type);
 
@@ -655,7 +705,8 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
                 }
             }
         }
-        x = convolution;
+        auto parts = conv_3d_in_parts(runner_ctx, convolution, x, w, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
+        x          = parts != nullptr ? parts : convolution;
     }
 
     if (scale != 1.f) {
