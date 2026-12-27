@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "core/ggml_extend_backend.h"
+#include "core/ggml_extensions.h"
 #include "core/host_memory.h"
 #include "core/tensor_name.h"
 #include "core/util.h"
@@ -280,6 +281,7 @@ bool ModelManager::register_param_tensors(ModelComponent component,
             }
         }
         sync_cpu_repack_tag(*state);
+        sd_ggml_set_q8_0_bf16(tensor, q8_0_bf16_);
         new_states.push_back(std::move(state));
     }
 
@@ -922,6 +924,13 @@ void ModelManager::set_enable_mmap(bool enable_mmap) {
     enable_mmap_ = enable_mmap;
     for (auto& state : tensor_states_) {
         sync_cpu_repack_tag(*state);
+    }
+}
+
+void ModelManager::set_q8_0_bf16(bool enabled) {
+    q8_0_bf16_ = enabled;
+    for (auto& state : tensor_states_) {
+        sd_ggml_set_q8_0_bf16(state->tensor, enabled);
     }
 }
 

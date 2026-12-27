@@ -21,6 +21,9 @@ namespace SD_CUDA_NAMESPACE {
 #ifdef SD_CUDA_NORM_CHANNEL
     void register_norm_channel(ggml_backend_dev_t device);
 #endif
+#ifdef SD_CUDA_Q8_0_BF16
+    void register_q8_0_bf16(ggml_backend_dev_t device);
+#endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
     void register_sage_attention(ggml_backend_dev_t device);
     void register_sol_attention(ggml_backend_dev_t device);
@@ -41,6 +44,9 @@ namespace SD_CUDA_NAMESPACE {
         register_vae_frame_norm(device);
 #ifdef SD_CUDA_NORM_CHANNEL
         register_norm_channel(device);
+#endif
+#ifdef SD_CUDA_Q8_0_BF16
+        register_q8_0_bf16(device);
 #endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
         register_sage_attention(device);

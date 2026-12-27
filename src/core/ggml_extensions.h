@@ -5,6 +5,9 @@
 
 void sd_ggml_register_extensions(ggml_backend_t backend);
 
+void sd_ggml_set_q8_0_bf16(ggml_tensor* weight, bool enabled);
+bool sd_ggml_q8_0_bf16(const ggml_tensor* weight);
+
 // Registers the Vulkan SageAttention kernels on first use, false when the device has no matching cooperative
 // matrices. Called only when SageAttention is requested: it submits a small layout probe.
 bool sd_ggml_register_vulkan_sage(ggml_backend_t backend);

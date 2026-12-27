@@ -1614,6 +1614,21 @@ bool StableDiffusionGGML::build_runners(const RunnerGroups& groups) {
     std::map<ggml_type, uint32_t> diffusion_model_wtype_stat = model_loader.get_diffusion_model_wtype_stat();
     std::map<ggml_type, uint32_t> vae_wtype_stat             = model_loader.get_vae_wtype_stat();
 
+    // ggml's faster 8-bit kernel where its pictures are as close to the original: few Q8_0 weights, and FLUX.2 klein 4B (3072 wide).
+    uint32_t q8_0_weights = 0, other_quantized = 0;
+    for (const auto& [type, count] : diffusion_model_wtype_stat) {
+        (type == GGML_TYPE_Q8_0 ? q8_0_weights : other_quantized) += ggml_is_quantized(type) ? count : 0;
+    }
+    bool q8_0_bf16 = q8_0_weights >= other_quantized;
+    if (version == VERSION_FLUX2_KLEIN) {
+        const auto& tensors = model_loader.get_tensor_storage_map();
+        const auto txt_in   = tensors.find("model.diffusion_model.txt_in.weight");
+        if (txt_in != tensors.end() && txt_in->second.ne[1] == 3072) {
+            q8_0_bf16 = false;
+        }
+    }
+    model_manager->set_q8_0_bf16(q8_0_bf16);
+
     auto wtype_stat_to_str = [](const std::map<ggml_type, uint32_t>& m, int key_width = 8, int value_width = 5) -> std::string {
         std::ostringstream oss;
         bool first = true;

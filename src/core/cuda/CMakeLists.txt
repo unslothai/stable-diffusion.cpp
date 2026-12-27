@@ -24,10 +24,11 @@ if(SD_CUDA)
     enable_language(CUDA)
     sd_cuda_sources(cuda CUDA)
     set(SD_CUDA_ONLY_SOURCES sage_attention.cu sol_attention.cu)
-    # The channel norm of the video decoders is in ggml-patches/0007; an installed or unpatched ggml lacks it.
+    # The channel norm of the video decoders is in ggml-patches/0007, the BF16 products of Q8_0 files in 0063; an
+    # installed or unpatched ggml lacks both.
     if(SD_USE_SYSTEM_GGML OR NOT EXISTS "${SD_GGML_SOURCE_DIR}/src/ggml-cuda/norm-channel.cu")
-        list(APPEND SD_CUDA_ONLY_SOURCES norm_channel.cu)
-        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/registration_cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS SD_CUDA_NORM_CHANNEL)
+        list(APPEND SD_CUDA_ONLY_SOURCES norm_channel.cu q8_0_bf16.cu)
+        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/registration_cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS SD_CUDA_NORM_CHANNEL SD_CUDA_Q8_0_BF16)
     endif()
     target_sources(${SD_CUDA_TARGET} PRIVATE ${SD_CUDA_ONLY_SOURCES})
     set_source_files_properties(${SD_CUDA_ONLY_SOURCES} PROPERTIES COMPILE_OPTIONS "--use_fast_math")
