@@ -1,5 +1,6 @@
 // Reference pictures and the start picture of a clip are resized as Pillow does it for the reference pipelines, not by picking the nearest pixel.
 // The expected numbers are Pillow 12 on the same made-up pictures. No model file, no GPU.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -58,6 +59,15 @@ int main() {
     const bool prepared = first.prepare_inputs(low, 4, 3) && second.prepare_keyframes(high, 8, 6);
     failures += check("first-pass", prepared ? sd_image_to_tensor(low.init_image) : sd::Tensor<float>(), {64, 115, 184, 166, 94, 152, 182, 131, 124, 187, 166, 79, 102, 162, 176, 110, 134, 196, 141, 82, 174, 161, 116, 62, 147, 193, 130, 79, 178, 164, 84, 69, 204, 125, 66, 109}, 0.01f);
     failures += check("second-pass", prepared ? sd_image_to_tensor(high.init_image) : sd::Tensor<float>(), {15, 82, 109, 99, 178, 167, 203, 93, 83, 76, 104, 162, 144, 206, 202, 178, 51, 110, 137, 133, 201, 209, 126, 61, 112, 106, 134, 187, 198, 129, 97, 187, 80, 140, 166, 171, 196, 161, 167, 62, 148, 134, 162, 226, 202, 94, 56, 31, 55, 122, 149, 138, 218, 209, 139, 51, 123, 116, 144, 200, 197, 76, 115, 126, 91, 150, 174, 191, 136, 137, 178, 57, 152, 146, 174, 233, 190, 117, 48, 37, 120, 179, 213, 173, 71, 117, 44, 101, 186, 183, 163, 45, 210, 115, 63, 66, 95, 162, 187, 191, 68, 160, 139, 66, 163, 154, 194, 199, 177, 129, 43, 50, 130, 190, 216, 170, 81, 50, 49, 112, 189, 203, 132, 62, 156, 48, 86, 78, 164, 203, 122, 198, 80, 49, 83, 141, 225, 225, 149, 57, 27, 89, 116, 103}, 0.01f);
+    // A mode=crop rule keeps the part that the first pass cut out, also when the picture is smaller than the second pass.
+    auto crop_low = clip, crop_high = clip;
+    crop_low.image_preprocess.rules = crop_high.image_preprocess.rules = "target=init,mode=crop,anchor=left";
+    sd::ImagePreprocessor crop_first(crop_low.image_preprocess.rules), crop_second(crop_high.image_preprocess.rules);
+    const bool cropped = crop_first.prepare_inputs(crop_low, 16, 12) && crop_second.prepare_keyframes(crop_high, 32, 24, 16, 12);
+    const bool framed  = cropped && crop_high.init_image.width == 16 && crop_high.init_image.height == 12 &&
+                        std::equal(crop_low.init_image.data, crop_low.init_image.data + 16 * 12 * 3, crop_high.init_image.data);
+    printf("RESULT second-pass-crop %s\n", framed ? "PASS" : "FAIL");
+    failures += !framed;
     printf("%d failed\n", failures);
     return failures != 0;
 }

@@ -787,10 +787,12 @@ namespace sd {
         return true;
     }
 
-    bool ImagePreprocessor::prepare_keyframes(sd_vid_gen_params_t& params, int width, int height) {
-        return valid_ && validate_inputs(params) &&
-               prepare_image(params.init_image, ImageTarget::Init, 0, width, height) &&
-               prepare_image(params.end_image, ImageTarget::End, 0, width, height);
+    bool ImagePreprocessor::prepare_keyframes(sd_vid_gen_params_t& params, int width, int height, int first_width, int first_height) {
+        auto prepare = [&](sd_image_t& image, ImageTarget target) {
+            const bool first = first_width > 0 && resolve_mode(resolve_options(target, 0), ImageResizeMode::CropResize) == ImageResizeMode::Crop;
+            return prepare_image(image, target, 0, first ? first_width : width, first ? first_height : height);
+        };
+        return valid_ && validate_inputs(params) && prepare(params.init_image, ImageTarget::Init) && prepare(params.end_image, ImageTarget::End);
     }
 
     bool ImagePreprocessor::prepare_inputs(sd_vid_gen_params_t& params, int width, int height) {

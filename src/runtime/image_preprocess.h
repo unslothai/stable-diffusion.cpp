@@ -105,8 +105,9 @@ namespace sd {
         ImagePreprocessor& operator=(const ImagePreprocessor&) = delete;
         bool prepare_inputs(sd_img_gen_params_t& params, int width, int height);
         bool prepare_inputs(sd_vid_gen_params_t& params, int width, int height);
-        // Only the start and the end picture, for a second pass at another size. The pictures live as long as this object.
-        bool prepare_keyframes(sd_vid_gen_params_t& params, int width, int height);
+        // Only the start and the end picture. A second pass at another size gives the size of the first one too: a
+        // mode=crop rule cuts out a canvas-sized part, which has to stay the same. The pictures live as long as this object.
+        bool prepare_keyframes(sd_vid_gen_params_t& params, int width, int height, int first_width = 0, int first_height = 0);
         bool is_valid() const { return valid_; }
         bool validate_inputs(const sd_img_gen_params_t& params) const;
         bool validate_inputs(const sd_vid_gen_params_t& params) const;

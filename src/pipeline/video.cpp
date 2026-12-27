@@ -1692,6 +1692,7 @@ namespace sd::pipeline {
 
     static bool apply_ltxv_refine_image_conditioning(StableDiffusionGGML* sd,
                                                      const sd_vid_gen_params_t* sd_vid_gen_params,
+                                                     const GenerationRequest& first_request,
                                                      const GenerationRequest& request,
                                                      const ImageGenerationLatents& latents,
                                                      sd::Tensor<float>* latent,
@@ -1725,7 +1726,7 @@ namespace sd::pipeline {
         // From the pictures of the request: those of the first pass have half this size.
         sd::ImagePreprocessor preprocessing(sd_vid_gen_params->image_preprocess.rules);
         sd_vid_gen_params_t pictures = *sd_vid_gen_params;
-        if (!preprocessing.prepare_keyframes(pictures, image_width, image_height)) {
+        if (!preprocessing.prepare_keyframes(pictures, image_width, image_height, first_request.width, first_request.height)) {
             return false;
         }
 
@@ -2188,6 +2189,7 @@ namespace sd::pipeline {
             if (sd_version_is_ltxav(sd->version) &&
                 !apply_ltxv_refine_image_conditioning(sd,
                                                       source_params,
+                                                      request,
                                                       hires_request,
                                                       latents,
                                                       &x_t,
