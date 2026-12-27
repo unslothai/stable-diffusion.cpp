@@ -17,7 +17,7 @@ name: Unsloth SD prebuilt (CPU/Apple/CUDA/Vulkan)
 #   build-unix   -- macOS arm64 (Metal) + x64, Linux x64 + arm64, Linux Vulkan.
 #   build-windows-- Windows x64 CPU + Vulkan (MSVC + Ninja), Windows arm64 CPU + Vulkan (clang + Ninja,
 #                   two CPU variants, best effort like the CUDA legs).
-#   build-linux-cuda / build-windows-cuda -- x64, CUDA 12.8 and 13.3, best effort
+#   build-linux-cuda / build-windows-cuda -- x64, CUDA 12.8 and 13.3, plus Linux arm64 on 13.3, best effort
 #                   (continue-on-error); the CUDA runtime is not bundled, see build-linux-cuda.
 #                   One bundle per GPU family (older / newer) plus the portable union, per
 #                   CUDA line, as unslothai/llama.cpp does; the manifest records each one's SMs.
@@ -498,11 +498,11 @@ jobs:
   # by the sd-*-bin-* pattern, so this asset appears when it built and is simply absent when it
   # did not. The platform gate then refuses the release if the previous one had that asset.
   build-linux-cuda:
-    name: linux-x64-${{ matrix.profile }}
+    name: linux-${{ matrix.arch || 'x64' }}-${{ matrix.profile }}
     needs: resolve
     continue-on-error: true
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runner || 'ubuntu-22.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -538,10 +538,16 @@ jobs:
              archs: "86-real;89-real;90-real;100;120-real"}
           - {line: cuda13, cuda: "13.3",   profile: cuda13-portable, klass: portable, rank: 60, asset: bin-Linux-Ubuntu-22.04-x86_64-cuda13, ext: zip,
              archs: "75-real;80-real;86-real;89-real;90-real;100;120-real"}
+          # Arm hosts with an NVIDIA GPU. The only arm64 bundle, so a portable one, and Studio picks it by its .zip
+          # name for every card: unlike llama.cpp's arm64 row it needs code for the older ones too (T4G, A100, Orin, L4).
+          - {line: cuda13, cuda: "13.3",   profile: cuda13-portable, klass: portable, rank: 60, asset: bin-Linux-Ubuntu-24.04-aarch64-cuda13, ext: zip,
+             archs: "75-real;80-real;86-real;87-real;89-real;90-real;100;120-real;121-real", arch: arm64, runner: ubuntu-24.04-arm, cpu: "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16"}
     # The ccache key tracks both, since both change the objects.
     env:
       CUDA_VERSION: ${{ matrix.cuda }}
       CUDA_ARCHS: ${{ matrix.archs }}
+      # NVIDIA's name for the platform in the redist and apt trees.
+      NV_ARCH: ${{ matrix.arch == 'arm64' && 'sbsa' || 'x86_64' }}
     steps:
       - name: Checkout mirror (tooling)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -584,8 +590,8 @@ jobs:
           BASE="https://developer.download.nvidia.com/compute/cuda/redist"
           for cv in $COMPONENTS; do
             comp="${cv%:*}"; ver="${cv#*:}"
-            name="${comp}-linux-x86_64-${ver}-archive"
-            curl -fsSL --retry 3 -o comp.tar.xz "$BASE/${comp}/linux-x86_64/${name}.tar.xz"
+            name="${comp}-linux-${NV_ARCH}-${ver}-archive"
+            curl -fsSL --retry 3 -o comp.tar.xz "$BASE/${comp}/linux-${NV_ARCH}/${name}.tar.xz"
             tar -xf comp.tar.xz
             cp -a "${name}/." "$PREFIX"/
             rm -rf comp.tar.xz "${name}"
@@ -612,7 +618,7 @@ jobs:
       # start from the previous generation instead of from nothing.
       - name: ccache key
         id: cckey
-        run: echo "archs=$(echo "$CUDA_ARCHS" | tr ';' '-')" >> "$GITHUB_OUTPUT"
+        run: echo "archs=${{ matrix.arch && format('{0}-', matrix.arch) }}$(echo "$CUDA_ARCHS" | tr ';' '-')" >> "$GITHUB_OUTPUT"
 
       # "depend" in the key names the generation written in depend mode (next step). An older
       # cache can still map current sources to an object with out-of-date device code, and a
@@ -648,16 +654,20 @@ jobs:
           # library itself is opened with dlopen when the first attention op runs and is NOT
           # bundled: a host without a loadable libcudnn.so.9 keeps the ggml attention kernels.
           # Only the headers package is fetched (80 KB), pinned by version and checksum.
-          deb=libcudnn9-headers-cuda-12_9.27.0.42-1_amd64.deb
+          case "$NV_ARCH" in
+            sbsa) debarch=arm64; sum=5ef5669a48f0d06fd715ca18a140e60e3cdd51039b2814ee21a20769e494d00f ;;
+            *)    debarch=amd64; sum=68243ab04422da565e0bafec00f64ac08cfd82d805c8015c0c503af7ab4dd1d6 ;;
+          esac
+          deb="libcudnn9-headers-cuda-12_9.27.0.42-1_${debarch}.deb"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/$deb" \
-            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/$deb"
-          echo "68243ab04422da565e0bafec00f64ac08cfd82d805c8015c0c503af7ab4dd1d6  $RUNNER_TEMP/$deb" | sha256sum -c -
+            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/${NV_ARCH}/$deb"
+          echo "$sum  $RUNNER_TEMP/$deb" | sha256sum -c -
           dpkg -x "$RUNNER_TEMP/$deb" "$RUNNER_TEMP/cudnn-deb"
           # The package ships cudnn*_v9.h; the unversioned names normally come from the -dev
           # package's alternatives, so link them here.
           inc="$RUNNER_TEMP/cudnn-include"
           mkdir -p "$inc"
-          for f in "$RUNNER_TEMP"/cudnn-deb/usr/include/x86_64-linux-gnu/cudnn*_v9.h; do
+          for f in "$RUNNER_TEMP"/cudnn-deb/usr/include/*-linux-gnu/cudnn*_v9.h; do
             b="$(basename "$f")"
             ln -s "$f" "$inc/${b%_v9.h}.h"
           done
@@ -692,6 +702,7 @@ jobs:
             -DGGML_CUDA_CUDNN=ON \
             -DGGML_CUDA_CUDNN_INCLUDE_DIR="$CUDNN_INCLUDE_DIR" \
             -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS" \
+            ${{ matrix.cpu }} \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
@@ -740,7 +751,7 @@ jobs:
           BIN_DIR: ${{ github.workspace }}/src/build/bin
           OUT_DIR: ${{ github.workspace }}/dist
           TAG: ${{ needs.resolve.outputs.tag }}
-          LABEL: linux-x64-${{ matrix.profile }}
+          LABEL: linux-${{ matrix.arch || 'x64' }}-${{ matrix.profile }}
           # Recorded in the bundle's UNSLOTH_PREBUILT_INFO.json, which assemble_metadata.py turns into
           # the manifest's per-asset SM coverage.
           ASSET_STEM: sd-${{ needs.resolve.outputs.tag }}-${{ matrix.asset }}
@@ -752,7 +763,7 @@ jobs:
           ARCHS: ${{ matrix.archs }}
           TOOLKIT: ${{ matrix.cuda }}
           PLATFORM_OS: linux
-          PLATFORM_ARCH: x64
+          PLATFORM_ARCH: ${{ matrix.arch || 'x64' }}
           COMMIT: ${{ needs.resolve.outputs.commit }}
           SOURCE_REPO: ${{ github.repository }}
           LICENSE_FILE: ${{ runner.temp }}/LICENSE
@@ -767,6 +778,24 @@ jobs:
             cat src/build/_deps/ggml_cudnn_frontend-src/LICENSE.txt
           } > "$LICENSE_FILE"
           python3 tooling/scripts/unsloth/package_bundle.py
+
+      # The runner has no driver: the toolkit's stub stands in for libcuda.so.1 and reports no device.
+      - name: Start the arm64 bundle
+        if: ${{ matrix.arch == 'arm64' }}
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP:?}/start"
+          unzip -q "dist/sd-${{ needs.resolve.outputs.tag }}-${{ matrix.asset }}.zip" -d "$RUNNER_TEMP/start"
+          cd "$RUNNER_TEMP"/start/*/
+          chmod +x sd-cli sd-server
+          mkdir -p "$RUNNER_TEMP/nodriver"
+          ln -sf "$CUDA_PATH/lib/stubs/libcuda.so" "$RUNNER_TEMP/nodriver/libcuda.so.1"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/nodriver:$LD_LIBRARY_PATH"
+          ldd sd-cli libggml-cuda.so* | tee "$RUNNER_TEMP/ldd.txt"
+          if grep -q 'not found' "$RUNNER_TEMP/ldd.txt"; then echo "::error::a library is missing"; exit 1; fi
+          ./sd-cli --version
+          ./sd-server --version
+          ./sd-cli --list-devices
 
       - name: Upload bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -1538,7 +1567,7 @@ jobs:
           AHEAD='${{ needs.resolve.outputs.ahead }}'
           COMMIT='${{ needs.resolve.outputs.commit }}'
           REPO="$GITHUB_REPOSITORY"
-          NOTES="Automated Unsloth stable-diffusion.cpp prebuild (sd-cli + sd-server), built from [\`${COMMIT}\`](https://github.com/${REPO}/commit/${COMMIT}) in this repository. Includes CPU, Apple Metal, and Linux/Windows Vulkan builds, plus Linux/Windows CUDA 12 and 13 and native Windows arm64 CPU and Vulkan builds when those builds succeed. Each CUDA line ships per-GPU-family bundles (\`older\`: sm_70/75-89, \`newer\`: sm_86-120) beside the portable bundle that covers all of them; \`sd-prebuilt-manifest.json\` lists the SMs each one covers. The CUDA bundles carry no CUDA runtime: Studio supplies the one its llama.cpp build already uses."
+          NOTES="Automated Unsloth stable-diffusion.cpp prebuild (sd-cli + sd-server), built from [\`${COMMIT}\`](https://github.com/${REPO}/commit/${COMMIT}) in this repository. Includes CPU, Apple Metal, and Linux/Windows Vulkan builds, plus Linux/Windows CUDA 12 and 13, Linux arm64 CUDA 13 and native Windows arm64 CPU and Vulkan builds when those builds succeed. Each CUDA line ships per-GPU-family bundles (\`older\`: sm_70/75-89, \`newer\`: sm_86-120) beside the portable bundle that covers all of them; \`sd-prebuilt-manifest.json\` lists the SMs each one covers. The CUDA bundles carry no CUDA runtime: Studio supplies the one its llama.cpp build already uses."
           PINS='${{ needs.resolve.outputs.pins }}'
           if [ "${AHEAD:-0}" -gt 0 ]; then
             NOTES="${NOTES}"$'\n\n'"Not a stock build: the tree is ${AHEAD} commits past the ${UPSTREAM_TAG} release it descends from, which is what the \`-u\` suffix on the tag marks. \`sd-prebuilt-manifest.json\` records the commit."

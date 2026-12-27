@@ -248,6 +248,8 @@ public:
 
     bool reset_runners(const RunnerGroups& groups);
 
+    bool runners_current(const ModelLoader& loader) const;
+
     bool refresh_model_sources();
 
     bool apply_model_update(ModelLoader candidate,

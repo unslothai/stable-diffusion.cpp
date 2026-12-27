@@ -84,7 +84,8 @@ public:
         entries_.clear();
     }
 
-    // SD_COND_CACHE_STRICT=1 restores the old keys: size always in the key, cleared on any LoRA change.
+    // SD_COND_CACHE_STRICT=1 restores the old keys: size always in the key, cleared on any LoRA change and after a
+    // clip that used a latent upscaler.
     static bool strict() {
         static const bool value = [] {
             const char* env = getenv("SD_COND_CACHE_STRICT");
