@@ -127,7 +127,8 @@ namespace ZImage {
         }
     };
 
-    // Vulkan reads the input of a layer with quantized weights as FP16, which ends at 65504.
+    // Vulkan reads the input of a layer with quantized weights as FP16, which ends at 65504. For weights with an offset
+    // (Q4_K) the sum of 32 neighbouring values has to stay below that too: quantize_q8_1.comp stores it as FP16.
     __STATIC_INLINE__ void shrink_input(GGMLRunnerContext* ctx, const std::shared_ptr<Linear>& linear, float scale) {
         if (sd_backend_is(ctx->backend, "Vulkan") && linear->has_quantized_weight()) {
             linear->set_scale(scale);

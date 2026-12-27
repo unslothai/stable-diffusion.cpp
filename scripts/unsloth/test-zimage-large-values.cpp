@@ -102,7 +102,7 @@ int main() {
         {"attention input", {{"scale_msa", 2e4f}}},
         {"attention output", {{"attention.qkv", 8e4f}, {"attention.out", 4.f}}},
         {"feed forward input", {{"scale_mlp", 300.f}}},
-        {"feed forward output", {{"feed_forward.w1", 1e3f}, {"feed_forward.w3", 1e3f}}},
+        {"feed forward output", {{"feed_forward.w1", 6e2f}, {"feed_forward.w3", 6e2f}}},
     };
     ggml_backend_load_all();
     auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
