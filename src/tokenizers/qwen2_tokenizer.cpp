@@ -1,5 +1,7 @@
 #include "qwen2_tokenizer.h"
 
+#include <algorithm>
+
 #include "core/util.h"
 #include "vocab/vocab.h"
 
@@ -80,6 +82,20 @@ static const std::vector<std::string>& qwen2_special_tokens() {
         "<|tms_token|>",
     };
     return tokens;
+}
+
+// Ids 151669 to 151675, right after </think>, in the order of the model's tokenizer_config.json.
+static std::vector<std::string> minimax_h3_special_tokens() {
+    std::vector<std::string> tokens = qwen2_special_tokens();
+    tokens.erase(std::find(tokens.begin(), tokens.end(), "</think>") + 1, tokens.end());
+    for (const char* token : {"<d>", "</d>", "<|cutoff|>", "<|lyrics_start|>", "<|lyrics_end|>", "<|caption_start|>", "<|caption_end|>"}) {
+        tokens.push_back(token);
+    }
+    return tokens;
+}
+
+MiniMaxH3Tokenizer::MiniMaxH3Tokenizer(const std::string& merges_utf8_str)
+    : Qwen2Tokenizer(merges_utf8_str, minimax_h3_special_tokens()) {
 }
 
 Qwen2Tokenizer::Qwen2Tokenizer(const std::string& merges_utf8_str)
