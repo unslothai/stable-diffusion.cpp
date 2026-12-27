@@ -109,6 +109,8 @@ int main(int argc, char** argv) {
         }
         std::printf("ran %s: %zu values\n", old ? "3D" : "2D", got[old].size());
         std::fflush(stdout);
+        // The runner owns the tensors and ends first, so the files must let go of them here.
+        files->unregister_param_tensors(ModelComponent::VAE);
     }
     double error = 0, sum = 0;
     for (size_t i = 0; i < got[1].size() && got[0].size() == got[1].size(); ++i) {
