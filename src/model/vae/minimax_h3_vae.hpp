@@ -1997,13 +1997,12 @@ namespace MiniMaxH3VAE {
                 }
             }
             auto get_graph = [&]() -> ggml_cgraph* {
-                auto value              = make_input(input);
-                auto mean               = make_input(pixel_mean);
-                auto std                = make_input(pixel_std);
-                auto graph              = new_graph_custom(H3_VIDEO_VAE_GRAPH_SIZE);
-                auto runner_ctx         = get_context(graph);
-                runner_ctx.conv3d_as_2d = true;
-                ggml_tensor* out        = nullptr;
+                auto value       = make_input(input);
+                auto mean        = make_input(pixel_mean);
+                auto std         = make_input(pixel_std);
+                auto graph       = new_graph_custom(H3_VIDEO_VAE_GRAPH_SIZE);
+                auto runner_ctx  = get_context(graph);
+                ggml_tensor* out = nullptr;
                 if (decode_graph) {
                     auto pe            = make_input(rope_cache);
                     ggml_tensor* ropea = graph_opt ? make_input(rope_a_cache) : nullptr;
