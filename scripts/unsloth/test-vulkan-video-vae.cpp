@@ -1,8 +1,3 @@
-// The kernels for video decoders on AMD cards (src/core/vulkan/video_vae.cpp) against double precision, next to the path
-// without them. Exit code 0: every case that should takes its kernel, the error is at most 1.2 times that of the path
-// without it, and no other device or runner takes one. SD_VULKAN_VIDEO_VAE=0 must make an AMD card fail.
-// "--time" adds layers of real decoders. On every machine the arithmetic of the convolution kernel (its own constants, FP16
-// where the kernel has FP16) is checked on the shapes of real decoders, without a graphics card.
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_extensions.h"
@@ -17,14 +12,14 @@
 #include <random>
 #include <vector>
 
-using vec4 = float;  // the shaders work on four channels at once
+using vec4 = float;
 #include "core/vulkan/shaders/wino_points.glsl"
 
 struct Case {
     const char* name;
     int64_t w, h, d, ic, oc;
     int kd, pad;
-    bool takes;  // whether an AMD card should take the kernel
+    bool takes;
 };
 
 static const Case cases[] = {
@@ -38,7 +33,6 @@ static const Case cases[] = {
     {"small", 16, 16, 4, 64, 64, 3, 1, false},
     {"odd-inputs", 64, 48, 4, 48, 64, 3, 1, false},
 };
-// Wan 2.2 5B and LTX-2.5 at 1280x704, in pieces of the clip.
 static const Case layers[] = {
     {"wan-512-256", 640, 352, 4, 512, 256, 3, 1, true},
     {"wan-256", 640, 352, 4, 256, 256, 3, 1, true},
@@ -57,7 +51,7 @@ static const Case layers[] = {
 };
 
 static std::vector<float> some;
-static float input(const Case& c, int64_t i) {  // every channel has its own level, like activations
+static float input(const Case& c, int64_t i) {
     const int64_t channel = i / (c.w * c.h * c.d);
     return 1.5f * some[channel * 31 % some.size()] + 0.5f * some[(i * 7 + i / 1048573) & (some.size() - 1)];
 }
@@ -94,7 +88,7 @@ static Result run(ggml_backend_t backend, const Case& c, bool winograd, int repe
     runner.ggml_ctx          = ctx;
     runner.video_vae_kernels = winograd;
     ggml_tensor* out         = nullptr;
-    if (c.d > 2) {  // the first and the last frame as tensors of their own, as the decoders pass them
+    if (c.d > 2) {
         auto part = [&](int64_t from, int64_t frames) { return ggml_ext_slice(&runner, x, 2, from, from + frames); };
         out       = ggml_ext_vae_conv_3d(&runner, part(1, c.d - 2), w, nullptr, part(0, 1), part(c.d - 1, 1), c.pad, c.pad);
     }
@@ -125,7 +119,6 @@ static Result run(ggml_backend_t backend, const Case& c, bool winograd, int repe
     return r;
 }
 
-// Relative error of 4,000 outputs, the last row, column, frame and channel among them.
 static double error(const Case& c, const std::vector<float>& values) {
     const int64_t ow = c.w + 2 * c.pad - 2, oh = c.h + 2 * c.pad - 2, od = c.d - c.kd + 1;
     if (int64_t(values.size()) != ow * oh * od * c.oc) {
@@ -149,7 +142,6 @@ static double error(const Case& c, const std::vector<float>& values) {
     return std::isfinite(num) ? std::sqrt(num / den) : 1;
 }
 
-// Channel norm and channels to space: the kernel against ggml's operations, which are exact enough.
 static bool check_layer(ggml_backend_t backend, bool amd, bool norm, int64_t w, int64_t h, int64_t d, int64_t ic, int64_t oc, int time, int space, int skip, int repeats) {
     std::vector<float> values[2];
     double ms[2] = {};
@@ -215,8 +207,6 @@ static float half(double v) {
     return ggml_fp16_to_fp32(ggml_fp32_to_fp16(float(v)));
 }
 
-// The kernel's arithmetic on the processor, for a few windows of 4x4 pixels, next to a plain sum in FP16 as ggml's
-// matrix product has it. scale: size of the inputs, to see whether large activations leave the range of FP16.
 static bool check_arithmetic(const Case& c, float scale) {
     const int64_t ow = c.w + 2 * c.pad - 2, oh = c.h + 2 * c.pad - 2, od = c.d - c.kd + 1, depth = c.kd * c.ic;
     std::mt19937 rng(11);

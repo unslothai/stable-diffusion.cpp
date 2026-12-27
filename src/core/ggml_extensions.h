@@ -14,8 +14,7 @@ bool sd_ggml_vulkan_attention_registered(ggml_backend_t backend);
 // Whether a device got the attention kernel above and the FP16 matrix multiply for AMD cards.
 bool sd_ggml_vulkan_has_amd_kernels(ggml_backend_t backend);
 
-// Whether an AMD card has the kernels for video decoders (vulkan/video_vae.cpp), and with a node: whether they compute it.
-// SD_VULKAN_VIDEO_VAE=0 leaves them out, 1 takes them on cards that were not measured too.
+// Whether an AMD card has the kernels (vulkan/video_vae.cpp), and with a node whether they compute it. SD_VULKAN_VIDEO_VAE=0 leaves them out, 1 takes them on unmeasured cards too.
 bool sd_ggml_vulkan_video_vae_supports(ggml_backend_t backend, const ggml_tensor* node);
 
 // Whether those kernels read a chunked QKV projection without joining it first.
@@ -50,21 +49,18 @@ struct SDVAEFrameNormParams {
     float eps;
 };
 
-// 3x3 convolution of a video without stride. Inputs: x, weight, then those that parts names, in this order.
 struct SDVAEConv3DParams {
     int32_t pad_x;
     int32_t pad_y;
     int32_t parts;
 };
 enum SDVAEConv3DParts { SD_VAE_CONV_BIAS   = 1,
-                        SD_VAE_CONV_BEFORE = 2,   // frames that stand before x
-                        SD_VAE_CONV_AFTER  = 4 };  // and after it
-// The input of one part, nullptr when the node has none.
+                        SD_VAE_CONV_BEFORE = 2,
+                        SD_VAE_CONV_AFTER  = 4 };
 const ggml_tensor* sd_ggml_vae_conv_3d_part(ggml_tensor* const* inputs, int parts, int part);
 ggml_ext_op_t sd_ggml_vae_conv_3d_op();
 bool sd_ggml_vae_conv_3d_describe(const ggml_tensor* node, SDVAEConv3DParams* params);
 
-// RMS norm over the channels of [C, T, H, W]. Inputs: x and, if there is one, the weight.
 struct SDVAEChannelNormParams {
     float eps;
     int32_t silu;
@@ -72,7 +68,6 @@ struct SDVAEChannelNormParams {
 ggml_ext_op_t sd_ggml_vae_channel_norm_op();
 bool sd_ggml_vae_channel_norm_describe(const ggml_tensor* node, SDVAEChannelNormParams* params);
 
-// Channels to space and time. Inputs: x and, if there is one, a tensor to add.
 struct SDVAEShuffleParams {
     int32_t time;
     int32_t space;

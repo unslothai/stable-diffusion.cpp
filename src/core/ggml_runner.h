@@ -112,7 +112,7 @@ struct GGMLRunnerContext {
     bool conv2d_direct_enabled                                       = false;
     bool conv3d_direct_enabled                                       = false;
     bool conv3d_as_2d                                                = false;  // Metal: 3D convolutions as 2D ones, frames as channels
-    bool video_vae_kernels                                           = false;  // AMD cards on Vulkan: the kernels of vulkan/video_vae.cpp
+    bool video_vae_kernels                                           = false;
     bool circular_x_enabled                                          = false;
     bool circular_y_enabled                                          = false;
     ggml_tensor* ip_context                                          = nullptr;

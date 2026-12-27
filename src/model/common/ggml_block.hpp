@@ -532,7 +532,6 @@ public:
         return "Conv2d";
     }
 
-    // The same convolution on every frame of a video. x: [C, T, H, W]
     ggml_tensor* forward_frames(GGMLRunnerContext* ctx, ggml_tensor* x) {
         ggml_tensor* w = params["weight"];
         w              = ggml_reshape_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], 1, in_channels * out_channels);
@@ -783,7 +782,6 @@ public:
                                 force_prec_f32, ctx->conv3d_direct_enabled);
     }
 
-    // forward of the frames before, x and after (or nullptr) joined, without joining them. nullptr: no kernel for it.
     ggml_tensor* forward_between(GGMLRunnerContext* ctx, ggml_tensor* before, ggml_tensor* x, ggml_tensor* after) {
         const std::tuple<int, int, int> ones = {1, 1, 1};
         if (ctx->weight_adapter || stride != ones || dilation != ones || std::get<0>(padding) != 0 || x->ne[3] != in_channels) {

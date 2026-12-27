@@ -20,11 +20,7 @@
 #include <string>
 #include <unordered_map>
 
-// Kernels for the video decoders of Wan and LTX on AMD cards with 16x16x16 FP16 cooperative matrices. On by themselves only
-// on the cards that were measured. SD_VULKAN_VIDEO_VAE=1 turns them on for every such card, 0 off.
-// - 3x3 and Nx3x3 convolutions: Winograd F(4x4, 3x3) in space, the frames under the kernel stay a plain sum. Four times
-//   fewer multiplications than ggml's CONV_3D, and no copy of every patch as im2col makes.
-// - The channel norm and channels to space and time in one pass each. From ggml's operations they are three to five copies.
+// Kernels for the video decoders of Wan and LTX on AMD cards: Winograd F(4x4, 3x3) in space, the frames under the kernel summed plainly.
 
 namespace sd_vulkan_video_vae {
     struct Config {
@@ -33,7 +29,7 @@ namespace sd_vulkan_video_vae {
     };
 
     static std::mutex devices_mutex;
-    static std::unordered_map<ggml_backend_dev_t, Config*> devices;  // with the kernels registered
+    static std::unordered_map<ggml_backend_dev_t, Config*> devices;
 
     static const ggml_ext_vulkan_api* api(ggml_backend_dev_t dev) {
         auto query = reinterpret_cast<ggml_ext_vulkan_api_fn>(ggml_backend_reg_get_proc_address(
@@ -41,7 +37,6 @@ namespace sd_vulkan_video_vae {
         return query ? query() : nullptr;
     }
 
-    // The cards that were measured: Radeon 8040S to 8060S (gfx1151, Ryzen AI Max), Linux and Windows.
     static bool measured(ggml_backend_dev_t dev) {
         std::string name = ggml_backend_dev_description(dev);
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -83,7 +78,6 @@ namespace sd_vulkan_video_vae {
         return false;
     }
 
-    // Whether the shaders can bind the node and its inputs as they are.
     static bool bindable(const ggml_tensor* dst, const ggml_ext_vulkan_device_info& info) {
         auto fits = [&](const ggml_tensor* t) {
             if (!ggml_is_contiguous(t) || ggml_nbytes(t) > info.max_buffer_range)
@@ -112,14 +106,12 @@ namespace sd_vulkan_video_vae {
     }
 
     namespace conv {
-        // The picture is worked through in strips of whole rows of windows, so that the transformed input and output stay
-        // small whatever the clip's size.
         struct Plan {
             const ggml_tensor *x, *w, *bias, *before, *after;
             uint32_t iw, ih, id, ic, ow, oh, od, oc, kd, pad_x, pad_y;
-            uint32_t across, down, strip;    // windows in a row, rows of windows, rows of windows in one strip
-            uint32_t tile, columns;          // columns of one matrix tile, outputs rounded up to whole tiles
-            uint64_t kernel, input, output;  // bytes in the workspace
+            uint32_t across, down, strip;
+            uint32_t tile, columns;
+            uint64_t kernel, input, output;
 
             uint64_t total() const { return kernel + input + output; }
         };
@@ -150,11 +142,9 @@ namespace sd_vulkan_video_vae {
             p->down                        = (p->oh + 3) / 4;
             p->tile                        = config.large_tile && p->oc % 256 == 0 ? 256 : 128;
             p->columns                     = (p->oc + p->tile - 1) / p->tile * p->tile;
-            // 36 FP16 values for every 4x4 pixels.
             const uint64_t input_row  = 72ull * p->across * p->id * p->ic;
             const uint64_t output_row = 72ull * p->across * p->od * p->columns;
             p->strip                  = uint32_t(std::min<uint64_t>(p->down, std::max<uint64_t>(1, strip_bytes / (input_row + output_row))));
-            // Strips of about equal height.
             const uint32_t strips = (p->down + p->strip - 1) / p->strip;
             p->strip              = (p->down + strips - 1) / strips;
             p->kernel             = aligned(72ull * p->columns * p->kd * p->ic);
@@ -232,7 +222,6 @@ namespace sd_vulkan_video_vae {
         return GGML_STATUS_SUCCESS;
     }
 
-    // Workgroups of 256 pixels.
     static uint32_t pixel_groups(const ggml_tensor* t) {
         return uint32_t((t->ne[0] * t->ne[1] * t->ne[2] + 255) / 256);
     }

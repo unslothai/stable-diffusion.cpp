@@ -15,7 +15,6 @@ namespace WAN {
 
     constexpr int CACHE_T = 2;
 
-    // The frames that the next piece of the video needs from this one.
     static inline ggml_tensor* last_frames(GGMLRunnerContext* ctx, ggml_tensor* x) {
         if (x->ne[2] == CACHE_T && ggml_ext_video_vae_kernels(ctx)) {
             return x;
@@ -413,7 +412,6 @@ namespace WAN {
             GGML_ASSERT(out_channels * factor % in_channels == 0);
             repeats = out_channels * factor / in_channels;
         }
-        // other + forward(x), or nullptr when there is no kernel that does both at once.
         ggml_tensor* forward_add(GGMLRunnerContext* ctx, ggml_tensor* x, bool first_chunk, ggml_tensor* other) {
             return ggml_ext_vae_shuffle(ctx, x, other, out_channels, (int)factor_t, (int)factor_s, first_chunk ? (int)factor_t - 1 : 0);
         }
@@ -1052,9 +1050,7 @@ namespace WAN {
             for (int i = static_cast<int>(dim_mult.size()) - 1; i >= 0; i--) {
                 dims.push_back(dim * dim_mult[i]);
             }
-            // Once no layer adds frames any more, the rest of the decoder can work on a few frames at a time: every layer keeps
-            // the frames before, so the values stay the same, and the largest tensors are half as large. Only measured with
-            // the kernels for AMD cards, whose Windows driver allows 2 GiB per tensor.
+            // Past the last frame-adding layer, pieces of frames give the same values; measured only with the AMD kernels, whose Windows driver allows 2 GiB per tensor.
             size_t last_upsample = 0;
             for (size_t i = 0; i < temperal_upsample.size(); i++) {
                 last_upsample = temperal_upsample[i] ? i + 1 : last_upsample;
@@ -1067,7 +1063,7 @@ namespace WAN {
             if (split >= dims.size() - 1) {
                 return tail(ctx, x, b, feat_cache, feat_idx, chunk_idx, dims.size() - 1);
             }
-            // Where a layer has no kernel, the frames of the previous piece are joined in front of its input.
+            // Each piece continues the frames of the previous one through the feature cache.
             const int64_t frame_bytes = 4 * x->ne[0] * x->ne[1] * dims[split + 1] * 4;  // after the next upsampling
             const int64_t frames      = (CACHE_T + 2) * frame_bytes < (int64_t(1) << 31) ? 2 : 1;
             const int first_idx       = feat_idx;
@@ -1082,7 +1078,6 @@ namespace WAN {
         }
 
     protected:
-        // Stage i of the upsampling.
         ggml_tensor* up_stage(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t b, std::vector<ggml_tensor*>& feat_cache, int& feat_idx, int chunk_idx, size_t i) {
             int index = static_cast<int>(wan2_2 ? i : i * (num_res_blocks + 2));
             if (wan2_2) {
@@ -1102,11 +1097,9 @@ namespace WAN {
                     x = layer->forward(ctx, x, b, feat_cache, feat_idx, chunk_idx);
                 }
             }
-            // sd::ggml_graph_cut::mark_graph_cut(x, "wan_vae.decoder.up." + std::to_string(i), "x");
             return x;
         }
 
-        // The stages from first on and the output layers.
         ggml_tensor* tail(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t b, std::vector<ggml_tensor*>& feat_cache, int& feat_idx, int chunk_idx, size_t first) {
             for (size_t i = first; i < dim_mult.size(); i++) {
                 x = up_stage(ctx, x, b, feat_cache, feat_idx, chunk_idx, i);
