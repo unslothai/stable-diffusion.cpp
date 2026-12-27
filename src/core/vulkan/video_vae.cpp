@@ -37,11 +37,11 @@ namespace sd_vulkan_video_vae {
         return query ? query() : nullptr;
     }
 
-    // Radeon 8040S to 8060S (gfx1151), Linux and Windows.
+    // Radeon 8040S to 8060S (gfx1151), Linux and Windows. RX 9070 and R9700 (gfx1201), one chip, Linux.
     static bool measured(ggml_backend_dev_t dev) {
         std::string name = ggml_backend_dev_description(dev);
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-        for (const char* known : {"gfx1151", "strix_halo", "8060s", "8050s", "8040s"}) {
+        for (const char* known : {"gfx1151", "strix_halo", "8060s", "8050s", "8040s", "gfx1201", "r9700", "rx 9070"}) {
             if (name.find(known) != std::string::npos)
                 return true;
         }

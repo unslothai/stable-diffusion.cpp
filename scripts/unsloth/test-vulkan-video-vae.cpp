@@ -283,7 +283,9 @@ int main(int argc, char** argv) {
             continue;
         }
         sd_ggml_register_extensions(backend);
-        const bool amd = sd_backend_is(backend, "Vulkan") && std::strstr(ggml_backend_dev_description(dev), "8060S") != nullptr;
+        bool amd = false;
+        for (const char* known : {"8060S", "GFX1201", "R9700", "RX 9070"})
+            amd |= sd_backend_is(backend, "Vulkan") && std::strstr(ggml_backend_dev_description(dev), known) != nullptr;
         std::printf("device %s: %s\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
         auto check = [&](const Case& c, int repeats) {
             const auto before = run(backend, c, false, repeats);
