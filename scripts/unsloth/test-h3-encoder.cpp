@@ -1,5 +1,5 @@
 // The encoder of MiniMax-H3's video VAE (reference videos) on Metal: the whole graph with 3D convolutions as 2D ones
-// (default) against the same graph with ggml's 3D kernel (SD_CONV3D_AS_2D=0). Random weights, no model file.
+// against ggml's 3D kernel (SD_CONV3D_AS_2D=0). Random weights, no model file.
 // Arguments: file for the weights (360 MB), then width height frames, several times. Exit code 0: every size gives the same latents within 45 dB.
 #include "ggml-backend.h"
 #include "model/vae/minimax_h3_vae.hpp"
@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(7);
     std::normal_distribution<float> normal(0.f, 1.f);
     {
-        // The encoder's weights as a file, so that they are loaded after the graph was measured, as in the engine.
+        // As a file, so that they are loaded after the graph was measured, as in the engine.
         MiniMaxH3VAE::MiniMaxH3VideoVAERunner shapes(backend, {}, "vae");
         std::map<std::string, ggml_tensor*> tensors;
         shapes.get_param_tensors(tensors);
@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
             high = std::max<double>(high, got[1][p]);
         }
         const double db = got[1].empty() || got[0].size() != got[1].size() ? -1 : 10 * std::log10((high - low) * (high - low) / std::max(1e-30, error / got[1].size()));
-        const bool good = db >= 45;
+        const bool good = std::isfinite(error) && db >= 45;
         std::printf("RESULT %lldx%lldx%lld values=%zu range=%.3g..%.3g PSNR=%.1f dB seconds 3d=%.2f 2d=%.2f %s\n", (long long)w, (long long)h, (long long)d,
                     got[1].size(), low, high, db, seconds[1], seconds[0], good ? "PASS" : "FAIL");
         std::fflush(stdout);
