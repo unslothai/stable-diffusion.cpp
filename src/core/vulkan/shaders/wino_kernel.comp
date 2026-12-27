@@ -1,0 +1,47 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+// Winograd F(4x4, 3x3): the 3x3 weights of one time step and one output channel to 36 values, for four input channels.
+#include "f16_rne.glsl"
+#include "wino_points.glsl"
+
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Input {
+    uint src[];  // FP16 [outputs][inputs][depth][3][3]
+};
+layout(binding = 1, std430) writeonly buffer Output {
+    uvec2 dst[];  // FP16 [36][columns][depth][inputs]
+};
+layout(push_constant) uniform Params {
+    uint inputs, outputs, depth;
+    uint columns;  // outputs rounded up to whole tiles of the matrix step
+}
+p;
+
+float weight(uint i) {
+    return unpackHalf2x16(src[i / 2] >> (i % 2 * 16)).x;
+}
+
+void main() {
+    const uint k     = gl_GlobalInvocationID.x;
+    const uint o     = gl_WorkGroupID.y;
+    const uint width = p.inputs / 4;
+    if (k >= width * p.depth)
+        return;
+    vec4 g[3][3], h[6][3];
+    [[unroll]] for (uint i = 0; i < 9; ++i) {
+        const uvec4 a   = (((uvec4(0, 1, 2, 3) + k % width * 4 + o * p.inputs) * p.depth) + k / width) * 9 + i;
+        g[i / 3][i % 3] = o < p.outputs ? vec4(weight(a.x), weight(a.y), weight(a.z), weight(a.w)) : vec4(0);
+    }
+    [[unroll]] for (uint j = 0; j < 3; ++j) {
+        WINO_KERNEL(g[0][j], g[1][j], g[2][j], h[0][j], h[1][j], h[2][j], h[3][j], h[4][j], h[5][j])
+    }
+    const uint next = p.columns * width * p.depth;
+    [[unroll]] for (uint i = 0; i < 6; ++i) {
+        vec4 r[6];
+        WINO_KERNEL(h[i][0], h[i][1], h[i][2], r[0], r[1], r[2], r[3], r[4], r[5])
+        [[unroll]] for (uint j = 0; j < 6; ++j) {
+            const vec4 v                                       = r[j];
+            dst[(i * 6 + j) * next + o * width * p.depth + k] = uvec2(f16_rne(v.x) | (f16_rne(v.y) << 16), f16_rne(v.z) | (f16_rne(v.w) << 16));
+        }
+    }
+}

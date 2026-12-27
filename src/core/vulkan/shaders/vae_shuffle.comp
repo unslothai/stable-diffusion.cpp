@@ -1,0 +1,36 @@
+#version 460
+// Channels to space and time: value (c, t, y, x) of the larger picture comes from channel ((c * time + t) * space + y) * space + x
+// of the smaller one, divided by the number of times that every channel is repeated.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const bool ADD = false;
+layout(binding = 0, std430) readonly buffer Input {
+    float src[];  // [channels][frames][height][width]
+};
+layout(binding = 1, std430) readonly buffer Other {
+    float other[];  // added to the result
+};
+layout(binding = 2, std430) writeonly buffer Output {
+    float dst[];
+};
+layout(push_constant) uniform Params {
+    uint width, height, frames;  // of the input
+    uint time, space, repeats;
+    uint skip;    // frames left out at the start
+    uint pixels;  // of the output
+}
+p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.pixels)
+        return;
+    const uint c     = gl_WorkGroupID.y;
+    const uint wide  = p.width * p.space;
+    const uint x     = i % wide;
+    const uint y     = i / wide % (p.height * p.space);
+    const uint t     = i / (wide * p.height * p.space) + p.skip;
+    const uint from  = (((c * p.time + t % p.time) * p.space + y % p.space) * p.space + x % p.space) / p.repeats;
+    const uint at    = c * p.pixels + i;
+    const float v    = src[((from * p.frames + t / p.time) * p.height + y / p.space) * p.width + x / p.space];
+    dst[at]          = ADD ? v + other[at] : v;
+}

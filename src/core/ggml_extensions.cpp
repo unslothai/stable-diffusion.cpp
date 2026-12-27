@@ -209,6 +209,120 @@ bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormPara
     return true;
 }
 
+static bool plain_f32(const ggml_tensor* t) {
+    return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
+}
+
+const ggml_tensor* sd_ggml_vae_conv_3d_part(ggml_tensor* const* inputs, int parts, int part) {
+    if (!(parts & part))
+        return nullptr;
+    int index = 2;
+    for (int other = 1; other < part; other *= 2)
+        index += (parts & other) != 0;
+    return inputs[index];
+}
+
+static bool vae_conv_3d_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count < 2 || !attributes)
+        return false;
+    SDVAEConv3DParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    const auto* x  = inputs[0];
+    const auto* w  = inputs[1];
+    int64_t frames = x->ne[2];
+    if (params.parts < 0 || params.parts > 7 || count != 2 + (params.parts & 1) + (params.parts >> 1 & 1) + (params.parts >> 2))
+        return false;
+    const auto* bias = sd_ggml_vae_conv_3d_part(inputs, params.parts, SD_VAE_CONV_BIAS);
+    if (!plain_f32(x) || w->type != GGML_TYPE_F16 || !ggml_is_contiguous(w) || w->ne[0] != 3 || w->ne[1] != 3 || w->ne[3] % x->ne[3] != 0 ||
+        params.pad_x < 0 || params.pad_x > 1 || params.pad_y < 0 || params.pad_y > 1)
+        return false;
+    const int64_t outputs = w->ne[3] / x->ne[3];
+    if (bias && (!plain_f32(bias) || ggml_nelements(bias) != outputs))
+        return false;
+    for (int part : {SD_VAE_CONV_BEFORE, SD_VAE_CONV_AFTER}) {
+        const auto* more = sd_ggml_vae_conv_3d_part(inputs, params.parts, part);
+        if (!more)
+            continue;
+        if (!plain_f32(more) || more->ne[0] != x->ne[0] || more->ne[1] != x->ne[1] || more->ne[3] != x->ne[3])
+            return false;
+        frames += more->ne[2];
+    }
+    *out = {GGML_TYPE_F32, {x->ne[0] + 2 * params.pad_x - 2, x->ne[1] + 2 * params.pad_y - 2, frames - w->ne[2] + 1, outputs}};
+    return out->ne[0] > 0 && out->ne[1] > 0 && out->ne[2] > 0;
+}
+
+static bool vae_channel_norm_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count < 1 || count > 2 || !attributes || !plain_f32(inputs[0]) ||
+        (count == 2 && (!plain_f32(inputs[1]) || ggml_nelements(inputs[1]) != inputs[0]->ne[3])))
+        return false;
+    const auto* x = inputs[0];
+    *out          = {GGML_TYPE_F32, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}};
+    return true;
+}
+
+static bool vae_shuffle_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count < 1 || count > 2 || !attributes || !plain_f32(inputs[0]))
+        return false;
+    SDVAEShuffleParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    const auto* x = inputs[0];
+    if (params.time <= 0 || params.space <= 0 || params.channels <= 0 || params.skip < 0 || params.skip >= params.time * x->ne[2] ||
+        int64_t(params.channels) * params.time * params.space * params.space % x->ne[3] != 0)
+        return false;
+    *out = {GGML_TYPE_F32, {x->ne[0] * params.space, x->ne[1] * params.space, x->ne[2] * params.time - params.skip, params.channels}};
+    return count == 1 || (plain_f32(inputs[1]) && std::memcmp(inputs[1]->ne, out->ne, sizeof(out->ne)) == 0);
+}
+
+template <typename Params>
+static ggml_ext_op_t vae_op(const char* name, decltype(ggml_ext_op_desc::infer) infer) {
+    const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, name, sizeof(Params), infer};
+    auto result                 = ggml_ext_register_op(&desc);
+    GGML_ASSERT(result);
+    return result;
+}
+
+template <typename Params>
+static bool vae_describe(const ggml_tensor* node, ggml_ext_op_t op, decltype(ggml_ext_op_desc::infer) infer, Params* params) {
+    if (ggml_ext_op_get(node) != op || !ggml_is_contiguous(node))
+        return false;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    ggml_ext_tensor_desc out;
+    int count = 0;
+    while (count < GGML_MAX_SRC && node->src[count])
+        ++count;
+    if (!infer(node->src, count, attributes, &out) || node->type != out.type || std::memcmp(out.ne, node->ne, sizeof(out.ne)) != 0)
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_vae_conv_3d_op() {
+    static const auto op = vae_op<SDVAEConv3DParams>("sd.vae_conv_3d.v1", vae_conv_3d_infer);
+    return op;
+}
+
+bool sd_ggml_vae_conv_3d_describe(const ggml_tensor* node, SDVAEConv3DParams* params) {
+    return vae_describe(node, sd_ggml_vae_conv_3d_op(), vae_conv_3d_infer, params);
+}
+
+ggml_ext_op_t sd_ggml_vae_channel_norm_op() {
+    static const auto op = vae_op<SDVAEChannelNormParams>("sd.vae_channel_norm.v1", vae_channel_norm_infer);
+    return op;
+}
+
+bool sd_ggml_vae_channel_norm_describe(const ggml_tensor* node, SDVAEChannelNormParams* params) {
+    return vae_describe(node, sd_ggml_vae_channel_norm_op(), vae_channel_norm_infer, params);
+}
+
+ggml_ext_op_t sd_ggml_vae_shuffle_op() {
+    static const auto op = vae_op<SDVAEShuffleParams>("sd.vae_shuffle.v1", vae_shuffle_infer);
+    return op;
+}
+
+bool sd_ggml_vae_shuffle_describe(const ggml_tensor* node, SDVAEShuffleParams* params) {
+    return vae_describe(node, sd_ggml_vae_shuffle_op(), vae_shuffle_infer, params);
+}
+
 bool sd_ggml_valid_convrot_group(int group) {
     return group == 1 || group == 4 || group == 16 || group == 64 || group == 256;
 }
@@ -602,6 +716,9 @@ void sd_ggml_register_extensions(ggml_backend_t) {}
 
 #ifndef SD_VULKAN_SAGE
 bool sd_ggml_vulkan_has_amd_kernels(ggml_backend_t) {
+    return false;
+}
+bool sd_ggml_vulkan_video_vae_supports(ggml_backend_t, const ggml_tensor*) {
     return false;
 }
 bool sd_ggml_register_vulkan_sage(ggml_backend_t) {
