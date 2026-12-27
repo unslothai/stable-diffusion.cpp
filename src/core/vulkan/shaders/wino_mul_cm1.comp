@@ -1,0 +1,135 @@
+#version 460
+// Winograd F(4x4, 3x3), step 2 of 3: one matrix product for each of the 36 values. The frames under the kernel follow each
+// other along K, so neighbouring output frames share their input and nothing is copied.
+// The loop is that of mul_mat_bf16_cm1_amd.comp in its form without matrix arrays, which AMD's own driver cannot compile.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#define SUM coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define EACH_TILE(M) M(0, 0) M(0, 1) M(0, 2) M(0, 3) M(1, 0) M(1, 1) M(1, 2) M(1, 3) M(2, 0) M(2, 1) M(2, 2) M(2, 3) M(3, 0) M(3, 1) M(3, 2) M(3, 3)
+
+layout(local_size_x = 256, local_size_x_id = 0) in;
+layout(constant_id = 1) const uint VECTORS = 4;  // of eight values in one panel of K
+layout(constant_id = 2) const uint PANELS  = 1;
+
+layout(binding = 0, std430) readonly buffer Weights {
+    uvec4 weights[];  // [36][columns][depth][inputs]
+};
+layout(binding = 1, std430) readonly buffer Activations {
+    uvec4 activations[];  // [36][frames][windows][inputs]
+};
+layout(binding = 2, std430) writeonly buffer Output {
+    uvec2 result[];  // [36][output frames][windows][columns]
+};
+layout(push_constant) uniform Params {
+    uint tiles, frames, rows;  // rows: output frames x windows
+    uint inputs, depth, columns;
+}
+p;
+
+const uint THREADS   = gl_WorkGroupSize.x;
+const uint WAVES     = THREADS / 64;
+const uint TILE      = WAVES / 2 * 64;
+const uint TILE_ROWS = 128;
+const uint ROW_TILES = WAVES * 2;
+const uint PITCH     = VECTORS + 1;  // neighbouring rows of a load in different banks
+const uint LOADS     = VECTORS / 2;
+const uint A_LOADS   = TILE_ROWS * VECTORS / THREADS;
+const bool OVERLAP   = PANELS > 1 || VECTORS > 4;
+shared uvec4 tile_a[TILE_ROWS * PITCH];
+shared uvec4 tile_w[TILE * PITCH];
+shared float16_t tail[WAVES * 256];
+
+void store_tile(SUM sum, uint row, uint col) {
+    if (row >= p.rows)
+        return;
+    const uint base = gl_SubgroupID * 256;
+    const uint i    = gl_SubgroupInvocationID;
+    const uint j    = base + i * 4;
+    const uint r    = row + i / 4;
+    coopMatStore(sum, tail, base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    if (r < p.rows) {
+        result[(gl_WorkGroupID.z * p.rows + r) * (p.columns / 4) + col / 4 + i % 4] =
+            uvec2(packFloat2x16(f16vec2(tail[j], tail[j + 1])), packFloat2x16(f16vec2(tail[j + 2], tail[j + 3])));
+    }
+    subgroupBarrier();
+}
+
+void main() {
+    // Reuse a weight tile across neighbouring groups of rows.
+    const uint first    = gl_WorkGroupID.y / ROW_TILES * ROW_TILES;
+    const uint count    = min(ROW_TILES, gl_NumWorkGroups.y - first);
+    const uint index    = gl_WorkGroupID.y % ROW_TILES * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint row_base = (first + index % count) * TILE_ROWS;
+    const uint col_base = index / count * TILE;
+    const uint wave_row = gl_SubgroupID / (WAVES / 2) * (TILE_ROWS / 2);
+    const uint wave_col = gl_SubgroupID % (WAVES / 2) * 64;
+
+    const uint width  = p.inputs / 8;
+    const uint stride = width * p.depth;
+    const uint jump   = (p.tiles - 1) * width;  // from the end of one frame's inputs to the next frame of the same window
+    const uint vec    = gl_LocalInvocationIndex % VECTORS;
+    const uint seq    = gl_LocalInvocationIndex / VECTORS;
+    const uint line   = seq % 4 * (THREADS / 4 / VECTORS) + seq / 4;
+    uint offset_a[A_LOADS], offset_w[LOADS];
+    uvec4 next_a[A_LOADS], next_w[LOADS];
+    [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+        const uint row = line + i * (THREADS / VECTORS);
+        if (i < A_LOADS) {
+            offset_a[i] = (gl_WorkGroupID.z * p.frames * p.tiles + min(row_base + row, p.rows - 1)) * width + vec;
+            next_a[i]   = activations[offset_a[i]];
+        }
+        offset_w[i] = (gl_WorkGroupID.z * p.columns + col_base + row) * stride + vec;
+        next_w[i]   = weights[offset_w[i]];
+    }
+
+#define ZERO(m, n) SUM sum##m##n = SUM(0);
+    EACH_TILE(ZERO)
+    for (uint base = 0; base < stride; base += PANELS * VECTORS) {
+        [[unroll]] for (uint panel = 0; panel < PANELS; ++panel) {
+            const uint k = base + panel * VECTORS;
+            if (!OVERLAP)
+                barrier();
+            [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+                const uint row = line + i * (THREADS / VECTORS);
+                if (i < A_LOADS)
+                    tile_a[row * PITCH + vec] = next_a[i];
+                tile_w[row * PITCH + vec] = next_w[i];
+            }
+            if (!OVERLAP)
+                barrier();
+
+            // Only the last panel of an unrolled group can reach the end of K.
+            const uint next       = panel + 1 < PANELS ? k + VECTORS : min(k + VECTORS, stride - VECTORS);
+            const uint next_input = next + next / width * jump;
+            [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+                if (i < A_LOADS)
+                    next_a[i] = activations[offset_a[i] + next_input];
+                next_w[i] = weights[offset_w[i] + next];
+            }
+            // Issue independent global reads before waiting for the shared memory.
+            if (OVERLAP)
+                barrier();
+            [[unroll]] for (uint j = 0; j < VECTORS; j += 2) {
+#define LOAD_A(m)                                                     \
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a##m; \
+    coopMatLoad(a##m, tile_a, (wave_row + m * 16) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+#define LOAD_B(n)                                                     \
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b##n; \
+    coopMatLoad(b##n, tile_w, (wave_col + n * 16) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                LOAD_A(0) LOAD_A(1) LOAD_A(2) LOAD_A(3)
+                LOAD_B(0) LOAD_B(1) LOAD_B(2) LOAD_B(3)
+                if (OVERLAP && j + 2 == VECTORS)
+                    barrier();
+#define MULTIPLY(m, n) sum##m##n = coopMatMulAdd(a##m, b##n, sum##m##n);
+                EACH_TILE(MULTIPLY)
+            }
+        }
+    }
+#define STORE(m, n) store_tile(sum##m##n, row_base + wave_row + m * 16, col_base + wave_col + n * 16);
+    EACH_TILE(STORE)
+}

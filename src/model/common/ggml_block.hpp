@@ -532,6 +532,14 @@ public:
         return "Conv2d";
     }
 
+    ggml_tensor* forward_frames(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        ggml_tensor* w = params["weight"];
+        w              = ggml_reshape_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], 1, in_channels * out_channels);
+        return ggml_ext_conv_3d(ctx, x, w, bias ? params["bias"] : nullptr, in_channels,
+                                stride.second, stride.first, 1, padding.second, padding.first, 0, dilation.second, dilation.first, 1,
+                                false, ctx->conv3d_direct_enabled, scale);
+    }
+
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         ggml_tensor* w = params["weight"];
         ggml_tensor* b = nullptr;
@@ -772,6 +780,14 @@ public:
                                 std::get<2>(padding), std::get<1>(padding), std::get<0>(padding),
                                 std::get<2>(dilation), std::get<1>(dilation), std::get<0>(dilation),
                                 force_prec_f32, ctx->conv3d_direct_enabled);
+    }
+
+    ggml_tensor* forward_between(GGMLRunnerContext* ctx, ggml_tensor* before, ggml_tensor* x, ggml_tensor* after) {
+        const std::tuple<int, int, int> ones = {1, 1, 1};
+        if (ctx->weight_adapter || force_prec_f32 || stride != ones || dilation != ones || std::get<0>(padding) != 0 || x->ne[3] != in_channels) {
+            return nullptr;
+        }
+        return ggml_ext_vae_conv_3d(ctx, x, params["weight"], bias ? params["bias"] : nullptr, before, after, std::get<2>(padding), std::get<1>(padding));
     }
 };
 

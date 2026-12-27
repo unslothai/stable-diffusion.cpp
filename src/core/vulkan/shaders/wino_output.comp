@@ -1,0 +1,60 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+// Winograd F(4x4, 3x3), step 3 of 3: 36 products to 4x4 pixels, for four channels.
+#include "wino_points.glsl"
+
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Input {
+    uvec2 src[];  // [36][frames][windows][columns], FP16
+};
+layout(binding = 1, std430) writeonly buffer Output {
+    float dst[];  // [channels][frames][height][width]
+};
+layout(binding = 2, std430) readonly buffer Bias {
+    float bias[];
+};
+layout(constant_id = 0) const bool BIAS = false;
+layout(push_constant) uniform Params {
+    uint width, height, frames, channels;
+    uint across, first, down;  // windows in a row, first row of windows, rows of windows
+    uint columns;
+}
+p;
+
+void main() {
+    const uint tx = gl_WorkGroupID.x * 8 + gl_LocalInvocationID.x % 8;
+    const uint c  = gl_WorkGroupID.z * 8 + gl_LocalInvocationID.x / 8;
+    if (tx >= p.across || c * 4 >= p.channels)
+        return;
+    const uint frame = gl_WorkGroupID.y / p.down;
+    const uint ty    = gl_WorkGroupID.y % p.down;
+    const uint tiles = p.across * p.down;
+    const uint at    = (frame * tiles + ty * p.across + tx) * (p.columns / 4) + c;
+    const uint next  = p.frames * tiles * (p.columns / 4);
+
+    vec4 m[6][6];
+    [[unroll]] for (uint i = 0; i < 6; ++i) {
+        [[unroll]] for (uint j = 0; j < 6; ++j) {
+            const uvec2 a = src[(i * 6 + j) * next + at];
+            m[i][j]       = vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y));
+        }
+        WINO_OUTPUT(m[i][0], m[i][1], m[i][2], m[i][3], m[i][4], m[i][5])
+    }
+    const uint area  = p.width * p.height;
+    const uvec4 base = (uvec4(0, 1, 2, 3) + c * 4) * (p.frames * area) + frame * area;
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint x = tx * 4 + j;
+        WINO_OUTPUT(m[0][j], m[1][j], m[2][j], m[3][j], m[4][j], m[5][j])
+        if (x >= p.width)
+            continue;
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint y = (p.first + ty) * 4 + i;
+            if (y >= p.height)
+                continue;
+            [[unroll]] for (uint n = 0; n < 4; ++n) {
+                if (c * 4 + n < p.channels)
+                    dst[base[n] + y * p.width + x] = BIAS ? m[i][j][n] + bias[c * 4 + n] : m[i][j][n];
+            }
+        }
+    }
+}

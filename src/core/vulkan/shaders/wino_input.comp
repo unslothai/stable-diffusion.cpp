@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+// Winograd F(4x4, 3x3), step 1 of 3: every 6x6 window of a frame (they overlap by two) to 36 values, for four channels.
+#include "f16_rne.glsl"
+#include "wino_points.glsl"
+
+// Eight windows side by side read whole cache lines, eight channel vectors write 64 bytes in a row.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Input {
+    float src[];  // [channels][frames][height][width]
+};
+layout(binding = 1, std430) writeonly buffer Output {
+    uvec2 dst[];  // [36][frames][windows][channels], FP16
+};
+layout(push_constant) uniform Params {
+    uint width, height, frames, channels;
+    uint across, first, down;  // windows in a row, first row of windows, rows of windows
+    uint pad_x, pad_y;
+    uint total, begin;  // frames in the output, the place of the first one of this input
+}
+p;
+
+void main() {
+    const uint tx = gl_WorkGroupID.x * 8 + gl_LocalInvocationID.x % 8;
+    if (tx >= p.across)
+        return;
+    const uint c     = gl_WorkGroupID.z * 8 + gl_LocalInvocationID.x / 8;
+    const uint frame = gl_WorkGroupID.y / p.down;
+    const uint ty    = gl_WorkGroupID.y % p.down;
+    const uint x0    = tx * 4 - p.pad_x;  // below zero wraps to a large number, which is outside too
+    const uint y0    = (p.first + ty) * 4 - p.pad_y;
+    const uint area  = p.width * p.height;
+    const uvec4 base = (uvec4(0, 1, 2, 3) + c * 4) * (p.frames * area) + frame * area;
+
+    vec4 d[6][6];
+    [[unroll]] for (uint i = 0; i < 6; ++i) {
+        const uint y = y0 + i;
+        [[unroll]] for (uint j = 0; j < 6; ++j) {
+            const uint x = x0 + j;
+            d[i][j]      = vec4(0);
+            if (x < p.width && y < p.height) {
+                const uvec4 a = base + y * p.width + x;
+                d[i][j]       = vec4(src[a.x], src[a.y], src[a.z], src[a.w]);
+            }
+        }
+        WINO_INPUT(d[i][0], d[i][1], d[i][2], d[i][3], d[i][4], d[i][5])
+    }
+    const uint tiles = p.across * p.down;
+    const uint at    = ((p.begin + frame) * tiles + ty * p.across + tx) * (p.channels / 4) + c;
+    const uint next  = p.total * tiles * (p.channels / 4);
+    [[unroll]] for (uint j = 0; j < 6; ++j) {
+        WINO_INPUT(d[0][j], d[1][j], d[2][j], d[3][j], d[4][j], d[5][j])
+        [[unroll]] for (uint i = 0; i < 6; ++i) {
+            const vec4 v                 = d[i][j];
+            dst[(i * 6 + j) * next + at] = uvec2(f16_rne(v.x) | (f16_rne(v.y) << 16), f16_rne(v.z) | (f16_rne(v.w) << 16));
+        }
+    }
+}
