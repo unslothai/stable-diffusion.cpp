@@ -37,6 +37,7 @@ namespace sd_vulkan_video_vae {
         return query ? query() : nullptr;
     }
 
+    // Radeon 8040S to 8060S (gfx1151), Linux and Windows.
     static bool measured(ggml_backend_dev_t dev) {
         std::string name = ggml_backend_dev_description(dev);
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });

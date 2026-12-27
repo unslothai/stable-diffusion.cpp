@@ -1,3 +1,5 @@
+// The kernels of src/core/vulkan/video_vae.cpp and the path without them, both against double precision. Without an AMD card
+// only the arithmetic is checked, and that no device takes a kernel. "--time" adds the layers of real decoders.
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_extensions.h"

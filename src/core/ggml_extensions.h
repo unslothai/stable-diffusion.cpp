@@ -14,7 +14,8 @@ bool sd_ggml_vulkan_attention_registered(ggml_backend_t backend);
 // Whether a device got the attention kernel above and the FP16 matrix multiply for AMD cards.
 bool sd_ggml_vulkan_has_amd_kernels(ggml_backend_t backend);
 
-// Whether an AMD card has the kernels (vulkan/video_vae.cpp), and with a node whether they compute it. SD_VULKAN_VIDEO_VAE=0 leaves them out, 1 takes them on unmeasured cards too.
+// Whether an AMD card has the kernels of vulkan/video_vae.cpp, and with a node whether they compute it.
+// SD_VULKAN_VIDEO_VAE=0 leaves them out, 1 takes them on unmeasured cards too.
 bool sd_ggml_vulkan_video_vae_supports(ggml_backend_t backend, const ggml_tensor* node);
 
 // Whether those kernels read a chunked QKV projection without joining it first.

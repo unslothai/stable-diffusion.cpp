@@ -1097,6 +1097,7 @@ namespace WAN {
                     x = layer->forward(ctx, x, b, feat_cache, feat_idx, chunk_idx);
                 }
             }
+            // sd::ggml_graph_cut::mark_graph_cut(x, "wan_vae.decoder.up." + std::to_string(i), "x");
             return x;
         }
 
