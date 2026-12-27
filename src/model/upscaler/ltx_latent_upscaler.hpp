@@ -20,7 +20,7 @@
 #include "model_loader.h"
 
 namespace LTXVUpsampler {
-    constexpr int LTX_UPSAMPLER_GRAPH_SIZE = 32768;  // 3840x2176 with 961 frames needs up to 14617 on Metal
+    constexpr int LTX_UPSAMPLER_GRAPH_SIZE = 131072;  // Metal needs one part per frame: about 14600 for 3840x2176 with 961 frames, 48000 for 7680x4352
 
     struct LatentUpsamplerConfig {
         int64_t in_channels      = 128;
