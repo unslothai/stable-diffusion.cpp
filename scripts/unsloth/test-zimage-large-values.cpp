@@ -1,5 +1,6 @@
 // One Z-Image transformer block with made-up weights whose layers give values far above the FP16 range (65504), as the
-// undistilled model does: Vulkan has to stay finite and agree with the same weights in FP32 on the CPU. No model file.
+// undistilled model does: Vulkan, and the processor with Q4_1 and Q5_1 weights, have to stay finite and agree with the
+// same weights in FP32 on the CPU. No model file.
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -96,6 +97,29 @@ static std::vector<float> run(ggml_backend_t backend, ggml_type type, const Case
     return result;
 }
 
+static bool check(ggml_backend_t backend, ggml_backend_t cpu, ggml_type type, const Case& c) {
+    const char* where = backend == cpu ? "processor" : "Vulkan";
+    bool supported    = true;
+    const auto want   = run(cpu, type, c, true, supported);
+    const auto got    = run(backend, type, c, false, supported);
+    if (!supported) {
+        std::printf("RESULT %-9s %-5s %-20s not on this device\n", where, ggml_type_name(type), c.name);
+        return true;
+    }
+    double num = 0, den = 0;
+    bool bad = want.empty() || got.size() != want.size();
+    for (size_t i = 0; !bad && i < want.size(); i++) {
+        bad = !std::isfinite(got[i]);
+        num += double(got[i] - want[i]) * (got[i] - want[i]);
+        den += double(want[i]) * want[i];
+    }
+    const double error = bad ? INFINITY : std::sqrt(num / den);
+    const bool pass    = error < 0.02;
+    std::printf("RESULT %-9s %-5s %-20s error=%.2e %s\n", where, ggml_type_name(type), c.name, error, pass ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return pass;
+}
+
 int main() {
     const std::vector<Case> cases = {
         {"ordinary", {}},
@@ -106,42 +130,22 @@ int main() {
     };
     ggml_backend_load_all();
     auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    bool ok  = true;
+    for (ggml_type type : {GGML_TYPE_Q4_1, GGML_TYPE_Q5_1}) {
+        for (const auto& c : cases) ok &= check(cpu, cpu, type, c);
+    }
     auto gpu = ggml_backend_init_by_name("Vulkan0", nullptr);
-    if (!gpu) {
-        std::printf("RESULT no Vulkan device\n");
-        return 3;
-    }
-    sd_ggml_register_extensions(gpu);
-    std::printf("device %s\n", ggml_backend_dev_description(ggml_backend_get_device(gpu)));
-    bool ok = true;
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
-        for (const auto& c : cases) {
-            bool supported = true;
-            const auto want = run(cpu, type, c, true, supported);
-            const auto got  = run(gpu, type, c, false, supported);
-            if (!supported) {
-                std::printf("RESULT %-5s %-20s not on this device\n", ggml_type_name(type), c.name);
-                continue;
-            }
-            double num = 0, den = 0;
-            size_t bad = want.empty() || got.size() != want.size();
-            for (size_t i = 0; !bad && i < want.size(); i++) {
-                if (!std::isfinite(got[i])) {
-                    bad++;
-                    break;
-                }
-                num += double(got[i] - want[i]) * (got[i] - want[i]);
-                den += double(want[i]) * want[i];
-            }
-            const double error = bad ? INFINITY : std::sqrt(num / den);
-            const bool pass    = error < 0.02;
-            ok &= pass;
-            std::printf("RESULT %-5s %-20s error=%.2e %s\n", ggml_type_name(type), c.name, error, pass ? "PASS" : "FAIL");
-            std::fflush(stdout);
+    if (gpu) {
+        sd_ggml_register_extensions(gpu);
+        std::printf("device %s\n", ggml_backend_dev_description(ggml_backend_get_device(gpu)));
+        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
+            for (const auto& c : cases) ok &= check(gpu, cpu, type, c);
         }
+        ggml_backend_free(gpu);
+    } else {
+        std::printf("RESULT no Vulkan device\n");
     }
-    ggml_backend_free(gpu);
     ggml_backend_free(cpu);
     std::printf("RESULT all %s\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+    return !ok ? 1 : gpu ? 0 : 3;
 }

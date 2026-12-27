@@ -134,6 +134,11 @@ namespace ZImage {
             linear->set_scale(scale);
             linear->set_precision_flags(GGML_PRECISION_F32_VULKAN);
         }
+        // For Q4_1 and Q5_1 weights the processor also stores the sum of each 32 input values as FP16.
+        const ggml_type type = linear->weight_type();
+        if (sd_backend_is_cpu(ctx->backend) && (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1)) {
+            linear->set_scale(scale / 2.f);
+        }
     }
 
     struct JointAttention : public GGMLBlock {
