@@ -258,6 +258,11 @@ public:
         return it != params.end() && it->second != nullptr && ggml_is_quantized(it->second->type);
     }
 
+    ggml_type weight_type() const {
+        auto it = params.find("weight");
+        return it != params.end() && it->second != nullptr ? it->second->type : GGML_TYPE_COUNT;
+    }
+
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         return forward_rows(ctx, x, 0, out_features);
     }
