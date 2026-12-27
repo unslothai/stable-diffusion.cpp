@@ -60,10 +60,10 @@ jobs:
           bash scripts/unsloth/assert_macho_minos.sh build/bin arm64 "$(echo "$DEFINES" | sed -E 's/.*DEPLOYMENT_TARGET=([0-9.]+).*/\1/')"
           build/bin/sd-cli --version
 
-      - name: Metal, loader and LTX tests
+      - name: Metal and loader tests
         run: |
           set -eux
-          for t in metal-rope loader-wait conv3d-as-2d ltx-makers-output; do
+          for t in metal-rope loader-wait conv3d-as-2d; do
             clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include "scripts/unsloth/test-$t.cpp" \
               -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-$t"
           done
@@ -72,6 +72,12 @@ jobs:
           GGML_METAL_FUSION_DISABLE=1 "$RUNNER_TEMP/test-metal-rope"
           "$RUNNER_TEMP/test-conv3d-as-2d"
           "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 5000
+
+      - name: LTX against the makers' output
+        run: |
+          set -eux
+          clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include scripts/unsloth/test-ltx-makers-output.cpp \
+            -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-ltx-makers-output"
           "$RUNNER_TEMP/test-ltx-makers-output" "$RUNNER_TEMP" > "$RUNNER_TEMP/ltx" || { cat "$RUNNER_TEMP/ltx"; exit 1; }
           grep RESULT "$RUNNER_TEMP/ltx" | tee "$RUNNER_TEMP/ltx-results"
           # One time step per latent frame: the same bytes as one per token.
