@@ -258,12 +258,6 @@ public:
         return it != params.end() && it->second != nullptr && ggml_is_quantized(it->second->type);
     }
 
-    // GPU matmuls with such a weight read their input as FP16.
-    bool may_read_fp16_input() const {
-        auto it = params.find("weight");
-        return has_quantized_weight() || (it != params.end() && it->second != nullptr && it->second->type == GGML_TYPE_F16);
-    }
-
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         return forward_rows(ctx, x, 0, out_features);
     }

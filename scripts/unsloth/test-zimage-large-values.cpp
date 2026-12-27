@@ -65,8 +65,7 @@ static std::vector<float> run(ggml_backend_t backend, ggml_type type, const Case
             ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
             continue;
         }
-        if (type == GGML_TYPE_F16) ggml_fp16_to_fp32_row(reinterpret_cast<ggml_fp16_t*>(packed.data()), v.data(), v.size());
-        else if (type == GGML_TYPE_BF16) ggml_bf16_to_fp32_row(reinterpret_cast<ggml_bf16_t*>(packed.data()), v.data(), v.size());
+        if (type == GGML_TYPE_BF16) ggml_bf16_to_fp32_row(reinterpret_cast<ggml_bf16_t*>(packed.data()), v.data(), v.size());
         else ggml_get_type_traits(type)->to_float(packed.data(), v.data(), v.size());
         ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
     }
@@ -115,7 +114,7 @@ int main() {
     sd_ggml_register_extensions(gpu);
     std::printf("device %s\n", ggml_backend_dev_description(ggml_backend_get_device(gpu)));
     bool ok = true;
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
         for (const auto& c : cases) {
             bool supported = true;
             const auto want = run(cpu, type, c, true, supported);

@@ -127,9 +127,9 @@ namespace ZImage {
         }
     };
 
-    // Vulkan reads the input of a layer with GGUF or FP16 weights as FP16, which ends at 65504.
+    // Vulkan reads the input of a layer with quantized weights as FP16, which ends at 65504.
     __STATIC_INLINE__ void shrink_input(GGMLRunnerContext* ctx, const std::shared_ptr<Linear>& linear, float scale) {
-        if (sd_backend_is(ctx->backend, "Vulkan") && linear->may_read_fp16_input()) {
+        if (sd_backend_is(ctx->backend, "Vulkan") && linear->has_quantized_weight()) {
             linear->set_scale(scale);
             linear->set_precision_flags(GGML_PRECISION_F32_VULKAN);
         }
