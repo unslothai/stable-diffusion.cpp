@@ -29,6 +29,11 @@ namespace sd::guidance {
     bool is_adaptive_projected_guidance_enabled(const AdaptiveProjectedGuidanceParams& params);
     bool parse_skip_layer_guidance_uncond_arg(const char* extra_sample_args);
 
+    // Qwen-Image's own pipelines give every 2x2 token of the guided prediction the length it has in the prompt's
+    // prediction, so a strong guidance turns it without making it longer. extra_sample_args cfg_token_norm=true.
+    bool parse_token_norm_arg(const char* extra_sample_args);
+    void keep_token_norm(sd::Tensor<float>& guided, const sd::Tensor<float>& pred_cond);
+
     // MOSS-Image's built-in negative-branch skip (block 22 on the uncond pass). extra_sample_args
     // moss_uncond_skip=false turns it off; moss_uncond_skip_start / moss_uncond_skip_end bound it in
     // sigma-percent of the shifted flow schedule (ComfyUI percent_to_sigma). Defaults keep every step.

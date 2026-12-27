@@ -64,6 +64,50 @@ namespace sd::guidance {
         return uncond;
     }
 
+    bool parse_token_norm_arg(const char* extra_sample_args) {
+        bool enabled = false;
+        for (const auto& [key, value] : parse_key_value_args(extra_sample_args, "extra sample arg")) {
+            if (key == "cfg_token_norm" && !parse_strict_bool(value, enabled)) {
+                LOG_WARN("ignoring invalid guidance extra sample arg '%s=%s'", key.c_str(), value.c_str());
+            }
+        }
+        return enabled;
+    }
+
+    void keep_token_norm(sd::Tensor<float>& guided, const sd::Tensor<float>& pred_cond) {
+        const std::vector<int64_t> shape = guided.shape();  // width, height, channels, pictures; a video has 5: frames come third
+        if (shape.size() != 4 || shape != pred_cond.shape()) {
+            return;
+        }
+        const int64_t width = shape[0], height = shape[1], plane = width * height, size = plane * shape[2];
+        for (int64_t start = 0; start < guided.numel(); start += size) {
+            float* out        = guided.data() + start;
+            const float* cond = pred_cond.data() + start;
+            for (int64_t y = 0; y < height; y += 2) {
+                for (int64_t x = 0; x < width; x += 2) {
+                    auto each = [&](auto&& visit) {
+                        for (int64_t at = 0; at < size; at += plane) {
+                            for (int64_t row = y; row < std::min(y + 2, height); ++row) {
+                                for (int64_t col = x; col < std::min(x + 2, width); ++col) {
+                                    visit(at + row * width + col);
+                                }
+                            }
+                        }
+                    };
+                    double wanted = 0.0, length = 0.0;
+                    each([&](int64_t i) {
+                        wanted += static_cast<double>(cond[i]) * cond[i];
+                        length += static_cast<double>(out[i]) * out[i];
+                    });
+                    const float scale = static_cast<float>(std::sqrt(wanted / length));
+                    if (length > 0.0 && std::isfinite(length) && std::isfinite(scale)) {
+                        each([&](int64_t i) { out[i] *= scale; });
+                    }
+                }
+            }
+        }
+    }
+
     MossUncondSkipParams parse_moss_uncond_skip_args(const char* extra_sample_args) {
         MossUncondSkipParams params;
         for (const auto& [key, value] : parse_key_value_args(extra_sample_args, "extra sample arg")) {
