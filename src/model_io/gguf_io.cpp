@@ -183,6 +183,7 @@ static bool restore_full_names(std::vector<uint8_t>& meta, size_t n_tensors, siz
         const uint8_t* prefix = reinterpret_cast<const uint8_t*>(&length);
         out.insert(out.end(), prefix, prefix + sizeof(length));
         out.insert(out.end(), name.begin(), name.end());
+        // llama.cpp's ggml lists all four dimensions: drop the trailing ones.
         uint32_t used = n_dims;
         for (int64_t ne = 1; used > 1; used--) {
             memcpy(&ne, meta.data() + pos + sizeof(n_dims) + size_t(used - 1) * 8, sizeof(ne));
