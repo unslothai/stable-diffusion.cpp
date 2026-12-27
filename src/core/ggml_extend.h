@@ -150,8 +150,7 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
                               bool circular_y = false,
                               float scale     = 1.f);
 
-// Whether the runner asked for the kernels of vulkan/video_vae.cpp and its card has them. The layers below return nullptr
-// where there is no kernel: the caller then builds them from ggml's operations.
+// Kernels of vulkan/video_vae.cpp. The layers return nullptr where there is none: the caller builds them from ggml's operations.
 bool ggml_ext_video_vae_kernels(GGMLRunnerContext* runner_ctx);
 // 3x3 or 3x3x3 convolution without stride. before, after: frames that stand around x, or nullptr.
 ggml_tensor* ggml_ext_vae_conv_3d(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b, ggml_tensor* before, ggml_tensor* after, int p0, int p1);

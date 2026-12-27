@@ -1050,7 +1050,8 @@ namespace WAN {
             for (int i = static_cast<int>(dim_mult.size()) - 1; i >= 0; i--) {
                 dims.push_back(dim * dim_mult[i]);
             }
-            // Past the last frame-adding layer, pieces of frames give the same values; measured only with the AMD kernels, whose Windows driver allows 2 GiB per tensor.
+            // Past the last layer that adds frames, a piece continues the one before it through the feature cache, so the values stay
+            // the same. Only with the AMD kernels, whose Windows driver allows 2 GiB per tensor.
             size_t last_upsample = 0;
             for (size_t i = 0; i < temperal_upsample.size(); i++) {
                 last_upsample = temperal_upsample[i] ? i + 1 : last_upsample;
@@ -1063,7 +1064,6 @@ namespace WAN {
             if (split >= dims.size() - 1) {
                 return tail(ctx, x, b, feat_cache, feat_idx, chunk_idx, dims.size() - 1);
             }
-            // Each piece continues the frames of the previous one through the feature cache.
             const int64_t frame_bytes = 4 * x->ne[0] * x->ne[1] * dims[split + 1] * 4;  // after the next upsampling
             const int64_t frames      = (CACHE_T + 2) * frame_bytes < (int64_t(1) << 31) ? 2 : 1;
             const int first_idx       = feat_idx;

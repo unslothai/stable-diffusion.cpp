@@ -260,7 +260,7 @@ static bool check_arithmetic(const Case& c, float scale) {
         }
     }
     const double e0 = std::sqrt(plain / exact), e1 = std::sqrt(kernel / exact);
-    const bool good = std::isfinite(e1) && (!std::isfinite(e0) || e1 <= 1.2 * e0);  // the plain sum leaves the range first
+    const bool good = std::isfinite(e1) && (!std::isfinite(e0) || e1 <= 1.2 * e0);
     std::printf("RESULT arithmetic %s inputs x%.0f error plain FP16 %.2e, kernel %.2e; largest output %.0f, largest product %.0f %s\n", c.name, scale, e0, e1, largest_out, largest_product, good ? "PASS" : "FAIL");
     std::fflush(stdout);
     return good;
