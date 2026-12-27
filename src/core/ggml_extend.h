@@ -150,10 +150,6 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
                               bool circular_y = false,
                               float scale     = 1.f);
 
-// w: [OC，IC, KD, 1 * 1]
-// x: [N, IC, IH, IW]
-// b: [OC,]
-// result: [N*OC, OD, OH, OW]
 // Kernels for video decoders on AMD cards (vulkan/video_vae.cpp), for runners that ask for them. The three layers return
 // nullptr when there is no kernel: then the caller builds them from ggml's operations.
 bool ggml_ext_video_vae_kernels(GGMLRunnerContext* runner_ctx);
@@ -164,6 +160,10 @@ ggml_tensor* ggml_ext_vae_channel_norm(GGMLRunnerContext* runner_ctx, ggml_tenso
 // [C, T, H, W] -> [channels, T * time - skip, H * space, W * space], plus add (or nullptr).
 ggml_tensor* ggml_ext_vae_shuffle(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* add, int64_t channels, int time, int space, int skip);
 
+// w: [OC，IC, KD, 1 * 1]
+// x: [N, IC, IH, IW]
+// b: [OC,]
+// result: [N*OC, OD, OH, OW]
 ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
                               ggml_tensor* x,
                               ggml_tensor* w,
