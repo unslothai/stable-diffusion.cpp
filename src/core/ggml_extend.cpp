@@ -531,10 +531,11 @@ static ggml_tensor* conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
     const char* env  = std::getenv("SD_CONV3D_AS_2D");
     const int64_t KD = w->ne[2];
     if (backend == nullptr || !(env != nullptr ? std::strcmp(env, "0") != 0 : runner_ctx->conv3d_as_2d && sd_backend_is(backend, "MTL")) ||
-        x->ne[3] != IC || x->ne[2] < KD || p2 != 0 || d2 != 1 || x->type != GGML_TYPE_F32 ||
+        x->ne[3] != IC || x->ne[2] + 2 * p2 < KD || d2 != 1 || x->type != GGML_TYPE_F32 ||
         (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32)) {
         return nullptr;
     }
+    x                = ggml_ext_pad_ext(runner_ctx, x, 0, 0, 0, 0, p2, p2, 0, 0);
     const int64_t OC = w->ne[3] / IC;
     const int64_t OW = (x->ne[0] + 2 * p0 - d0 * (w->ne[0] - 1) - 1) / s0 + 1;
     const int64_t OH = (x->ne[1] + 2 * p1 - d1 * (w->ne[1] - 1) - 1) / s1 + 1;
