@@ -16,4 +16,10 @@ public:
     explicit Qwen2Tokenizer(const std::string& merges_utf8_str = "");
 };
 
+// Qwen's tokenizer with the seven tokens that MiniMax-H3 adds: spoken lines are written as <d>[English] ...</d>.
+class MiniMaxH3Tokenizer : public Qwen2Tokenizer {
+public:
+    explicit MiniMaxH3Tokenizer(const std::string& merges_utf8_str = "");
+};
+
 #endif  // __SD_TOKENIZERS_QWEN2_TOKENIZER_H__

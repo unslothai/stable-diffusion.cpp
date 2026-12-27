@@ -39,7 +39,8 @@ These rules do not override internal VAE, CLIP/VLM, ControlNet, or pixel-patch p
 
 Canvas defaults use the aligned generation dimensions. Reference, IP-Adapter,
 and identity inputs use their original dimensions unless overridden. Default
-resampling is nearest for images and nearest-exact for masks.
+resampling is Lanczos for init and end images, nearest-exact for masks, and
+nearest for all other images.
 
 These defaults are shared by CLI, server, and C API. Moving geometry out of
 the loaders replaces the previous CLI/server BOX/sRGB resizing, so default
@@ -124,8 +125,9 @@ retains its original pixel-reference and visual preprocessing.
 
 Existing sharing between consumers is preserved: for example, Wan img2video
 uses the same adapted first frame for VAE conditioning and CLIP. High-resolution
-passes reuse the prepared images and apply their original size adaptation;
-they do not apply the user's crop a second time.
+passes of images reuse the prepared images. The second pass of an LTX clip
+prepares the init and end images again from the request at its own size, with
+the framing of the first pass.
 
 To disable reference resizing before VAE encoding, use
 `--ref-image-args "resize_before_vae=false"` or the server field

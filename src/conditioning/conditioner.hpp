@@ -2141,6 +2141,8 @@ struct LLMEmbedder : public Conditioner {
         if (!tokenizer) {
             if (arch == LLM::LLMArch::MISTRAL_SMALL_3_2 || arch == LLM::LLMArch::MINISTRAL_3_3B) {
                 tokenizer = std::make_shared<MistralTokenizer>();
+            } else if (version == VERSION_MINIMAX_H3 || version == VERSION_MINIMAX_H3_IMAGE) {
+                tokenizer = std::make_shared<MiniMaxH3Tokenizer>();
             } else {
                 tokenizer = std::make_shared<Qwen2Tokenizer>();
             }

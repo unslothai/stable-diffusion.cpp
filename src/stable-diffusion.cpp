@@ -50,7 +50,7 @@ enum sd_type_t str_to_sd_type(const char* str) {
     }
     for (int i = 0; i < std::min<int>(SD_TYPE_COUNT, GGML_TYPE_COUNT); i++) {
         auto trait = ggml_get_type_traits((ggml_type)i);
-        if (!strcmp(str, trait->type_name)) {
+        if (trait->type_name != nullptr && !strcmp(str, trait->type_name)) {
             return (enum sd_type_t)i;
         }
     }

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/ggml_extend_backend.h"
+#include "core/tensor_name.h"
 #include "core/util.h"
 #include "model_io/gguf_io.h"
 #include "model_io/safetensors_io.h"
@@ -150,7 +151,7 @@ static bool load_tensor_for_export(ModelLoader& model_loader, TensorExportJob& j
         job.error = "ggml_new_tensor failed for tensor '" + job.info.storage.name + "'";
         return false;
     }
-    ggml_set_name(tensor, job.info.storage.name.c_str());
+    sd_set_tensor_name(tensor, job.info.storage.name);
 
     const size_t tensor_nbytes = ggml_nbytes(tensor);
     if (tensor_nbytes > 0 && !model_loader.load_tensor(job.info.storage, tensor)) {

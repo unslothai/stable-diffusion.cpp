@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "binary_io.h"
+#include "core/tensor_name.h"
 #include "core/util.h"
 #include "json.hpp"
 
@@ -86,15 +87,16 @@ static ggml_type safetensors_dtype_to_ggml_type(const std::string& dtype) {
         ttype = GGML_TYPE_F32;
     } else if (dtype == "F64") {
         ttype = GGML_TYPE_F32;
-#ifdef SD_USE_UPSTREAM_GGML
     } else if (dtype == "F8_E4M3") {
-        ttype = GGML_TYPE_F16;
-    } else if (dtype == "F8_E5M2") {
+#ifdef SD_FP8_E4M3_AS_F16
         ttype = GGML_TYPE_F16;
 #else
-    } else if (dtype == "F8_E4M3") {
         ttype = GGML_TYPE_F8_E4M3;
+#endif
     } else if (dtype == "F8_E5M2") {
+#ifdef SD_FP8_E5M2_AS_F16
+        ttype = GGML_TYPE_F16;
+#else
         ttype = GGML_TYPE_F8_E5M2;
 #endif
     } else if (dtype == "I32") {
@@ -426,7 +428,7 @@ bool read_safetensors_file(const std::string& file_path,
         bool tensor_size_ok;
         if (dtype == "F8_E4M3") {
             tensor_storage.is_f8_e4m3 = true;
-#ifdef SD_USE_UPSTREAM_GGML
+#ifdef SD_FP8_E4M3_AS_F16
             // f8 -> f16
             tensor_size_ok = (tensor_storage.nbytes() == tensor_data_size * 2);
 #else
@@ -434,7 +436,7 @@ bool read_safetensors_file(const std::string& file_path,
 #endif
         } else if (dtype == "F8_E5M2") {
             tensor_storage.is_f8_e5m2 = true;
-#ifdef SD_USE_UPSTREAM_GGML
+#ifdef SD_FP8_E5M2_AS_F16
             // f8 -> f16
             tensor_size_ok = (tensor_storage.nbytes() == tensor_data_size * 2);
 #else
@@ -542,7 +544,7 @@ bool write_safetensors_file(const std::string& file_path,
             return false;
         }
 
-        const std::string name = ggml_get_name(tensor);
+        const std::string name = sd_full_tensor_name(ggml_get_name(tensor));
         std::string dtype;
         if (!ggml_type_to_safetensors_dtype(tensor->type, &dtype)) {
             set_error(error,
@@ -589,7 +591,7 @@ bool write_safetensors_file(const std::string& file_path,
 
     for (const TensorWriteInfo& write_tensor : tensors) {
         ggml_tensor* tensor        = write_tensor.tensor;
-        const std::string name     = ggml_get_name(tensor);
+        const std::string name     = sd_full_tensor_name(ggml_get_name(tensor));
         const size_t tensor_nbytes = ggml_nbytes(tensor);
         file.write((const char*)tensor->data, tensor_nbytes);
         if (!file) {

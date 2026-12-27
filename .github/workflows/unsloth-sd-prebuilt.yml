@@ -280,6 +280,9 @@ jobs:
           g++ -std=c++17 -Iggml/src/ggml-cuda -Iggml/include -Isrc scripts/unsloth/test-conv-scratch.cpp -o "${RUNNER_TEMP}/test-conv-scratch"
           "${RUNNER_TEMP}/test-conv-scratch"
           rm -f "${RUNNER_TEMP:?}/test-conv-scratch"
+          g++ -std=c++17 -DGGML_MAX_NAME=64 -Isrc -Iggml/include scripts/unsloth/test-tensor-name.cpp src/core/tensor_name.cpp -o "${RUNNER_TEMP}/test-tensor-name"
+          "${RUNNER_TEMP}/test-tensor-name"
+          rm -f "${RUNNER_TEMP:?}/test-tensor-name"
           COMMIT="$(git rev-parse HEAD)"
           SRC_ARTIFACT="sd-source-${TAG}"
           if [ "$EXISTS" != "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
