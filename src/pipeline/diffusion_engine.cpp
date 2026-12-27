@@ -2565,6 +2565,11 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
     int moss_spectrum_window = -1;
     int moss_spectrum_resets = 0;
 
+    const bool token_norm = sd::guidance::parse_token_norm_arg(extra_sample_args);
+    if (token_norm && cfg_scale != 1.0f) {
+        LOG_INFO("guidance keeps the length of every token");
+    }
+
     std::vector<float> guidance_schedule = sd::guidance::parse_guidance_schedule(extra_sample_args);
     if (!guidance_schedule.empty() && guidance_schedule.size() != sigmas.size() - 1) {
         if (guidance_schedule.size() > sigmas.size()) {
@@ -3091,6 +3096,9 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
         sd::guidance::GuiderOutput guided = primary_guidance.forward(guidance_input, {}, effective_guidance_scale);
         if (guided.pred.empty()) {
             return {};
+        }
+        if (token_norm && !uncond_out.empty()) {
+            sd::guidance::keep_token_norm(guided.pred, cond_out);
         }
 
         if (is_skiplayer_step && slg_scale != 0.0f) {
