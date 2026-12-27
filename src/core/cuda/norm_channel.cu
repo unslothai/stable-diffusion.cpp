@@ -2,11 +2,10 @@
 #include <cstdlib>
 #include <cstring>
 #include "core/cuda/runtime.h"
-#include "core/ggml_extensions.h"
 
 // RMS norm over the channel axis of a video or image VAE (Wan, Qwen-Image): CONT(PERMUTE(x)), RMS_NORM, MUL by the
 // gain, PERMUTE back, CONT in one kernel without the two copies. GGML_CUDA_NORM_CHANNEL=0 turns it off, =2 takes every
-// size (tests). NVIDIA only: the reduction tree below is that of 32-lane warps.
+// size (tests). Not built for HIP or MUSA: the reduction tree below is that of 32-lane warps.
 namespace SD_CUDA_NAMESPACE {
     namespace sd_norm_channel {
         static int mode() {
@@ -29,7 +28,6 @@ namespace SD_CUDA_NAMESPACE {
             float eps;
         };
 
-        // Nodes of the pattern that ends in `output`: copy, norm, scaled, permute back, output.
         static bool describe(const ggml_tensor* output, const ggml_tensor** nodes, Operation* op) {
             const auto* back = output->op == GGML_OP_CONT ? output->src[0] : nullptr;
             if (!back || back->op != GGML_OP_PERMUTE)
@@ -60,7 +58,6 @@ namespace SD_CUDA_NAMESPACE {
                 gain->ne[0] != channels || ggml_nelements(gain) != channels || channels < 1 || channels > INT_MAX)
                 return false;
 
-            // The normalized axis must be one axis of x; the others may come in any order.
             int from_x[GGML_MAX_DIMS] = {-1, -1, -1, -1};
             for (int m = 0; m < GGML_MAX_DIMS; ++m) {
                 if (x->ne[m] == channels && x->nb[m] == view->nb[0] && (from_x[0] < 0 || channels > 1))
@@ -90,8 +87,7 @@ namespace SD_CUDA_NAMESPACE {
             op->positions = ggml_nelements(x) / channels;
             op->inner     = x->nb[from_x[0]] / int64_t(sizeof(float));
             std::memcpy(&op->eps, norm->op_params, sizeof(op->eps));
-            // One thread owns one position, so few positions leave the GPU idle. Measured on B200 against the separate
-            // operators: with less than 1024 channels it wins from 16384 positions, above from 65536.
+            // One thread owns one position: with fewer the separate operators are faster (measured on B200).
             if (op->eps < 0.f || op->positions > int64_t(INT_MAX) * 64 ||
                 (mode() != 2 && op->positions < (channels < 1024 ? 16384 : 65536)))
                 return false;
@@ -147,8 +143,7 @@ namespace SD_CUDA_NAMESPACE {
             return v[0];
         }
 
-        // Evaluates the reduction tree of the native norm kernel in registers: Block threads sum every Block-th column,
-        // each warp reduces its 32 sums, then the warp sums (32 slots, unused ones zero) are reduced the same way.
+        // The reduction tree of ggml's rms_norm_f32<Block>, evaluated in registers by one thread.
         template <int Block>
         static __global__ void kernel(const float* x, const float* gain, float* dst, const int channels, const int64_t positions, const int64_t inner, const float eps) {
             const int64_t position = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -182,22 +177,8 @@ namespace SD_CUDA_NAMESPACE {
 
         static bool overlap(const ggml_tensor* a, const ggml_tensor* b) {
             const auto x = reinterpret_cast<uintptr_t>(a->data), y = reinterpret_cast<uintptr_t>(b->data);
-            return x && y && x < y + ggml_nbytes(b) && y < x + ggml_nbytes(a);
+            return x < y + ggml_nbytes(b) && y < x + ggml_nbytes(a);
         }
-        // Every thread reads all channels of its position before it writes them, so only the very same buffer is safe.
-        static bool needs_scratch(const ggml_tensor* output, const Operation& op) {
-            return (overlap(output, op.x) && output->data != op.x->data) || overlap(output, op.gain);
-        }
-
-        static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* workspace, void*) {
-            const ggml_tensor* pattern[5];
-            Operation op;
-            if (!describe(nodes[count - 1], pattern, &op))
-                return GGML_STATUS_FAILED;
-            *workspace = needs_scratch(nodes[count - 1], op) ? ggml_nbytes(nodes[count - 1]) : 0;
-            return GGML_STATUS_SUCCESS;
-        }
-        static void destroy(void*, void*) {}
 
         static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void*) {
             ggml_ext_gpu_context context;
@@ -206,23 +187,18 @@ namespace SD_CUDA_NAMESPACE {
             auto* output = nodes[count - 1];
             if (!cuda_context(execution->backend, &context) || !describe(output, pattern, &op))
                 return GGML_STATUS_FAILED;
-            const bool scratch = needs_scratch(output, op);
-            if (scratch && !execution->workspace)
+            // Cannot happen under the planner: x and gain live up to the output, and CONT never runs in place.
+            if ((overlap(output, op.x) && output->data != op.x->data) || overlap(output, op.gain))
                 return GGML_STATUS_FAILED;
-            auto* dst         = static_cast<float*>(scratch ? ggml_backend_buffer_get_base(execution->workspace) : output->data);
-            const auto stream = static_cast<CUDAStream>(context.stream);
-            auto compute      = op.channels < 1024 ? kernel<256> : kernel<1024>;
-            compute<<<unsigned((op.positions + 127) / 128), 128, 0, stream>>>(
-                static_cast<const float*>(op.x->data), static_cast<const float*>(op.gain->data), dst, int(op.channels), op.positions, op.inner, op.eps);
-            CUDAError error = cuda_last_error();
-            if (error == cuda_success && scratch)
-                error = cuda_copy_async(output->data, dst, ggml_nbytes(output), stream);
-            return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+            auto compute = op.channels < 1024 ? kernel<256> : kernel<1024>;
+            compute<<<unsigned((op.positions + 127) / 128), 128, 0, static_cast<CUDAStream>(context.stream)>>>(
+                static_cast<const float*>(op.x->data), static_cast<const float*>(op.gain->data), static_cast<float*>(output->data),
+                int(op.channels), op.positions, op.inner, op.eps);
+            return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
     }
 
     void register_norm_channel(ggml_backend_dev_t device) {
-#if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
         desc.name                 = "sd.norm_channel." SD_CUDA_NAME ".v1";
@@ -230,12 +206,7 @@ namespace SD_CUDA_NAMESPACE {
         desc.priority             = 250;
         desc.match                = sd_norm_channel::match;
         desc.optimize             = sd_norm_channel::optimize;
-        desc.prepare              = sd_norm_channel::prepare;
-        desc.destroy              = sd_norm_channel::destroy;
         desc.execute              = sd_norm_channel::execute;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
-#else
-        (void)device;
-#endif
     }
 }
