@@ -76,6 +76,13 @@ jobs:
             -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-h3-encoder"
           "$RUNNER_TEMP/test-h3-encoder" "$RUNNER_TEMP/h3_encoder.safetensors" 64 64 1 64 64 17
 
+      - name: Line breaks in prompts
+        run: |
+          set -eux
+          clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include scripts/unsloth/test-t5-tokenizer.cpp \
+            -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-t5-tokenizer"
+          "$RUNNER_TEMP/test-t5-tokenizer"
+
       - name: Metal and loader tests
         run: |
           set -eux
