@@ -1,5 +1,17 @@
 #include "core/ggml_extensions.h"
 
+#include <atomic>
+
+static std::atomic<bool> q8_0_bf16{true};
+
+void sd_ggml_set_q8_0_bf16(bool enabled) {
+    q8_0_bf16 = enabled;
+}
+
+bool sd_ggml_q8_0_bf16() {
+    return q8_0_bf16;
+}
+
 #ifndef SD_USE_UPSTREAM_GGML
 #include "core/cpu/registration.h"
 #include "ggml-ext.h"

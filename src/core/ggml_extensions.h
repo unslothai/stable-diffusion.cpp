@@ -5,6 +5,11 @@
 
 void sd_ggml_register_extensions(ggml_backend_t backend);
 
+// Whether large products with Q8_0 weights may use BF16 where core/cuda/q8_0_bf16.cu is built (default: yes). A model is
+// taken out only when its pictures with ggml's faster 8-bit kernel were compared and are as close to the original.
+void sd_ggml_set_q8_0_bf16(bool enabled);
+bool sd_ggml_q8_0_bf16();
+
 // Registers the Vulkan SageAttention kernels on first use, false when the device has no matching cooperative
 // matrices. Called only when SageAttention is requested: it submits a small layout probe.
 bool sd_ggml_register_vulkan_sage(ggml_backend_t backend);
