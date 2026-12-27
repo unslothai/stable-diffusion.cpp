@@ -18,6 +18,9 @@ namespace SD_CUDA_NAMESPACE {
     void register_rms_affine(ggml_backend_dev_t device);
     void register_vae_pad(ggml_backend_dev_t device);
     void register_vae_frame_norm(ggml_backend_dev_t device);
+#ifdef SD_CUDA_NORM_CHANNEL
+    void register_norm_channel(ggml_backend_dev_t device);
+#endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
     void register_sage_attention(ggml_backend_dev_t device);
     void register_sol_attention(ggml_backend_dev_t device);
@@ -36,6 +39,9 @@ namespace SD_CUDA_NAMESPACE {
         register_rms_affine(device);
         register_vae_pad(device);
         register_vae_frame_norm(device);
+#ifdef SD_CUDA_NORM_CHANNEL
+        register_norm_channel(device);
+#endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
         register_sage_attention(device);
         register_sol_attention(device);
