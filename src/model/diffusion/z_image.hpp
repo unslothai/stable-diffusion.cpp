@@ -127,14 +127,7 @@ namespace ZImage {
         }
     };
 
-    // Vulkan reads the input of a layer with GGUF or FP16 weights as FP16, which ends at 65504. In these of the 30 blocks
-    // the undistilled model comes near that or far above: up to 3e5 before the attention, 7e6 in the feed forward layer.
-    __STATIC_INLINE__ bool has_large_attention(int block) {
-        return block >= 25 && block <= 28;
-    }
-    __STATIC_INLINE__ bool has_large_feed_forward(int block) {
-        return block == 0 || block == 13 || block == 14 || block == 17 || block == 27 || block == 28;
-    }
+    // Vulkan reads the input of a layer with GGUF or FP16 weights as FP16, which ends at 65504.
     __STATIC_INLINE__ void shrink_input(GGMLRunnerContext* ctx, const std::shared_ptr<Linear>& linear, float scale) {
         if (sd_backend_is(ctx->backend, "Vulkan") && linear->may_read_fp16_input()) {
             linear->set_scale(scale);
@@ -200,11 +193,6 @@ namespace ZImage {
                 q_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
                 k_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
                 v_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
-                if (large_values) {
-                    for (const auto& proj : {q_proj, k_proj, v_proj, out_proj}) {
-                        shrink_input(ctx, proj, 1.f / 16.f);
-                    }
-                }
 
                 auto q = ggml_reshape_4d(ctx->ggml_ctx, q_proj->forward(ctx, x), head_dim, num_heads, n_token, N);
                 auto k = ggml_reshape_4d(ctx->ggml_ctx, k_proj->forward(ctx, x), head_dim, num_kv_heads, n_token, N);
@@ -307,7 +295,7 @@ namespace ZImage {
 
             w2->set_precision_flags(GGML_PRECISION_F32_VULKAN | GGML_PRECISION_F32_ROCM);
             if (large_values) {
-                shrink_input(ctx, w2, 1.f / 1024.f);
+                shrink_input(ctx, w2, 1.f / 512.f);
             }
 
             auto x1 = w1->forward(ctx, x);
@@ -350,19 +338,20 @@ namespace ZImage {
                               bool split_qkv               = false,
                               float qk_norm_eps            = 1e-6f)
             : modulation(modulation) {
-            auto attention             = std::make_shared<JointAttention>(hidden_size, head_dim, num_heads, num_kv_heads, qk_norm, norm_elementwise_affine, split_qkv, qk_norm_eps);
-            auto feed_forward          = std::make_shared<FeedForward>(hidden_size, hidden_size, multiple_of, ffn_dim_multiplier);
-            attention->large_values    = has_large_attention(layer_id);
-            feed_forward->large_values = has_large_feed_forward(layer_id);
-            blocks["attention"]        = attention;
-            blocks["feed_forward"]     = feed_forward;
-            blocks["attention_norm1"]  = std::make_shared<RMSNorm>(hidden_size, norm_eps, norm_elementwise_affine);
-            blocks["ffn_norm1"]        = std::make_shared<RMSNorm>(hidden_size, norm_eps, norm_elementwise_affine);
-            blocks["attention_norm2"]  = std::make_shared<RMSNorm>(hidden_size, norm_eps, norm_elementwise_affine);
-            blocks["ffn_norm2"]        = std::make_shared<RMSNorm>(hidden_size, norm_eps, norm_elementwise_affine);
+            blocks["attention"]       = std::make_shared<JointAttention>(hidden_size, head_dim, num_heads, num_kv_heads, qk_norm, norm_elementwise_affine, split_qkv, qk_norm_eps);
+            blocks["feed_forward"]    = std::make_shared<FeedForward>(hidden_size, hidden_size, multiple_of, ffn_dim_multiplier);
+            blocks["attention_norm1"] = std::make_shared<RMSNorm>(hidden_size, norm_eps, norm_elementwise_affine);
+            blocks["ffn_norm1"]       = std::make_shared<RMSNorm>(hidden_size, norm_eps, norm_elementwise_affine);
+            blocks["attention_norm2"] = std::make_shared<RMSNorm>(hidden_size, norm_eps, norm_elementwise_affine);
+            blocks["ffn_norm2"]       = std::make_shared<RMSNorm>(hidden_size, norm_eps, norm_elementwise_affine);
             if (modulation) {
                 blocks["adaLN_modulation.0"] = std::make_shared<Linear>(MIN(hidden_size, ADALN_EMBED_DIM), 4 * hidden_size);
             }
+        }
+
+        void expect_large_values(bool in_attention, bool in_feed_forward) {
+            std::dynamic_pointer_cast<JointAttention>(blocks["attention"])->large_values   = in_attention;
+            std::dynamic_pointer_cast<FeedForward>(blocks["feed_forward"])->large_values = in_feed_forward;
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
@@ -605,7 +594,7 @@ namespace ZImage {
             blocks["cap_embedder.1"] = std::make_shared<Linear>(config.cap_feat_dim, config.hidden_size);
 
             for (int i = 0; i < config.num_refiner_layers; i++) {
-                auto block = std::make_shared<JointTransformerBlock>(-1,
+                auto block = std::make_shared<JointTransformerBlock>(i,
                                                                      config.hidden_size,
                                                                      config.head_dim,
                                                                      config.num_heads,
@@ -616,11 +605,13 @@ namespace ZImage {
                                                                      config.qk_norm,
                                                                      true);
 
+                block->expect_large_values(i == 0, true);
+
                 blocks["noise_refiner." + std::to_string(i)] = block;
             }
 
             for (int i = 0; i < config.num_refiner_layers; i++) {
-                auto block = std::make_shared<JointTransformerBlock>(-1,
+                auto block = std::make_shared<JointTransformerBlock>(i,
                                                                      config.hidden_size,
                                                                      config.head_dim,
                                                                      config.num_heads,
@@ -645,6 +636,10 @@ namespace ZImage {
                                                                      config.norm_eps,
                                                                      config.qk_norm,
                                                                      true);
+
+                // Where the undistilled model exceeds a quarter of the FP16 range: up to 3.6e5 before the attention, 7e6 in
+                // the feed forward layer (20 steps, Q4_K_M and Q4_0). The other blocks stay as they are.
+                block->expect_large_values(i >= 25 && i <= 28, i == 0 || i == 13 || i == 14 || i == 16 || i == 17 || i == 27 || i == 28);
 
                 blocks["layers." + std::to_string(i)] = block;
             }

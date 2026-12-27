@@ -28,7 +28,8 @@ static std::vector<float> run(ggml_backend_t backend, ggml_type type, const Case
         const int64_t ne[]     = {HIDDEN, HIDDEN};
         storage[name]          = TensorStorage(name, stored, ne, 2, 0);
     }
-    ZImage::JointTransformerBlock block(28, HIDDEN, HEAD, HEADS, HEADS, 256, 8.f / 3.f, 1e-5f, true);
+    ZImage::JointTransformerBlock block(0, HIDDEN, HEAD, HEADS, HEADS, 256, 8.f / 3.f, 1e-5f, true);
+    block.expect_large_values(true, true);
     ggml_context* weights = ggml_init({256 * ggml_tensor_overhead(), nullptr, true});
     block.init(weights, storage);
     auto x      = ggml_new_tensor_3d(weights, GGML_TYPE_F32, HIDDEN, TOKENS, 1);
