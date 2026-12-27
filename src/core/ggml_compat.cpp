@@ -159,7 +159,16 @@ ggml_status ggml_backend_graph_compute_async_range(ggml_backend_t backend, ggml_
     if (first == last) {
         return GGML_STATUS_SUCCESS;
     }
-    auto view = ggml_graph_view(graph, first, last);
+    // ggml_graph_view does the same, but shared ggml libraries do not export it.
+    ggml_cgraph view = *graph;
+    view.size        = 0;
+    view.n_nodes     = last - first;
+    view.n_leafs     = 0;
+    view.nodes       = graph->nodes + first;
+    view.grads       = nullptr;
+    view.grad_accs   = nullptr;
+    view.leafs       = nullptr;
+    view.uid         = 0;
     return ggml_backend_graph_compute_async(backend, &view);
 }
 #endif
