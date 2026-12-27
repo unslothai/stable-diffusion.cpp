@@ -14,6 +14,10 @@ bool sd_ggml_vulkan_attention_registered(ggml_backend_t backend);
 // Whether a device got the attention kernel above and the FP16 matrix multiply for AMD cards.
 bool sd_ggml_vulkan_has_amd_kernels(ggml_backend_t backend);
 
+// Whether an AMD card has the kernels of vulkan/video_vae.cpp, and with a node whether they compute it.
+// SD_VULKAN_VIDEO_VAE=0 leaves them out, 1 takes them on unmeasured cards too.
+bool sd_ggml_vulkan_video_vae_supports(ggml_backend_t backend, const ggml_tensor* node);
+
 // Whether those kernels read a chunked QKV projection without joining it first.
 bool sd_ggml_vulkan_sage_reads_chunks(ggml_backend_t backend);
 
@@ -45,6 +49,34 @@ struct SDVAEFrameNormParams {
     int32_t groups;
     float eps;
 };
+
+struct SDVAEConv3DParams {
+    int32_t pad_x;
+    int32_t pad_y;
+    int32_t parts;
+};
+enum SDVAEConv3DParts { SD_VAE_CONV_BIAS   = 1,
+                        SD_VAE_CONV_BEFORE = 2,
+                        SD_VAE_CONV_AFTER  = 4 };
+const ggml_tensor* sd_ggml_vae_conv_3d_part(ggml_tensor* const* inputs, int parts, int part);
+ggml_ext_op_t sd_ggml_vae_conv_3d_op();
+bool sd_ggml_vae_conv_3d_describe(const ggml_tensor* node, SDVAEConv3DParams* params);
+
+struct SDVAEChannelNormParams {
+    float eps;
+    int32_t silu;
+};
+ggml_ext_op_t sd_ggml_vae_channel_norm_op();
+bool sd_ggml_vae_channel_norm_describe(const ggml_tensor* node, SDVAEChannelNormParams* params);
+
+struct SDVAEShuffleParams {
+    int32_t time;
+    int32_t space;
+    int32_t channels;  // of the output; the input's channels are repeated until they suffice
+    int32_t skip;      // frames left out at the start
+};
+ggml_ext_op_t sd_ggml_vae_shuffle_op();
+bool sd_ggml_vae_shuffle_describe(const ggml_tensor* node, SDVAEShuffleParams* params);
 
 ggml_ext_op_t sd_ggml_vae_frame_norm_op();
 bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormParams* params);

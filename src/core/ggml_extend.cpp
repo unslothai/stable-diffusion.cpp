@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/ggml_extend_backend.h"
+#include "core/ggml_extensions.h"
 #include "core/ggml_runner.h"
 
 ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
@@ -628,6 +629,59 @@ static ggml_tensor* conv_3d_in_parts(GGMLRunnerContext* runner_ctx,
     return last;
 }
 
+bool ggml_ext_video_vae_kernels(GGMLRunnerContext* runner_ctx) {
+    return runner_ctx->video_vae_kernels && runner_ctx->backend != nullptr && sd_backend_is(runner_ctx->backend, "Vulkan") &&
+           sd_ggml_vulkan_video_vae_supports(runner_ctx->backend, nullptr);
+}
+
+#ifndef SD_USE_UPSTREAM_GGML
+static ggml_tensor* vae_node(GGMLRunnerContext* runner_ctx, ggml_ext_op_t op, ggml_tensor* const* inputs, int count, const void* params) {
+    auto node = ggml_ext_op_create(runner_ctx->ggml_ctx, op, inputs, count, params);
+    return node != nullptr && sd_ggml_vulkan_video_vae_supports(runner_ctx->backend, node) ? node : nullptr;
+}
+#endif
+
+ggml_tensor* ggml_ext_vae_conv_3d(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b, ggml_tensor* before, ggml_tensor* after, int p0, int p1) {
+#ifndef SD_USE_UPSTREAM_GGML
+    if (ggml_ext_video_vae_kernels(runner_ctx) && w->type == GGML_TYPE_F16 && w->ne[0] == 3 && w->ne[1] == 3) {
+        std::vector<ggml_tensor*> inputs = {x, w};
+        SDVAEConv3DParams params         = {p0, p1, 0};
+        int part                         = SD_VAE_CONV_BIAS;
+        for (auto more : {b, before, after}) {
+            if (more != nullptr) {
+                inputs.push_back(more);
+                params.parts |= part;
+            }
+            part *= 2;
+        }
+        return vae_node(runner_ctx, sd_ggml_vae_conv_3d_op(), inputs.data(), (int)inputs.size(), &params);
+    }
+#endif
+    return nullptr;
+}
+
+ggml_tensor* ggml_ext_vae_channel_norm(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* weight, float eps, bool silu) {
+#ifndef SD_USE_UPSTREAM_GGML
+    if (ggml_ext_video_vae_kernels(runner_ctx)) {
+        ggml_tensor* inputs[]               = {ggml_ext_cont(runner_ctx, x), weight};
+        const SDVAEChannelNormParams params = {eps, silu};
+        return vae_node(runner_ctx, sd_ggml_vae_channel_norm_op(), inputs, weight != nullptr ? 2 : 1, &params);
+    }
+#endif
+    return nullptr;
+}
+
+ggml_tensor* ggml_ext_vae_shuffle(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* add, int64_t channels, int time, int space, int skip) {
+#ifndef SD_USE_UPSTREAM_GGML
+    if (ggml_ext_video_vae_kernels(runner_ctx)) {
+        ggml_tensor* inputs[]           = {ggml_ext_cont(runner_ctx, x), add};
+        const SDVAEShuffleParams params = {time, space, (int32_t)channels, skip};
+        return vae_node(runner_ctx, sd_ggml_vae_shuffle_op(), inputs, add != nullptr ? 2 : 1, &params);
+    }
+#endif
+    return nullptr;
+}
+
 ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
                               ggml_tensor* x,
                               ggml_tensor* w,
@@ -654,12 +708,18 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
         x2      = ggml_ext_conv_2d(runner_ctx, x2, w2, b, s0, s1, p0, p1, d0, d1, runner_ctx->conv2d_direct_enabled, false, false, scale);
         return ggml_reshape_4d(ctx, x2, x2->ne[0], x2->ne[1], 1, w->ne[3] / IC);
     }
+    if (!force_prec_f32 && scale == 1.f && x->ne[3] == IC && s0 == 1 && s1 == 1 && s2 == 1 && p0 <= 1 && p1 <= 1 && p2 == 0 && d0 == 1 && d1 == 1 && d2 == 1) {
+        if (auto out = ggml_ext_vae_conv_3d(runner_ctx, x, w, b, nullptr, nullptr, p0, p1)) {
+            return out;
+        }
+    }
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, scale);
     }
     if (auto folded = conv_3d_as_2d(runner_ctx, x, w, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2)) {
         x = folded;
-    } else if (direct && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32)) {
+    } else if ((direct || (!force_prec_f32 && w->ne[0] == 1 && w->ne[1] == 1 && ggml_ext_video_vae_kernels(runner_ctx))) &&  // for 1x1 im2col is only a copy
+               (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32)) {
         int64_t OC = w->ne[3] / IC;
         int64_t N  = x->ne[3] / IC;
         auto whole = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);

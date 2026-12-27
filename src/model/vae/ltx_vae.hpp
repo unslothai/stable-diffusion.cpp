@@ -59,6 +59,10 @@ namespace LTXVAE {
         const int64_t H = x->ne[1];
         const int64_t W = x->ne[0];
 
+        if (auto out = ggml_ext_vae_shuffle(runner_ctx, x, nullptr, c, factor_t, factor_s, drop_first_temporal_frame && factor_t > 1 ? 1 : 0)) {
+            return out;
+        }
+
         x = ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 0, 1, 3, 2));  // [T, C, H, W]
         x = ggml_reshape_4d(ctx, x, W, H, factor_s, factor_s * factor_t * c * T);          // [T*c*p1*p2, p3, H, W]
         x = ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 2, 0, 1, 3));  // [T*c*p1*p2, H, W, p3]
@@ -114,6 +118,9 @@ namespace LTXVAE {
                 for (int i = 1; i < time_kernel_size - 1; i++) {
                     first_frame_pad = ggml_concat(ctx->ggml_ctx, first_frame_pad, first_frame, 2);
                 }
+                if (auto out = conv->forward_between(ctx, first_frame_pad, x, nullptr)) {
+                    return out;
+                }
                 x = ggml_concat(ctx->ggml_ctx, first_frame_pad, x, 2);
             } else {
                 auto first_frame     = ggml_ext_slice(ctx, x, 2, 0, 1);
@@ -126,6 +133,9 @@ namespace LTXVAE {
                 auto last_frame_pad = last_frame;
                 for (int i = 1; i < (time_kernel_size - 1) / 2; i++) {
                     last_frame_pad = ggml_concat(ctx->ggml_ctx, last_frame_pad, last_frame, 2);
+                }
+                if (auto out = conv->forward_between(ctx, first_frame_pad, x, last_frame_pad)) {
+                    return out;
                 }
                 x = ggml_concat(ctx->ggml_ctx, first_frame_pad, x, 2);
                 x = ggml_concat(ctx->ggml_ctx, x, last_frame_pad, 2);
@@ -168,6 +178,7 @@ namespace LTXVAE {
 
             if (pad > 0) {
                 ggml_tensor* left_pad;
+                ggml_tensor* unpadded = x;
                 if (prev != nullptr) {
                     left_pad = prev;
                 } else {
@@ -176,6 +187,10 @@ namespace LTXVAE {
                     for (int i = 1; i < pad; i++) {
                         left_pad = ggml_concat(ctx->ggml_ctx, left_pad, first_frame, 2);
                     }
+                }
+                ggml_tensor* right_pad = causal ? nullptr : ggml_ext_slice(ctx, unpadded, 2, unpadded->ne[2] - 1, unpadded->ne[2]);
+                if (auto out = causal || pad == 1 ? conv->forward_between(ctx, left_pad, unpadded, right_pad) : nullptr) {
+                    return out;
                 }
                 x = ggml_concat(ctx->ggml_ctx, left_pad, x, 2);
             }
@@ -200,10 +215,20 @@ namespace LTXVAE {
             : eps(eps) {}
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            if (auto out = ggml_ext_vae_channel_norm(ctx, x, nullptr, eps, false)) {
+                return out;
+            }
             auto h = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, x, 3, 0, 1, 2));
             h      = ggml_rms_norm(ctx->ggml_ctx, h, eps);
             h      = ggml_ext_channels_last(ctx, h);
             return h;
+        }
+
+        ggml_tensor* forward_silu(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            if (auto out = ggml_ext_vae_channel_norm(ctx, x, nullptr, eps, true)) {
+                return out;
+            }
+            return ggml_silu_inplace(ctx->ggml_ctx, forward(ctx, x));
         }
     };
 
@@ -270,18 +295,18 @@ namespace LTXVAE {
                 scale2      = reshape_channel_broadcast(ctx->ggml_ctx, ggml_cont(ctx->ggml_ctx, chunks[3]));
             }
 
-            auto h = norm1->forward(ctx, x);
+            auto h = timestep_conditioning ? norm1->forward(ctx, x) : norm1->forward_silu(ctx, x);
             if (timestep_conditioning) {
                 h = apply_scale_shift(ctx->ggml_ctx, h, scale1, shift1);
+                h = ggml_silu_inplace(ctx->ggml_ctx, h);
             }
-            h = ggml_silu_inplace(ctx->ggml_ctx, h);
             h = conv1->forward(ctx, h, causal);
 
-            h = norm2->forward(ctx, h);
+            h = timestep_conditioning ? norm2->forward(ctx, h) : norm2->forward_silu(ctx, h);
             if (timestep_conditioning) {
                 h = apply_scale_shift(ctx->ggml_ctx, h, scale2, shift2);
+                h = ggml_silu_inplace(ctx->ggml_ctx, h);
             }
-            h = ggml_silu_inplace(ctx->ggml_ctx, h);
             h = conv2->forward(ctx, h, causal);
 
             return ggml_add(ctx->ggml_ctx, h, x);
@@ -316,18 +341,18 @@ namespace LTXVAE {
                 scale2      = reshape_channel_broadcast(ctx->ggml_ctx, ggml_cont(ctx->ggml_ctx, chunks[3]));
             }
 
-            auto h = norm1->forward(ctx, x);
+            auto h = timestep_conditioning ? norm1->forward(ctx, x) : norm1->forward_silu(ctx, x);
             if (timestep_conditioning) {
                 h = apply_scale_shift(ctx->ggml_ctx, h, scale1, shift1);
+                h = ggml_silu_inplace(ctx->ggml_ctx, h);
             }
-            h = ggml_silu_inplace(ctx->ggml_ctx, h);
             h = conv1->forward(ctx, h, feat_map, feat_idx, chunk_idx, causal, temporal_pad);
 
-            h = norm2->forward(ctx, h);
+            h = timestep_conditioning ? norm2->forward(ctx, h) : norm2->forward_silu(ctx, h);
             if (timestep_conditioning) {
                 h = apply_scale_shift(ctx->ggml_ctx, h, scale2, shift2);
+                h = ggml_silu_inplace(ctx->ggml_ctx, h);
             }
-            h = ggml_silu_inplace(ctx->ggml_ctx, h);
             h = conv2->forward(ctx, h, feat_map, feat_idx, chunk_idx, causal, temporal_pad);
 
             return ggml_add(ctx->ggml_ctx, h, x);
@@ -1273,8 +1298,9 @@ struct LTXVideoVAE : public VAE {
             timestep = make_input(decode_timestep_tensor);
         }
 
-        auto runner_ctx         = get_context();
-        runner_ctx.conv3d_as_2d = true;
+        auto runner_ctx              = get_context();
+        runner_ctx.conv3d_as_2d      = true;
+        runner_ctx.video_vae_kernels = true;
         ggml_tensor* out;
         out = decode_graph ? vae.decode(&runner_ctx, z, timestep) : vae.encode(&runner_ctx, z);
         ggml_build_forward_expand(gf, out);
@@ -1297,16 +1323,17 @@ struct LTXVideoVAE : public VAE {
             feat_map[feat_idx] = get_cache_tensor_by_name(temporal_feat_cache_name(feat_idx));
         }
 
-        auto runner_ctx         = get_context(gf);
-        runner_ctx.conv3d_as_2d = true;
-        int feat_count          = 0;
-        ggml_tensor* out        = vae.decode_tiled_chunk(&runner_ctx,
-                                                         z,
-                                                         timestep,
-                                                         feat_map,
-                                                         chunk_idx,
-                                                         chunk_overlap,
-                                                         feat_count);
+        auto runner_ctx              = get_context(gf);
+        runner_ctx.conv3d_as_2d      = true;
+        runner_ctx.video_vae_kernels = true;
+        int feat_count               = 0;
+        ggml_tensor* out             = vae.decode_tiled_chunk(&runner_ctx,
+                                                              z,
+                                                              timestep,
+                                                              feat_map,
+                                                              chunk_idx,
+                                                              chunk_overlap,
+                                                              feat_count);
 
         for (int feat_idx = 0; feat_idx < feat_count && feat_idx < static_cast<int>(feat_map.size()); ++feat_idx) {
             ggml_tensor* feat_cache = feat_map[static_cast<size_t>(feat_idx)];
