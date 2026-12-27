@@ -148,11 +148,9 @@ GGUFStreamingWriter::~GGUFStreamingWriter() {
     close();
 }
 
-// ggml writes the names that its tensors carry, and a long one is shortened there (sd_set_tensor_name). Puts the whole
-// names into the tensor list, which is the last part of the metadata: name, dimensions, type, offset. The writer adds no
-// key-value pairs, so the list starts right behind the header.
+// Puts the whole tensor names back into ggml's metadata; requires no key-value pairs.
 static bool restore_full_names(std::vector<uint8_t>& meta, size_t n_tensors, size_t alignment) {
-    size_t pos = 4 + 4 + 8;  // magic, version, tensor count
+    size_t pos = 4 + 4 + 8;
     uint64_t n_kv = 0;
     if (meta.size() < pos + 8) {
         return false;
@@ -185,7 +183,6 @@ static bool restore_full_names(std::vector<uint8_t>& meta, size_t n_tensors, siz
         const uint8_t* prefix = reinterpret_cast<const uint8_t*>(&length);
         out.insert(out.end(), prefix, prefix + sizeof(length));
         out.insert(out.end(), name.begin(), name.end());
-        // llama.cpp's ggml always lists four dimensions: leave out the trailing ones, as ggml does
         uint32_t used = n_dims;
         for (int64_t ne = 1; used > 1; used--) {
             memcpy(&ne, meta.data() + pos + sizeof(n_dims) + size_t(used - 1) * 8, sizeof(ne));
@@ -253,7 +250,6 @@ bool GGUFStreamingWriter::write_metadata(const std::string& file_path,
         return false;
     }
 
-    // Tensor data is written through std::fstream by the shared streaming pipeline.
     if (fwrite(meta.data(), 1, meta.size(), file) != meta.size()) {
         fclose(file);
         set_error(error, "failed to write GGUF metadata to '" + file_path + "'");

@@ -280,7 +280,6 @@ jobs:
           g++ -std=c++17 -Iggml/src/ggml-cuda -Iggml/include -Isrc scripts/unsloth/test-conv-scratch.cpp -o "${RUNNER_TEMP}/test-conv-scratch"
           "${RUNNER_TEMP}/test-conv-scratch"
           rm -f "${RUNNER_TEMP:?}/test-conv-scratch"
-          # Tensor names longer than llama.cpp's ggml keeps (SD_USE_SYSTEM_GGML).
           g++ -std=c++17 -DGGML_MAX_NAME=64 -Isrc -Iggml/include scripts/unsloth/test-tensor-name.cpp src/core/tensor_name.cpp -o "${RUNNER_TEMP}/test-tensor-name"
           "${RUNNER_TEMP}/test-tensor-name"
           rm -f "${RUNNER_TEMP:?}/test-tensor-name"

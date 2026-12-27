@@ -60,7 +60,6 @@ struct TensorStorage {
         return nelements() * ggml_type_size(type) / ggml_blck_size(type);
     }
 
-    // FP8 weights without a type of their own in this ggml are F16 in memory.
     bool fp8_becomes_f16() const {
 #ifdef SD_FP8_E4M3_AS_F16
         if (is_f8_e4m3) {

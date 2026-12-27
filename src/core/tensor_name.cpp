@@ -8,14 +8,14 @@
 
 static constexpr size_t SHORT_NAME_PREFIX = 24;
 static constexpr size_t SHORT_NAME_SIZE   = SHORT_NAME_PREFIX + 17;
-// The scheduler names its copies "CUDA0#name#0" within the same limit, so names under llama.cpp's limit leave room for that.
+// With GGML_MAX_NAME under 160, whole names are capped so scheduler copies ("CUDA0#name#0") still fit.
 static constexpr size_t MAX_WHOLE_NAME_SIZE = GGML_MAX_NAME >= 160 ? GGML_MAX_NAME - 1 : SHORT_NAME_SIZE;
 
 static std::mutex names_mutex;
 static std::unordered_map<std::string, std::string> full_names;
 
 std::string sd_name_hash(const std::string& name) {
-    uint64_t hash = 14695981039346656037ull;  // FNV-1a
+    uint64_t hash = 14695981039346656037ull;
     for (unsigned char c : name) {
         hash = (hash ^ c) * 1099511628211ull;
     }

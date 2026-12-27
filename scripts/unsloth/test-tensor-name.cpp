@@ -1,5 +1,3 @@
-// Long tensor names inside a ggml with llama.cpp's limit of 64: every one must come back whole, also from the name of a
-// scheduler copy. Build with -DGGML_MAX_NAME=64 and src/core/tensor_name.cpp. No ggml library, no model file.
 #include <cstdio>
 #include <set>
 #include <string>

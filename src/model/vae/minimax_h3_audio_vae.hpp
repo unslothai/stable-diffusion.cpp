@@ -182,7 +182,7 @@ namespace MiniMaxH3 {
 
             int64_t sequence = x->ne[1];
 #ifdef SD_GGML_NO_DIAG_MASK_INF
-            // -inf above the diagonal, 0 elsewhere. The scale gives ggml_fill a tensor of its own to write.
+            // Scaling by 1 gives ggml_fill a tensor of its own to write.
             auto mask = ggml_scale(ctx->ggml_ctx, ggml_ext_zeros(ctx, sequence, sequence, 1, 1), 1.f);
             mask      = ggml_tri(ctx->ggml_ctx, ggml_fill(ctx->ggml_ctx, mask, -INFINITY), GGML_TRI_TYPE_UPPER);
 #else

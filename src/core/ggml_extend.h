@@ -18,7 +18,6 @@ constexpr uint32_t GGML_PRECISION_F32_ROCM   = 1u << 1;
 #define EPS 1e-05f
 
 #ifdef SD_USE_SYSTEM_GGML
-// Longer names are shortened by sd_set_tensor_name.
 static_assert(GGML_MAX_NAME >= 64, "GGML_MAX_NAME must be at least 64");
 #else
 static_assert(GGML_MAX_NAME >= 160, "GGML_MAX_NAME must be at least 160");
