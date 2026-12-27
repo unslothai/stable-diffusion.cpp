@@ -71,7 +71,7 @@ jobs:
         run: |
           set -eux
           clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include scripts/unsloth/test-h3-dialogue.cpp \
-            -Lbuild/bin -lstable-diffusion -lggml -lggml-base -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-h3-dialogue"
+            -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-h3-dialogue"
           "$RUNNER_TEMP/test-h3-dialogue"
 
       - name: Metal and loader tests
