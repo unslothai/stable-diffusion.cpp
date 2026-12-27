@@ -75,8 +75,8 @@ namespace sd::guidance {
     }
 
     void keep_token_norm(sd::Tensor<float>& guided, const sd::Tensor<float>& pred_cond) {
-        const std::vector<int64_t> shape = guided.shape();  // width, height, channels, pictures
-        if (shape.size() < 3 || shape != pred_cond.shape()) {
+        const std::vector<int64_t> shape = guided.shape();  // width, height, channels, pictures; a video has 5: frames come third
+        if (shape.size() != 4 || shape != pred_cond.shape()) {
             return;
         }
         const int64_t width = shape[0], height = shape[1], plane = width * height, size = plane * shape[2];
@@ -99,8 +99,8 @@ namespace sd::guidance {
                         wanted += static_cast<double>(cond[i]) * cond[i];
                         length += static_cast<double>(out[i]) * out[i];
                     });
-                    if (length > 0.0) {
-                        const float scale = static_cast<float>(std::sqrt(wanted / length));
+                    const float scale = static_cast<float>(std::sqrt(wanted / length));
+                    if (length > 0.0 && std::isfinite(length) && std::isfinite(scale)) {
                         each([&](int64_t i) { out[i] *= scale; });
                     }
                 }
