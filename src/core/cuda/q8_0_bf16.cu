@@ -4,10 +4,8 @@
 #include "core/cuda/runtime.h"
 #include "core/ggml_extensions.h"
 
-// Large matrix products with Q8_0 weights: the weight and the input become BF16 and cuBLAS multiplies them. ggml's own
-// kernel turns the input into 8 bits instead, which is faster on most cards but further from the unquantized model.
-// Cards and rows as in ggml-patches/0063. GGML_CUDA_QUANT_CUBLAS_MIN_BATCH=<rows> sets the rows, 0 turns it off.
-// Not built for HIP or MUSA.
+// ggml's kernel turns the input into 8 bits: faster on most cards, but further from the unquantized model than BF16.
+// Cards and rows as in ggml-patches/0063; GGML_CUDA_QUANT_CUBLAS_MIN_BATCH=<rows> sets the rows, 0 turns it off.
 namespace SD_CUDA_NAMESPACE {
     namespace sd_q8_0_bf16 {
         struct Block {

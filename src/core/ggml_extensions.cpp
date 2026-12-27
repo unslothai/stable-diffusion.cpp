@@ -1,8 +1,8 @@
 #include "core/ggml_extensions.h"
 
-// Next to the slot of sd_tag_matmul_only_weight(): unused in a leaf, and part of the keys of saved plans.
+// In the weight, so models loaded side by side stay independent. Unused in a leaf; sd_tag_matmul_only_weight() has the last slot.
 static constexpr size_t Q8_0_BF16_SLOT = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2;
-static constexpr int32_t NO_Q8_0_BF16  = 0x53444e42;  // "SDNB"
+static constexpr int32_t NO_Q8_0_BF16  = 0x53444e42;
 
 void sd_ggml_set_q8_0_bf16(ggml_tensor* weight, bool enabled) {
     if (weight->type == GGML_TYPE_Q8_0 && weight->op == GGML_OP_NONE) {

@@ -1,5 +1,3 @@
-// Two models loaded side by side: whether one of them multiplies its Q8_0 weights in BF16 must not change the other one.
-// No model file, no GPU.
 #include <cstdio>
 #include <memory>
 #include "core/ggml_extensions.h"

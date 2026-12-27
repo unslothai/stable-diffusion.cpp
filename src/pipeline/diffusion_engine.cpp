@@ -1614,8 +1614,7 @@ bool StableDiffusionGGML::build_runners(const RunnerGroups& groups) {
     std::map<ggml_type, uint32_t> diffusion_model_wtype_stat = model_loader.get_diffusion_model_wtype_stat();
     std::map<ggml_type, uint32_t> vae_wtype_stat             = model_loader.get_vae_wtype_stat();
 
-    // ggml's faster 8-bit kernel stays where the pictures were as close to the original with it: files with a few Q8_0
-    // weights among smaller types, and FLUX.2 klein 4B (3072 wide, the 9B is 4096).
+    // ggml's faster 8-bit kernel where its pictures are as close to the original: few Q8_0 weights, and FLUX.2 klein 4B (3072 wide).
     uint32_t q8_0_weights = 0, other_quantized = 0;
     for (const auto& [type, count] : diffusion_model_wtype_stat) {
         (type == GGML_TYPE_Q8_0 ? q8_0_weights : other_quantized) += ggml_is_quantized(type) ? count : 0;

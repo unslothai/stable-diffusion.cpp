@@ -5,8 +5,6 @@
 
 void sd_ggml_register_extensions(ggml_backend_t backend);
 
-// Whether core/cuda/q8_0_bf16.cu may multiply this Q8_0 weight in BF16 (default: yes). Kept in the weight, so models
-// loaded side by side do not change each other.
 void sd_ggml_set_q8_0_bf16(ggml_tensor* weight, bool enabled);
 bool sd_ggml_q8_0_bf16(const ggml_tensor* weight);
 
