@@ -192,6 +192,27 @@ namespace sd {
         return output;
     }
 
+    Tensor<float> resize_reference(const Tensor<float>& image, int width, int height) {
+        if (image.shape()[0] == width && image.shape()[1] == height) {
+            return image;
+        }
+        if (image.shape()[2] != 4) {
+            return resize_lanczos_8bit(image, width, height);
+        }
+        auto scale_colors = [](Tensor<float> rgba, bool multiply) {
+            const int64_t pixels = rgba.shape()[0] * rgba.shape()[1];
+            for (int64_t i = 0; i < rgba.numel(); ++i) {
+                const int64_t channel = i / pixels % 4;
+                if (channel != 3) {
+                    const float alpha = rgba[i + (3 - channel) * pixels];
+                    rgba[i]           = multiply ? rgba[i] * alpha : (alpha > 0.f ? std::min(rgba[i] / alpha, 1.f) : 0.f);
+                }
+            }
+            return rgba;
+        };
+        return scale_colors(resize_lanczos_8bit(scale_colors(image, true), width, height), false);
+    }
+
     std::pair<int, int> fit_short_edge_size(int width, int height, int min_edge, int max_edge, int multiple) {
         const int short_edge = std::min(width, height);
         const double scale   = static_cast<double>(std::clamp(short_edge, min_edge, max_edge)) / short_edge;
@@ -558,14 +579,17 @@ namespace sd {
         auto cropped = ops::slice(ops::slice(image, 0, p.x, p.x + p.crop_width), 1, p.y, p.y + p.crop_height);
         int channels = static_cast<int>(image.shape()[2]);
         bool resize  = p.resize_width != p.crop_width || p.resize_height != p.crop_height;
-        if (resize && channels == 4 && filtered) {
+        // Without rules a photo is resized to the bit as Pillow does it.
+        const bool exact = filter == "auto" && mode == ops::InterpolateMode::Lanczos && value("antialias", "auto") == "auto";
+        if (resize && channels == 4 && filtered && !exact) {
             for (int64_t i = 0, pixels = cropped.shape()[0] * cropped.shape()[1]; i < pixels; ++i) {
                 for (int c = 0; c < 3; ++c)
                     cropped[i + c * pixels] *= cropped[i + 3 * pixels];
             }
         }
-        auto resized = ops::interpolate(cropped, {p.resize_width, p.resize_height, channels, 1}, mode, false, antialias);
-        if (resize && channels == 4 && filtered) {
+        auto resized = exact ? resize_reference(cropped, p.resize_width, p.resize_height)
+                             : ops::interpolate(cropped, {p.resize_width, p.resize_height, channels, 1}, mode, false, antialias);
+        if (resize && channels == 4 && filtered && !exact) {
             for (int64_t i = 0, pixels = resized.shape()[0] * resized.shape()[1]; i < pixels; ++i) {
                 float alpha = std::clamp(resized[i + 3 * pixels], 0.f, 1.f);
                 for (int c = 0; c < 3; ++c)
@@ -697,8 +721,10 @@ namespace sd {
             }
             return apply_transform(tensor, options, init_transform_, "mask[0]", ops::InterpolateMode::NearestExact);
         }
-        auto result = apply_geometry(tensor, target, index, width, height, width > 0 ? ImageResizeMode::CropResize : ImageResizeMode::None,
-                                     target == ImageTarget::Mask ? ops::InterpolateMode::NearestExact : ops::InterpolateMode::Nearest,
+        // Photos are filtered, so that no pixel of a larger one is dropped. Control pictures can be labels.
+        const bool photo    = target == ImageTarget::Init || target == ImageTarget::End;
+        auto default_filter = target == ImageTarget::Mask ? ops::InterpolateMode::NearestExact : (photo ? ops::InterpolateMode::Lanczos : ops::InterpolateMode::Nearest);
+        auto result         = apply_geometry(tensor, target, index, width, height, width > 0 ? ImageResizeMode::CropResize : ImageResizeMode::None, default_filter,
                                      target == ImageTarget::Init ? &init_transform_ : nullptr);
         if (target == ImageTarget::Init)
             has_init_transform_ = !result.empty();
@@ -761,14 +787,17 @@ namespace sd {
         return true;
     }
 
+    bool ImagePreprocessor::prepare_keyframes(sd_vid_gen_params_t& params, int width, int height) {
+        return valid_ && validate_inputs(params) &&
+               prepare_image(params.init_image, ImageTarget::Init, 0, width, height) &&
+               prepare_image(params.end_image, ImageTarget::End, 0, width, height);
+    }
+
     bool ImagePreprocessor::prepare_inputs(sd_vid_gen_params_t& params, int width, int height) {
         if (prepared_)
             return fail("inputs have already been prepared");
         prepared_ = true;
-        if (!valid_ || !validate_inputs(params))
-            return false;
-        if (!prepare_image(params.init_image, ImageTarget::Init, 0, width, height) ||
-            !prepare_image(params.end_image, ImageTarget::End, 0, width, height) ||
+        if (!prepare_keyframes(params, width, height) ||
             !prepare_array(params.ref_images, params.ref_images_count, ImageTarget::Ref, ref_images_) ||
             !prepare_array(params.control_frames, params.control_frames_size, ImageTarget::ControlFrame, control_frames_, width, height))
             return false;

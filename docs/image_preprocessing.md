@@ -39,7 +39,8 @@ These rules do not override internal VAE, CLIP/VLM, ControlNet, or pixel-patch p
 
 Canvas defaults use the aligned generation dimensions. Reference, IP-Adapter,
 and identity inputs use their original dimensions unless overridden. Default
-resampling is nearest for images and nearest-exact for masks.
+resampling is Lanczos for init and end images, nearest for control images and
+frames, and nearest-exact for masks.
 
 These defaults are shared by CLI, server, and C API. Moving geometry out of
 the loaders replaces the previous CLI/server BOX/sRGB resizing, so default

@@ -1722,9 +1722,16 @@ namespace sd::pipeline {
         int image_height             = static_cast<int>(video_latent.shape()[1]) * request.vae_scale_factor;
         sd::Tensor<float> video_mask = make_ltxav_video_denoise_mask(video_latent, 1.f);
 
-        if (sd_vid_gen_params->init_image.data != nullptr) {
+        // From the pictures of the request: those of the first pass have half this size.
+        sd::ImagePreprocessor preprocessing(sd_vid_gen_params->image_preprocess.rules);
+        sd_vid_gen_params_t pictures = *sd_vid_gen_params;
+        if (!preprocessing.prepare_keyframes(pictures, image_width, image_height)) {
+            return false;
+        }
+
+        if (pictures.init_image.data != nullptr) {
             sd::Tensor<float> start_image = ensure_image_tensor_channels(
-                sd_image_to_tensor(sd_vid_gen_params->init_image, image_width, image_height),
+                sd::resize_reference(sd_image_to_tensor(pictures.init_image), image_width, image_height),
                 sd->get_image_channels());
             if (!apply_ltxav_condition_image_by_latent_index(sd,
                                                              start_image,
@@ -1737,9 +1744,9 @@ namespace sd::pipeline {
             }
         }
 
-        if (sd_vid_gen_params->end_image.data != nullptr) {
+        if (pictures.end_image.data != nullptr) {
             sd::Tensor<float> end_image = ensure_image_tensor_channels(
-                sd_image_to_tensor(sd_vid_gen_params->end_image, image_width, image_height),
+                sd::resize_reference(sd_image_to_tensor(pictures.end_image), image_width, image_height),
                 sd->get_image_channels());
             sd::Tensor<float> end_image_latent = encode_ltxav_condition_image(sd, end_image, "end");
             if (end_image_latent.empty()) {
@@ -1890,7 +1897,8 @@ namespace sd::pipeline {
             processed_params.init_image = sd_vid_gen_params->init_image;
             processed_params.end_image  = sd_vid_gen_params->end_image;
         }
-        sd_vid_gen_params = &processed_params;
+        const sd_vid_gen_params_t* source_params = sd_vid_gen_params;
+        sd_vid_gen_params                        = &processed_params;
         if (fps_out != nullptr) {
             *fps_out = request.fps;
         }
@@ -2179,7 +2187,7 @@ namespace sd::pipeline {
             }
             if (sd_version_is_ltxav(sd->version) &&
                 !apply_ltxv_refine_image_conditioning(sd,
-                                                      sd_vid_gen_params,
+                                                      source_params,
                                                       hires_request,
                                                       latents,
                                                       &x_t,

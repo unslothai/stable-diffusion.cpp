@@ -23,6 +23,9 @@ namespace sd {
     // truncated, resized in Pillow's fixed point (horizontal pass, then vertical, each rounded to 8 bits) and read
     // back as value / 255.
     Tensor<float> resize_lanczos_8bit(const Tensor<float>& image, int width, int height, CropWindow crop = {});
+    // A reference picture at the size its VAE sees: Pillow's LANCZOS, as the reference pipelines resize. Transparent
+    // pictures are resized with their colors multiplied by alpha, so hidden colors do not leak into the edges.
+    Tensor<float> resize_reference(const Tensor<float>& image, int width, int height);
     // Aspect-preserving size that puts the short edge inside [min_edge, max_edge], each side rounded (halves to even)
     // to a multiple of `multiple`, at least one multiple.
     std::pair<int, int> fit_short_edge_size(int width, int height, int min_edge, int max_edge, int multiple);
@@ -102,6 +105,8 @@ namespace sd {
         ImagePreprocessor& operator=(const ImagePreprocessor&) = delete;
         bool prepare_inputs(sd_img_gen_params_t& params, int width, int height);
         bool prepare_inputs(sd_vid_gen_params_t& params, int width, int height);
+        // Only the start and the end picture, for a second pass at another size. The pictures live as long as this object.
+        bool prepare_keyframes(sd_vid_gen_params_t& params, int width, int height);
         bool is_valid() const { return valid_; }
         bool validate_inputs(const sd_img_gen_params_t& params) const;
         bool validate_inputs(const sd_vid_gen_params_t& params) const;

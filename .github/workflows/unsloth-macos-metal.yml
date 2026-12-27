@@ -60,6 +60,13 @@ jobs:
           bash scripts/unsloth/assert_macho_minos.sh build/bin arm64 "$(echo "$DEFINES" | sed -E 's/.*DEPLOYMENT_TARGET=([0-9.]+).*/\1/')"
           build/bin/sd-cli --version
 
+      - name: Pictures to edit and start pictures of clips
+        run: |
+          set -eux
+          clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include scripts/unsloth/test-reference-resize.cpp \
+            -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-reference-resize"
+          "$RUNNER_TEMP/test-reference-resize"
+
       - name: Metal and loader tests
         run: |
           set -eux
