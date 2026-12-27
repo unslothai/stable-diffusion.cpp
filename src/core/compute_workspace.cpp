@@ -226,7 +226,9 @@ namespace sd {
         }
         for (const auto& entry : copies) {
             const auto* source = entry.first;
-            if (source->view_src && source->buffer) {
+            // Also for weights that are not loaded yet. Without its buffer a reshaped weight pins nothing to the GPU, and a
+            // graph that only reads reshaped weights would be measured on the CPU.
+            if (source->view_src) {
                 const auto* owner = source->view_src;
                 while (owner->view_src) {
                     owner = owner->view_src;
