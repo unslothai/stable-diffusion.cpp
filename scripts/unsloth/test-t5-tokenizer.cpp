@@ -1,6 +1,5 @@
-// Line breaks and tabs in a prompt are spaces for T5 and UMT5, as in the tokenizers of FLUX.1 and Wan. Before, each was an
-// unknown token. The numbers come from FLUX.1-schnell/tokenizer_2 and Wan2.2-TI2V-5B/tokenizer in Python (Wan's pipeline
-// folds white space before its tokenizer). Exit code 0: passed.
+// White space in a prompt is one space for T5 and UMT5. The numbers come from FLUX.1-schnell/tokenizer_2 and
+// Wan2.2-TI2V-5B/tokenizer in Python (Wan's pipeline folds white space before its tokenizer). Exit code 0: passed.
 #include "tokenizers/t5_unigram_tokenizer.h"
 
 #include <cstdio>
@@ -34,6 +33,12 @@ int main() {
         {"a photo of a cat, 4k",
          {3, 9, 1202, 13, 3, 9, 1712, 6, 314, 157, 1},
          {289, 7821, 329, 289, 6283, 275, 273, 285, 380, 1}},
+        {"a fox\xC2\xA0\xE2\x80\xAF\xE3\x80\x80in snow",
+         {3, 9, 3, 20400, 16, 2983, 1},
+         {289, 273, 56209, 301, 45540, 1}},
+        {"one" + std::string(1000000, '\n') + "two",  // no recursion per character
+         {80, 192, 1},
+         {1249, 2816, 1}},
     };
     int failed = 0;
     for (bool is_umt5 : {false, true}) {

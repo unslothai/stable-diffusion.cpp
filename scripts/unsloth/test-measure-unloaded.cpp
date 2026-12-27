@@ -1,6 +1,5 @@
-// The engine measures a graph before its weights are loaded. A graph that reads every weight through a reshape and starts
-// with work on its inputs, like a video encoder with 3D convolutions as 2D ones, must be measured on the GPU that runs it.
-// Before, it was measured on the CPU and ggml ended the process. Random weights, compared with ggml's 3D kernel.
+// A graph that reads every weight through a reshape must be measured on the GPU that runs it, also before its weights are
+// loaded: on the CPU ggml ends the process. Random weights, compared with ggml's 3D kernel.
 // Argument: folder for a small file. Exit code 0: passed, or no Metal device.
 #include "core/ggml_runner.h"
 #include "model/common/ggml_block.hpp"
@@ -31,16 +30,16 @@ struct Runner : GGMLRunner {
         net.init(params_ctx, {}, "net");
     }
     std::string get_desc() override { return "test"; }
-    std::optional<sd::Tensor<float>> run(const sd::Tensor<float>& x, const sd::Tensor<float>& mean) {
-        return compute([&] {
-            auto graph              = new_graph_custom(1024);
-            auto ctx                = get_context(graph);
-            ctx.conv3d_as_2d        = true;
-            auto pixels             = make_input(x);
-            auto centre             = make_input(mean);
+    sd::Tensor<float> run(const sd::Tensor<float>& x, const sd::Tensor<float>& mean) {
+        return take_or_empty(compute([&] {
+            auto graph       = new_graph_custom(1024);
+            auto ctx         = get_context(graph);
+            ctx.conv3d_as_2d = true;
+            auto pixels      = make_input(x);
+            auto centre      = make_input(mean);
             ggml_build_forward_expand(graph, net.forward(&ctx, ggml_sub(ctx.ggml_ctx, pixels, centre)));
             return graph;
-        }, 4, true);
+        }, 4, true));
     }
 };
 
@@ -94,7 +93,7 @@ int main(int argc, char** argv) {
 #else
         old ? setenv("SD_CONV3D_AS_2D", "0", 1) : unsetenv("SD_CONV3D_AS_2D");
 #endif
-        // New files and a new runner: the weights are not loaded when the graph is measured.
+        // New files each time, so that nothing is loaded yet.
         auto files = std::make_shared<ModelManager>();
         Runner runner(backend, files);
         std::map<std::string, ggml_tensor*> params;
@@ -104,8 +103,8 @@ int main(int argc, char** argv) {
             return 2;
         }
         auto out = runner.run(x, mean);
-        if (out) {
-            got[old].assign(out->data(), out->data() + out->numel());
+        if (!out.empty()) {
+            got[old].assign(out.data(), out.data() + out.numel());
         }
         std::printf("ran %s: %zu values\n", old ? "3D" : "2D", got[old].size());
         std::fflush(stdout);

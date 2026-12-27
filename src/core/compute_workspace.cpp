@@ -226,8 +226,8 @@ namespace sd {
         }
         for (const auto& entry : copies) {
             const auto* source = entry.first;
-            // Also for weights that are not loaded yet. Without its buffer a reshaped weight pins nothing to the GPU, and a
-            // graph that only reads reshaped weights would be measured on the CPU.
+            // Also before the weights are loaded: ggml_backend_sched_reserve_size drops the pins of assign_nodes, so a graph
+            // that only reads reshaped weights would be measured on the CPU.
             if (source->view_src) {
                 const auto* owner = source->view_src;
                 while (owner->view_src) {

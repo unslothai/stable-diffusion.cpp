@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
-#include <regex>
+#include <iterator>
 #include <sstream>
 
 #include "core/util.h"
@@ -283,7 +283,22 @@ std::string T5UniGramTokenizer::decode_token(int token_id) const {
 std::string T5UniGramTokenizer::normalize(const std::string& input) const {
     // Ref: https://github.com/huggingface/tokenizers/blob/1ff56c0c70b045f0cd82da1af9ac08cd4c7a6f9f/bindings/python/py_src/tokenizers/implementations/sentencepiece_unigram.py#L29
     // TODO: nmt-nfkc
-    std::string normalized = std::regex_replace(input, std::regex("[ \\t\\r\\n]+"), " ");
+    // Runs of white space are one space, no-break and ideographic ones too. Not a std::regex: libstdc++ recurses per
+    // matched character, so a long run overflows the stack.
+    static const std::string spaces[] = {" ", "\t", "\r", "\n", "\xC2\xA0", "\xE2\x80\xAF", "\xE3\x80\x80"};
+    std::string normalized;
+    normalized.reserve(input.size());
+    for (size_t i = 0; i < input.size();) {
+        const auto space = std::find_if(std::begin(spaces), std::end(spaces), [&](const std::string& s) { return input.compare(i, s.size(), s) == 0; });
+        if (space == std::end(spaces)) {
+            normalized += input[i++];
+            continue;
+        }
+        if (normalized.empty() || normalized.back() != ' ') {
+            normalized += ' ';
+        }
+        i += space->size();
+    }
     return normalized;
 }
 
