@@ -504,7 +504,11 @@ std::vector<std::string> split_string(const std::string& str, char delimiter) {
 ggml_type sd_type_to_ggml_type(sd_type_t sdtype) {
     if (sdtype == SD_TYPE_F8_E4M3 || sdtype == SD_TYPE_F8_E5M2) {
 #ifndef SD_USE_UPSTREAM_GGML
+#ifdef SD_FP8_E5M2_AS_F16
+        return sdtype == SD_TYPE_F8_E4M3 ? GGML_TYPE_F8_E4M3 : GGML_TYPE_COUNT;
+#else
         return sdtype == SD_TYPE_F8_E4M3 ? GGML_TYPE_F8_E4M3 : GGML_TYPE_F8_E5M2;
+#endif
 #else
         return GGML_TYPE_COUNT;
 #endif
@@ -522,13 +526,18 @@ bool validate_tensor_types(sd_type_t type, const char* tensor_type_rules) {
         LOG_ERROR("weight type %s is not supported by this ggml build", sd_type_name(type));
         return false;
     }
-#ifdef SD_USE_UPSTREAM_GGML
+#ifdef SD_FP8_E5M2_AS_F16
+#ifdef SD_FP8_E4M3_AS_F16
+    const bool has_e4m3 = false;
+#else
+    const bool has_e4m3 = true;
+#endif
     for (const auto& rule : split_string(SAFE_STR(tensor_type_rules), ',')) {
         const auto pos = rule.find('=');
         if (pos != std::string::npos) {
             const auto name = rule.substr(pos + 1);
-            if (name == "f8_e4m3" || name == "f8_e5m2") {
-                LOG_ERROR("FP8 is not supported by this ggml build (tensor type rule '%s')", rule.c_str());
+            if ((name == "f8_e4m3" && !has_e4m3) || name == "f8_e5m2") {
+                LOG_ERROR("%s is not supported by this ggml build (tensor type rule '%s')", name.c_str(), rule.c_str());
                 return false;
             }
         }

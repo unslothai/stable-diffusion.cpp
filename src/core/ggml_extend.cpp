@@ -132,7 +132,7 @@ ggml_tensor* ggml_ext_silu_act(GGMLRunnerContext* runner_ctx, ggml_tensor* x, bo
 }
 
 ggml_tensor* ggml_ext_situ(GGMLRunnerContext* runner_ctx, ggml_tensor* hidden, ggml_tensor* gate) {
-#ifndef SD_USE_UPSTREAM_GGML
+#if !defined(SD_USE_UPSTREAM_GGML) && !defined(SD_GGML_NO_SITU)
     if (runner_ctx->backend != nullptr) {
         auto out = gate ? ggml_glu_split(runner_ctx->ggml_ctx, gate, hidden, GGML_GLU_OP_SITU)
                         : ggml_glu(runner_ctx->ggml_ctx, hidden, GGML_GLU_OP_SITU, true);
@@ -1755,7 +1755,7 @@ ggml_tensor* ggml_ext_prepare_linear_weight(GGMLRunnerContext* runner_ctx,
                                             ggml_tensor* x,
                                             bool force_prec_f32) {
 #ifndef SD_USE_UPSTREAM_GGML
-    if (w->type == GGML_TYPE_F8_E4M3 || w->type == GGML_TYPE_F8_E5M2) {
+    if (sd_ggml_type_is_fp8(w->type)) {
         bool supports_fp8_matmul = false;
         if (runner_ctx->backend != nullptr) {
             ggml_tensor* fp8_matmul = ggml_mul_mat(runner_ctx->ggml_ctx, w, x);

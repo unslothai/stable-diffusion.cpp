@@ -12,6 +12,7 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/host_memory.h"
+#include "core/tensor_name.h"
 #include "core/util.h"
 #include "model/adapter/lora.hpp"
 
@@ -254,7 +255,7 @@ bool ModelManager::register_param_tensors(ModelComponent component,
             LOG_ERROR("model manager tensor name '%s' is already registered", name.c_str());
             return false;
         }
-        ggml_set_name(tensor, name.c_str());
+        sd_set_tensor_name(tensor, name);
 
         auto state             = std::make_unique<TensorState>();
         state->name            = name;

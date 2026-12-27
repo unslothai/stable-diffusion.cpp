@@ -2,6 +2,7 @@
 
 /* Adapted from llama.cpp (credits: Kawrakow). */
 
+#include "core/tensor_name.h"
 #include "core/util.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -34,7 +35,7 @@ static std::string filter_tensor_name(const char* name) {
     } else {
         wname = name;
     }
-    return wname;
+    return sd_full_tensor_name(wname);
 }
 
 bool IMatrixCollector::collect_imatrix(struct ggml_tensor* t, bool ask, void* user_data) {

@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/tensor_name.h"
 #include "core/util.h"
 #include "model_io/gguf_io.h"
 #include "model_io/safetensors_io.h"
@@ -37,7 +38,7 @@
 
 /*================================================= Preprocess ==================================================*/
 
-#ifdef SD_USE_UPSTREAM_GGML
+#ifdef SD_FP8_E5M2_AS_F16
 uint16_t f8_e4m3_to_f16(uint8_t f8) {
     const uint32_t exponent_bias = 7;
     if (f8 == 0xff) {
@@ -1367,9 +1368,11 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         f64_to_f32_vec((double*)read_buf, (float*)target_buf, tensor_storage.nelements());
                     } else if (tensor_storage.is_i64) {
                         i64_to_i32_vec((int64_t*)read_buf, (int32_t*)target_buf, tensor_storage.nelements());
-#ifdef SD_USE_UPSTREAM_GGML
+#ifdef SD_FP8_E4M3_AS_F16
                     } else if (tensor_storage.is_f8_e4m3) {
                         f8_e4m3_to_f16_vec((uint8_t*)read_buf, (uint16_t*)target_buf, tensor_storage.nelements());
+#endif
+#ifdef SD_FP8_E5M2_AS_F16
                     } else if (tensor_storage.is_f8_e5m2) {
                         f8_e5m2_to_f16_vec((uint8_t*)read_buf, (uint16_t*)target_buf, tensor_storage.nelements());
 #endif
@@ -1551,7 +1554,7 @@ bool ModelLoader::load_float_tensor(const std::string& name,
     }
 
     ggml_tensor* tensor = ggml_new_tensor(ctx, GGML_TYPE_F32, tensor_storage.n_dims, tensor_storage.ne);
-    ggml_set_name(tensor, name.c_str());
+    sd_set_tensor_name(tensor, name);
     tensor->data = loaded_data.data();
 
     bool loaded           = false;
