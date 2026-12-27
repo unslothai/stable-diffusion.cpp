@@ -708,7 +708,7 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
         x2      = ggml_ext_conv_2d(runner_ctx, x2, w2, b, s0, s1, p0, p1, d0, d1, runner_ctx->conv2d_direct_enabled, false, false, scale);
         return ggml_reshape_4d(ctx, x2, x2->ne[0], x2->ne[1], 1, w->ne[3] / IC);
     }
-    if (scale == 1.f && x->ne[3] == IC && s0 == 1 && s1 == 1 && s2 == 1 && p0 <= 1 && p1 <= 1 && p2 == 0 && d0 == 1 && d1 == 1 && d2 == 1) {
+    if (!force_prec_f32 && scale == 1.f && x->ne[3] == IC && s0 == 1 && s1 == 1 && s2 == 1 && p0 <= 1 && p1 <= 1 && p2 == 0 && d0 == 1 && d1 == 1 && d2 == 1) {
         if (auto out = ggml_ext_vae_conv_3d(runner_ctx, x, w, b, nullptr, nullptr, p0, p1)) {
             return out;
         }
@@ -718,7 +718,7 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
     }
     if (auto folded = conv_3d_as_2d(runner_ctx, x, w, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2)) {
         x = folded;
-    } else if ((direct || (w->ne[0] == 1 && w->ne[1] == 1 && ggml_ext_video_vae_kernels(runner_ctx))) &&  // for 1x1 im2col is only a copy
+    } else if ((direct || (!force_prec_f32 && w->ne[0] == 1 && w->ne[1] == 1 && ggml_ext_video_vae_kernels(runner_ctx))) &&  // for 1x1 im2col is only a copy
                (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32)) {
         int64_t OC = w->ne[3] / IC;
         int64_t N  = x->ne[3] / IC;

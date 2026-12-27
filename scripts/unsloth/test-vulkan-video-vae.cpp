@@ -22,6 +22,7 @@ struct Case {
     int64_t w, h, d, ic, oc;
     int kd, pad;
     bool takes;
+    bool fp32 = false;  // the caller asks for 32 bit sums, which the kernel does not have
 };
 
 static const Case cases[] = {
@@ -34,6 +35,7 @@ static const Case cases[] = {
     {"frames-alone", 48, 32, 4, 128, 256, 1, 1, true},
     {"small", 16, 16, 4, 64, 64, 3, 1, false},
     {"odd-inputs", 64, 48, 4, 48, 64, 3, 1, false},
+    {"fp32-sums", 64, 48, 4, 64, 128, 3, 1, false, true},
 };
 static const Case layers[] = {
     {"wan-512-256", 640, 352, 4, 512, 256, 3, 1, true},
@@ -90,12 +92,12 @@ static Result run(ggml_backend_t backend, const Case& c, bool winograd, int repe
     runner.ggml_ctx          = ctx;
     runner.video_vae_kernels = winograd;
     ggml_tensor* out         = nullptr;
-    if (c.d > 2) {
+    if (c.d > 2 && !c.fp32) {
         auto part = [&](int64_t from, int64_t frames) { return ggml_ext_slice(&runner, x, 2, from, from + frames); };
         out       = ggml_ext_vae_conv_3d(&runner, part(1, c.d - 2), w, nullptr, part(0, 1), part(c.d - 1, 1), c.pad, c.pad);
     }
     if (out == nullptr) {
-        out = ggml_ext_conv_3d(&runner, x, w, nullptr, c.ic, 1, 1, 1, c.pad, c.pad, 0, 1, 1, 1);
+        out = ggml_ext_conv_3d(&runner, x, w, nullptr, c.ic, 1, 1, 1, c.pad, c.pad, 0, 1, 1, 1, c.fp32);
     }
     r.took     = out->op == GGML_OP_CUSTOM;
     auto graph = ggml_new_graph_custom(ctx, 4096, false);

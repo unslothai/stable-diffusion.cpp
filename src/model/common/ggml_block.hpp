@@ -784,7 +784,7 @@ public:
 
     ggml_tensor* forward_between(GGMLRunnerContext* ctx, ggml_tensor* before, ggml_tensor* x, ggml_tensor* after) {
         const std::tuple<int, int, int> ones = {1, 1, 1};
-        if (ctx->weight_adapter || stride != ones || dilation != ones || std::get<0>(padding) != 0 || x->ne[3] != in_channels) {
+        if (ctx->weight_adapter || force_prec_f32 || stride != ones || dilation != ones || std::get<0>(padding) != 0 || x->ne[3] != in_channels) {
             return nullptr;
         }
         return ggml_ext_vae_conv_3d(ctx, x, params["weight"], bias ? params["bias"] : nullptr, before, after, std::get<2>(padding), std::get<1>(padding));
