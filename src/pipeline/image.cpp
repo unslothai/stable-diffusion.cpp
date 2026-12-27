@@ -427,11 +427,7 @@ namespace sd::pipeline {
 
                 auto resized_ref_img = ref_image_params.vae_center_crop
                                            ? sd::resize_and_center_crop(ref_images[i], static_cast<int>(vae_width), static_cast<int>(vae_height))
-                                           : sd::ops::interpolate(ref_images[i],
-                                                                  {static_cast<int>(vae_width),
-                                                                   static_cast<int>(vae_height),
-                                                                   ref_images[i].shape()[2],
-                                                                   ref_images[i].shape()[3]});
+                                           : sd::resize_reference(ref_images[i], static_cast<int>(vae_width), static_cast<int>(vae_height));
 
                 LOG_VERBOSE("resize vae ref image %d from %" PRId64 "x%" PRId64 " to %" PRId64 "x%" PRId64,
                             static_cast<int>(i),
