@@ -15,6 +15,7 @@
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_runner.h"
+#include "core/tensor_name.h"
 #include "model.h"
 
 class GGMLBlock {
@@ -98,7 +99,7 @@ public:
         for (auto& pair : params) {
             ggml_tensor* param           = pair.second;
             tensors[prefix + pair.first] = pair.second;
-            ggml_set_name(param, (prefix + pair.first).c_str());
+            sd_set_tensor_name(param, prefix + pair.first);
         }
     }
 

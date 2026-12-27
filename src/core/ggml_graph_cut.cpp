@@ -12,6 +12,7 @@
 #include <unordered_map>
 
 #include "core/ggml_extend_backend.h"
+#include "core/tensor_name.h"
 #include "core/util.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -439,6 +440,10 @@ namespace sd::ggml_graph_cut {
             return;
         }
         auto name = make_graph_cut_name(group, output);
+        if (name.size() >= GGML_MAX_NAME) {
+            // A name cut short would lose the suffix that marks it.
+            name = make_graph_cut_name(sd_name_hash(group), sd_name_hash(output));
+        }
         ggml_set_name(tensor, name.c_str());
     }
 

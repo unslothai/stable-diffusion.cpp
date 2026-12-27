@@ -11,6 +11,9 @@
 // Gives the tensor a name that fits. One that is too long becomes its beginning plus a hash of the whole name.
 void sd_set_tensor_name(ggml_tensor* tensor, const std::string& name);
 
+// "~" and 16 hex digits.
+std::string sd_name_hash(const std::string& name);
+
 // The whole name for a name given by sd_set_tensor_name; every other name comes back unchanged.
 std::string sd_full_tensor_name(const std::string& name);
 
