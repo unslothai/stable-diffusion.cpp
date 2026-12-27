@@ -39,7 +39,7 @@ namespace SD_CUDA_NAMESPACE {
 
         static bool preferred(ggml_backend_dev_t, const ggml_tensor* node, void* arch) {
             const int64_t rows = min_rows(static_cast<const int*>(arch));
-            return rows > 0 && sd_ggml_q8_0_bf16() && ggml_nrows(node->src[1]) >= rows;
+            return rows > 0 && sd_ggml_q8_0_bf16(node->src[0]) && ggml_nrows(node->src[1]) >= rows;
         }
 
         static size_t weight_bytes(const ggml_tensor* node) {

@@ -1614,22 +1614,21 @@ bool StableDiffusionGGML::build_runners(const RunnerGroups& groups) {
     std::map<ggml_type, uint32_t> diffusion_model_wtype_stat = model_loader.get_diffusion_model_wtype_stat();
     std::map<ggml_type, uint32_t> vae_wtype_stat             = model_loader.get_vae_wtype_stat();
 
-    // ggml's faster 8-bit kernel stays where 252 pictures were as close to the original with it: files with a few Q8_0
-    // weights among smaller types (Z-Image Q4_K_M: 1.014x of the distance, 1.21x less time) and FLUX.2 klein 4B (0.984x,
-    // 1.13x).
+    // ggml's faster 8-bit kernel stays where the pictures were as close to the original with it: files with a few Q8_0
+    // weights among smaller types, and FLUX.2 klein 4B (3072 wide, the 9B is 4096).
     uint32_t q8_0_weights = 0, other_quantized = 0;
     for (const auto& [type, count] : diffusion_model_wtype_stat) {
         (type == GGML_TYPE_Q8_0 ? q8_0_weights : other_quantized) += ggml_is_quantized(type) ? count : 0;
     }
     bool q8_0_bf16 = q8_0_weights >= other_quantized;
     if (version == VERSION_FLUX2_KLEIN) {
-        for (const auto& [name, tensor] : model_loader.get_tensor_storage_map()) {
-            if (ends_with(name, "txt_in.weight") && tensor.ne[1] == 3072) {
-                q8_0_bf16 = false;
-            }
+        const auto& tensors = model_loader.get_tensor_storage_map();
+        const auto txt_in   = tensors.find("model.diffusion_model.txt_in.weight");
+        if (txt_in != tensors.end() && txt_in->second.ne[1] == 3072) {
+            q8_0_bf16 = false;
         }
     }
-    sd_ggml_set_q8_0_bf16(q8_0_bf16);
+    model_manager->set_q8_0_bf16(q8_0_bf16);
 
     auto wtype_stat_to_str = [](const std::map<ggml_type, uint32_t>& m, int key_width = 8, int value_width = 5) -> std::string {
         std::ostringstream oss;

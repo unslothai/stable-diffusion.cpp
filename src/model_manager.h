@@ -136,6 +136,7 @@ private:
     bool enable_mmap_                = false;
     bool writable_mmap_              = false;
     bool cpu_repack_allowed_         = true;
+    bool q8_0_bf16_                  = true;
     bool segmented_compute_disabled_ = false;
     bool prefetch_disabled_          = false;
 
@@ -244,6 +245,8 @@ public:
     void set_writable_mmap(bool writable_mmap) { writable_mmap_ = writable_mmap; }
     // Per context: an 'immediately' LoRA merge rewrites weights in place, which a repacked CPU weight cannot take.
     void set_cpu_repack_allowed(bool allowed);
+    // sd_ggml_set_q8_0_bf16() for every weight of this model, also those registered later.
+    void set_q8_0_bf16(bool enabled);
     void set_common_ignore_tensors(std::set<std::string> ignore_tensors);
     bool prepare_lora_sources(std::vector<LoraSpec>& loras);
     bool set_loras(std::vector<LoraSpec> loras, SDVersion version);

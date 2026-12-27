@@ -1,15 +1,20 @@
 #include "core/ggml_extensions.h"
 
-#include <atomic>
+// Next to the slot of sd_tag_matmul_only_weight(): unused in a leaf, and part of the keys of saved plans.
+static constexpr size_t Q8_0_BF16_SLOT = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2;
+static constexpr int32_t NO_Q8_0_BF16  = 0x53444e42;  // "SDNB"
 
-static std::atomic<bool> q8_0_bf16{true};
-
-void sd_ggml_set_q8_0_bf16(bool enabled) {
-    q8_0_bf16 = enabled;
+void sd_ggml_set_q8_0_bf16(ggml_tensor* weight, bool enabled) {
+    if (weight->type == GGML_TYPE_Q8_0 && weight->op == GGML_OP_NONE) {
+        weight->op_params[Q8_0_BF16_SLOT] = enabled ? 0 : NO_Q8_0_BF16;
+    }
 }
 
-bool sd_ggml_q8_0_bf16() {
-    return q8_0_bf16;
+bool sd_ggml_q8_0_bf16(const ggml_tensor* weight) {
+    while (weight->view_src) {
+        weight = weight->view_src;
+    }
+    return weight->op != GGML_OP_NONE || weight->op_params[Q8_0_BF16_SLOT] != NO_Q8_0_BF16;
 }
 
 #ifndef SD_USE_UPSTREAM_GGML
