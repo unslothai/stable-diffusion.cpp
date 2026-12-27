@@ -472,10 +472,11 @@ namespace LTXVUpsampler {
             if (!model) {
                 return nullptr;
             }
-            ggml_cgraph* gf  = new_graph_custom(LTX_UPSAMPLER_GRAPH_SIZE);
-            ggml_tensor* x   = make_input(x_tensor);
-            auto runner_ctx  = get_context();
-            ggml_tensor* out = model->forward(&runner_ctx, x);
+            ggml_cgraph* gf         = new_graph_custom(LTX_UPSAMPLER_GRAPH_SIZE);
+            ggml_tensor* x          = make_input(x_tensor);
+            auto runner_ctx         = get_context();
+            runner_ctx.conv3d_as_2d = true;
+            ggml_tensor* out        = model->forward(&runner_ctx, x);
             ggml_build_forward_expand(gf, out);
             return gf;
         }
