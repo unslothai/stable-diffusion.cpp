@@ -127,7 +127,18 @@ namespace ZImage {
         }
     };
 
+    // Vulkan reads the input of a layer with quantized weights as FP16, which ends at 65504. For weights with an offset
+    // (Q4_K) the sum of 32 neighbouring values has to stay below that too: quantize_q8_1.comp stores it as FP16.
+    __STATIC_INLINE__ void shrink_input(GGMLRunnerContext* ctx, const std::shared_ptr<Linear>& linear, float scale) {
+        if (sd_backend_is(ctx->backend, "Vulkan") && linear->has_quantized_weight()) {
+            linear->set_scale(scale);
+            linear->set_precision_flags(GGML_PRECISION_F32_VULKAN);
+        }
+    }
+
     struct JointAttention : public GGMLBlock {
+        bool large_values = false;
+
     protected:
         int64_t head_dim;
         int64_t num_heads;
@@ -201,6 +212,10 @@ namespace ZImage {
 
             out_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
             qkv_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
+            if (large_values) {
+                shrink_input(ctx, qkv_proj, 1.f / 16.f);
+                shrink_input(ctx, out_proj, 1.f / 16.f);
+            }
 
             auto qkv = qkv_proj->forward(ctx, x);                                                                            // [N, n_token, (num_heads + num_kv_heads*2)*head_dim]
             qkv      = ggml_reshape_4d(ctx->ggml_ctx, qkv, head_dim, num_heads + num_kv_heads * 2, qkv->ne[1], qkv->ne[2]);  // [N, n_token, num_heads + num_kv_heads*2, head_dim]
@@ -253,6 +268,8 @@ namespace ZImage {
 
     class FeedForward : public GGMLBlock {
     public:
+        bool large_values = false;
+
         FeedForward(int64_t dim,
                     int64_t hidden_dim,
                     int64_t multiple_of,
@@ -278,6 +295,9 @@ namespace ZImage {
             auto w3 = std::dynamic_pointer_cast<Linear>(blocks["w3"]);
 
             w2->set_precision_flags(GGML_PRECISION_F32_VULKAN | GGML_PRECISION_F32_ROCM);
+            if (large_values) {
+                shrink_input(ctx, w2, 1.f / 512.f);
+            }
 
             auto x1 = w1->forward(ctx, x);
             auto x3 = w3->forward(ctx, x);
@@ -328,6 +348,11 @@ namespace ZImage {
             if (modulation) {
                 blocks["adaLN_modulation.0"] = std::make_shared<Linear>(MIN(hidden_size, ADALN_EMBED_DIM), 4 * hidden_size);
             }
+        }
+
+        void expect_large_values(bool in_attention, bool in_feed_forward) {
+            std::dynamic_pointer_cast<JointAttention>(blocks["attention"])->large_values   = in_attention;
+            std::dynamic_pointer_cast<FeedForward>(blocks["feed_forward"])->large_values = in_feed_forward;
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
@@ -581,6 +606,8 @@ namespace ZImage {
                                                                      config.qk_norm,
                                                                      true);
 
+                block->expect_large_values(i == 0, true);
+
                 blocks["noise_refiner." + std::to_string(i)] = block;
             }
 
@@ -610,6 +637,10 @@ namespace ZImage {
                                                                      config.norm_eps,
                                                                      config.qk_norm,
                                                                      true);
+
+                // Where the undistilled model exceeds a quarter of the FP16 range: up to 3.6e5 before the attention, 7e6 in
+                // the feed forward layer (20 steps, Q4_K_M and Q4_0). The other blocks stay as they are.
+                block->expect_large_values(i >= 25 && i <= 28, i == 0 || i == 13 || i == 14 || i == 16 || i == 17 || i == 27 || i == 28);
 
                 blocks["layers." + std::to_string(i)] = block;
             }
