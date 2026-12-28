@@ -1,6 +1,5 @@
 // One Z-Image transformer block with made-up weights whose layers give values far above the FP16 range (65504), as the
-// undistilled model does: Vulkan, Metal, and the processor with Q4_1 and Q5_1 weights, have to stay finite and agree with
-// the same weights in FP32 on the CPU. No model file. GGML_METAL_TENSOR_DISABLE=1 gives an M5 the kernels of older Macs.
+// undistilled model does. GGML_METAL_TENSOR_DISABLE=1 gives an M5 the kernels of older Macs.
 #include <cmath>
 #include <cstdio>
 #include <map>
