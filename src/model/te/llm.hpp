@@ -2615,7 +2615,7 @@ namespace LLM {
                     sliding_window = std::max(sliding_window, window);
                 }
                 sliding_attention_mask_vec.resize(n_tokens * n_tokens);
-                GGML_ASSERT(attention_mask_vec.size() == static_cast<size_t>(n_tokens * n_tokens));
+                GGML_ASSERT(attention_mask_tensor.empty() || attention_mask_tensor.numel() == n_tokens * n_tokens);
                 sliding_attention_mask_vec = attention_mask_vec;
                 for (int i0 = 0; i0 < n_tokens; i0++) {
                     for (int i1 = 0; i1 < n_tokens; i1++) {
