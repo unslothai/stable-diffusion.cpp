@@ -139,6 +139,11 @@ namespace ZImage {
         if (sd_backend_is_cpu(ctx->backend) && (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1)) {
             linear->set_scale(scale / 2.f);
         }
+        // Pre-M5 Macs read the input as FP16 unless weights are BF16 or INT8; a LoRA can bring FP16 weights.
+        if (sd_backend_is(ctx->backend, "MTL") &&
+            (linear->has_quantized_weight() || type == GGML_TYPE_F16 || type == GGML_TYPE_F32 || ctx->weight_adapter)) {
+            linear->set_scale(scale);
+        }
     }
 
     struct JointAttention : public GGMLBlock {
