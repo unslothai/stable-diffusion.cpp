@@ -1,6 +1,6 @@
 // One Z-Image transformer block with made-up weights whose layers give values far above the FP16 range (65504), as the
-// undistilled model does: Vulkan, and the processor with Q4_1 and Q5_1 weights, have to stay finite and agree with the
-// same weights in FP32 on the CPU. No model file.
+// undistilled model does: Vulkan, Metal, and the processor with Q4_1 and Q5_1 weights, have to stay finite and agree with
+// the same weights in FP32 on the CPU. No model file. GGML_METAL_TENSOR_DISABLE=1 gives an M5 the kernels of older Macs.
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -98,7 +98,7 @@ static std::vector<float> run(ggml_backend_t backend, ggml_type type, const Case
 }
 
 static bool check(ggml_backend_t backend, ggml_backend_t cpu, ggml_type type, const Case& c) {
-    const char* where = backend == cpu ? "processor" : "Vulkan";
+    const char* where = backend == cpu ? "processor" : sd_backend_is(backend, "MTL") ? "Metal" : "Vulkan";
     bool supported    = true;
     const auto want   = run(cpu, type, c, true, supported);
     const auto got    = run(backend, type, c, false, supported);
@@ -135,15 +135,18 @@ int main() {
         for (const auto& c : cases) ok &= check(cpu, cpu, type, c);
     }
     auto gpu = ggml_backend_init_by_name("Vulkan0", nullptr);
+    if (!gpu) gpu = ggml_backend_init_by_name("MTL0", nullptr);
     if (gpu) {
         sd_ggml_register_extensions(gpu);
         std::printf("device %s\n", ggml_backend_dev_description(ggml_backend_get_device(gpu)));
-        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
+        std::vector<ggml_type> types = {GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_BF16};
+        if (sd_backend_is(gpu, "MTL")) types.push_back(GGML_TYPE_F16);
+        for (ggml_type type : types) {
             for (const auto& c : cases) ok &= check(gpu, cpu, type, c);
         }
         ggml_backend_free(gpu);
     } else {
-        std::printf("RESULT no Vulkan device\n");
+        std::printf("RESULT no Vulkan or Metal device\n");
     }
     ggml_backend_free(cpu);
     std::printf("RESULT all %s\n", ok ? "PASS" : "FAIL");
