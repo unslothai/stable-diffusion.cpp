@@ -39,6 +39,19 @@
 namespace LLM {
     constexpr int LLM_GRAPH_SIZE = 65536;
 
+    // A prompt padded on the left (LTX) has rows where every key is masked. Flash attention keeps the mask in FP16, where
+    // that is -inf: CUDA then divides by zero, and the next layer spreads the NaN to every token. Nothing reads the output
+    // of a padding token, so it may see itself; the other rows do not change. mask: [n_tokens, n_tokens], row = query.
+    inline void let_padding_see_itself(std::vector<float>& mask, int64_t n_tokens) {
+        constexpr float lowest_f16 = -65504.f;
+        for (int64_t row = 0; row < n_tokens; ++row) {
+            const auto begin = mask.begin() + row * n_tokens;
+            if (std::none_of(begin, begin + n_tokens, [](float value) { return value >= lowest_f16; })) {
+                mask[row * n_tokens + row] = 0.f;
+            }
+        }
+    }
+
     enum class LLMArch {
         QWEN2_5_VL,
         QWEN3,
@@ -2573,7 +2586,12 @@ namespace LLM {
 
             ggml_tensor* attention_mask         = nullptr;
             ggml_tensor* sliding_attention_mask = nullptr;
-            if (!attention_mask_tensor.empty()) {
+            if (!attention_mask_tensor.empty() && attention_mask_tensor.numel() == n_tokens * n_tokens) {
+                attention_mask_vec = attention_mask_tensor.values();
+                let_padding_see_itself(attention_mask_vec, n_tokens);
+                attention_mask = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, n_tokens, n_tokens);
+                set_backend_tensor_data(attention_mask, attention_mask_vec.data());
+            } else if (!attention_mask_tensor.empty()) {
                 attention_mask = make_input(attention_mask_tensor);
             } else {
                 attention_mask_vec.resize(n_tokens * n_tokens);
@@ -2597,12 +2615,8 @@ namespace LLM {
                     sliding_window = std::max(sliding_window, window);
                 }
                 sliding_attention_mask_vec.resize(n_tokens * n_tokens);
-                if (!attention_mask_tensor.empty()) {
-                    GGML_ASSERT(attention_mask_tensor.numel() == n_tokens * n_tokens);
-                    sliding_attention_mask_vec = attention_mask_tensor.values();
-                } else {
-                    sliding_attention_mask_vec = attention_mask_vec;
-                }
+                GGML_ASSERT(attention_mask_tensor.empty() || attention_mask_tensor.numel() == n_tokens * n_tokens);
+                sliding_attention_mask_vec = attention_mask_vec;
                 for (int i0 = 0; i0 < n_tokens; i0++) {
                     for (int i1 = 0; i1 < n_tokens; i1++) {
                         if (sliding_window > 0 && i0 + sliding_window <= i1) {
