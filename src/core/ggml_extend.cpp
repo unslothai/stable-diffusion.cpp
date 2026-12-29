@@ -526,13 +526,16 @@ static ggml_tensor* conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
                                   int p2,
                                   int d0,
                                   int d1,
-                                  int d2) {
+                                  int d2,
+                                  ggml_tensor* before = nullptr,
+                                  ggml_tensor* after  = nullptr) {
     auto ctx         = runner_ctx->ggml_ctx;
     auto backend     = runner_ctx->backend;
     const char* env  = std::getenv("SD_CONV3D_AS_2D");
     const int64_t KD = w->ne[2];
+    const int64_t border = before && after ? 1 : 0;
     if (backend == nullptr || !(env != nullptr ? std::strcmp(env, "0") != 0 : runner_ctx->conv3d_as_2d && sd_backend_is(backend, "MTL")) ||
-        x->ne[3] != IC || x->ne[2] + 2 * p2 < KD || d2 != 1 || x->type != GGML_TYPE_F32 ||
+        x->ne[3] != IC || x->ne[2] + 2 * border + 2 * p2 < KD || d2 != 1 || x->type != GGML_TYPE_F32 ||
         (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32)) {
         return nullptr;
     }
@@ -540,7 +543,7 @@ static ggml_tensor* conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
     const int64_t OC = w->ne[3] / IC;
     const int64_t OW = (x->ne[0] + 2 * p0 - d0 * (w->ne[0] - 1) - 1) / s0 + 1;
     const int64_t OH = (x->ne[1] + 2 * p1 - d1 * (w->ne[1] - 1) - 1) / s1 + 1;
-    const int64_t OD = (x->ne[2] - KD) / s2 + 1;
+    const int64_t OD = (x->ne[2] + 2 * border - KD) / s2 + 1;
 
     // [KW, KH, KD, IC * OC] -> [KW, KH, IC * KD, OC]: all channels of the first frame, then of the next one.
     auto kernel = ggml_reshape_4d(ctx, w, w->ne[0] * w->ne[1], KD, IC, OC);
@@ -559,7 +562,17 @@ static ggml_tensor* conv_3d_as_2d(GGMLRunnerContext* runner_ctx,
     auto last = out;
     for (int64_t f = 0; f < OD; f += frames) {
         const int64_t n = std::min(frames, OD - f);
-        auto input      = ggml_ext_slice(runner_ctx, x, 2, f * s2, (f + n - 1) * s2 + KD, false);
+        // A noncausal video decoder pads with one frame at each end. Only the first
+        // and last parts need them. Keep the partition and reduction order unchanged.
+        const int64_t lo = f * s2 - border;
+        const int64_t hi = lo + (n - 1) * s2 + KD;
+        auto input = ggml_ext_slice(runner_ctx, x, 2, std::max<int64_t>(lo, 0), std::min<int64_t>(hi, x->ne[2]), false);
+        if (lo < 0) {
+            input = ggml_concat(ctx, before, input, 2);
+        }
+        if (hi > x->ne[2]) {
+            input = ggml_concat(ctx, input, after, 2);
+        }
         input           = ggml_cont(ctx, ggml_permute(ctx, input, 0, 1, 3, 2));  // [W, H, IC, frames]
         // One batch per output frame. Batches overlap: each one starts s2 frames later and reads KD frames.
         auto windows   = ggml_view_4d(ctx, input, input->ne[0], input->ne[1], IC, n, input->nb[1], input->nb[2], s2 * input->nb[3], 0);
@@ -642,6 +655,24 @@ static ggml_tensor* vae_node(GGMLRunnerContext* runner_ctx, ggml_ext_op_t op, gg
 #endif
 
 ggml_tensor* ggml_ext_vae_conv_3d(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b, ggml_tensor* before, ggml_tensor* after, int p0, int p1) {
+    // LTX's last decoder stage: avoid two whole-clip concatenations per convolution.
+    // Small clips and arenas split over several buffers can pack worse. Keep those
+    // unchanged. SD_LTX_PART_PAD=0 disables, 1 also exercises small inputs in tests.
+    if (before && after && before->ne[2] == 1 && after->ne[2] == 1 && w->ne[2] == 3 &&
+        runner_ctx->conv3d_as_2d && runner_ctx->backend && x->ne[3] == 128) {
+        const char* mode = std::getenv("SD_LTX_PART_PAD");
+        const auto bytes = ggml_nbytes(x);
+        const bool use   = mode ? std::strcmp(mode, "1") == 0
+                                : sd_backend_is(runner_ctx->backend, "MTL") && bytes >= (512ULL << 20) &&
+                                      bytes <= ggml_backend_buft_get_max_size(ggml_backend_get_default_buffer_type(runner_ctx->backend)) / 4;
+        if (use) {
+            auto y = conv_3d_as_2d(runner_ctx, x, w, x->ne[3], 1, 1, 1, p0, p1, 0, 1, 1, 1, before, after);
+            if (y) {
+                auto ctx = runner_ctx->ggml_ctx;
+                return b ? ggml_add_inplace(ctx, y, ggml_reshape_4d(ctx, b, 1, 1, 1, b->ne[0])) : y;
+            }
+        }
+    }
 #ifndef SD_USE_UPSTREAM_GGML
     if (ggml_ext_video_vae_kernels(runner_ctx) && w->type == GGML_TYPE_F16 && w->ne[0] == 3 && w->ne[1] == 3) {
         std::vector<ggml_tensor*> inputs = {x, w};
