@@ -43,7 +43,7 @@ namespace LLM {
     // that is -inf: CUDA then divides by zero, and the next layer spreads the NaN to every token. Nothing reads the output
     // of a padding token, so it may see itself; the other rows do not change. mask: [n_tokens, n_tokens], row = query.
     inline void let_padding_see_itself(std::vector<float>& mask, int64_t n_tokens) {
-        constexpr float lowest_f16 = -65504.f;
+        static constexpr float lowest_f16 = -65504.f;  // static: MSVC wants a capture for a local one
         for (int64_t row = 0; row < n_tokens; ++row) {
             const auto begin = mask.begin() + row * n_tokens;
             if (std::none_of(begin, begin + n_tokens, [](float value) { return value >= lowest_f16; })) {
