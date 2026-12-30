@@ -24,7 +24,7 @@ namespace SD_CUDA_NAMESPACE {
 #ifdef SD_CUDA_Q8_0_BF16
     void register_q8_0_bf16(ggml_backend_dev_t device);
 #endif
-#ifdef SD_CUDA_UNPATCHED_GGML
+#ifdef SD_CUDA_OWN_KERNELS
     void register_group_norm(ggml_backend_dev_t device);
     void register_f16_matmul(ggml_backend_dev_t device);
     void register_copy_rows(ggml_backend_dev_t device);
@@ -54,7 +54,7 @@ namespace SD_CUDA_NAMESPACE {
 #ifdef SD_CUDA_Q8_0_BF16
         register_q8_0_bf16(device);
 #endif
-#ifdef SD_CUDA_UNPATCHED_GGML
+#ifdef SD_CUDA_OWN_KERNELS
         register_group_norm(device);
         register_f16_matmul(device);
         register_copy_rows(device);

@@ -538,12 +538,19 @@ static bool attention_supports(ggml_backend_dev_t device, const ggml_tensor* nod
 static bool attention_preferred(ggml_backend_dev_t, const ggml_tensor* node, void*) {
     const auto* q = node->src[0];
     const auto* k = node->src[1];
+    static const int trial = std::getenv("SD_ATT_MIN") ? std::atoi(std::getenv("SD_ATT_MIN")) : 0;  // EXPERIMENT: -1 = border of today
+    if (trial > 0)
+        return q->ne[1] >= trial && k->ne[1] >= trial;
+#ifdef SD_CUDA_OWN_KERNELS
+    // ggml-patches/0002 makes ggml's kernel faster between these borders and 2048 tokens.
+    if (q->ne[0] == 128 && trial == 0)
+        return q->ne[1] >= 768 && k->ne[1] >= 512;
+#endif
     if (q->ne[0] == 40 || q->ne[0] == 72)
         return q->ne[1] >= 512 && k->ne[1] >= 512;
     if (q->ne[0] == 80 || q->ne[0] == 96 || q->ne[0] == 112)
         return false;
-    static const int border = std::getenv("SD_ATT_MIN") ? std::atoi(std::getenv("SD_ATT_MIN")) : 2048;  // EXPERIMENT
-    const int minimum       = q->ne[0] == 128 ? border : 4096;
+    const int minimum = q->ne[0] == 128 ? 2048 : 4096;
     return q->ne[1] >= minimum && k->ne[1] >= minimum;
 }
 

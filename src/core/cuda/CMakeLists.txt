@@ -27,9 +27,9 @@ if(SD_CUDA)
     # These kernels are in ggml-patches: the channel norm of the video decoders and the group norm in 0007, the BF16
     # products of Q8_0 files in 0063, F16 products with a bias in 0003, row copies in 0001, attention over 1024 to 2048
     # tokens in 0002. An installed or unpatched ggml lacks them.
-    if(SD_USE_SYSTEM_GGML OR NOT EXISTS "${SD_GGML_SOURCE_DIR}/src/ggml-cuda/norm-channel.cu")
+    if(SD_CUDA_OWN_KERNELS)
         list(APPEND SD_CUDA_ONLY_SOURCES norm_channel.cu q8_0_bf16.cu group_norm.cu f16_matmul.cu copy_rows.cu add_bias.cu)
-        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/registration_cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS SD_CUDA_NORM_CHANNEL SD_CUDA_Q8_0_BF16 SD_CUDA_UNPATCHED_GGML)
+        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/registration_cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS SD_CUDA_NORM_CHANNEL SD_CUDA_Q8_0_BF16 SD_CUDA_OWN_KERNELS)
         target_link_libraries(${SD_CUDA_TARGET} PRIVATE CUDA::cublasLt)
         target_link_libraries(${SD_LIB} PRIVATE CUDA::cublasLt)
     endif()
