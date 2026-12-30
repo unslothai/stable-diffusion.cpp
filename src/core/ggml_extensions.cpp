@@ -226,6 +226,63 @@ bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormPara
     return true;
 }
 
+static bool group_norm_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if ((count != 1 && count != 3) || !attributes)
+        return false;
+    for (int i = 0; i < count; ++i) {
+        if (!inputs[i] || inputs[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[i]))
+            return false;
+    }
+    SDGroupNormParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    const auto* x = inputs[0];
+    if (params.groups <= 0 || !(params.eps >= 0.f) || ggml_nelements(x) == 0 || x->ne[2] % params.groups != 0)
+        return false;
+    for (int i = 1; i < count; ++i) {
+        if (inputs[i]->ne[0] != x->ne[2] || ggml_nelements(inputs[i]) != x->ne[2])
+            return false;
+    }
+    *out = {x->type, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_group_norm_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.group_norm.v1", sizeof(SDGroupNormParams), group_norm_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_group_norm_describe(const ggml_tensor* node, SDGroupNormParams* params) {
+    if (ggml_ext_op_get(node) != sd_ggml_group_norm_op() || !ggml_is_contiguous(node) || node->src[3])
+        return false;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    ggml_ext_tensor_desc out;
+    if (!group_norm_infer(node->src, node->src[1] ? 3 : 1, attributes, &out) || node->type != out.type || !ggml_are_same_shape(node, node->src[0]))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+static std::mutex group_norm_mutex;
+static std::unordered_set<ggml_backend_dev_t> group_norm_devices;
+
+void sd_ggml_group_norm_add_device(ggml_backend_dev_t device) {
+    std::lock_guard<std::mutex> lock(group_norm_mutex);
+    group_norm_devices.insert(device);
+}
+
+bool sd_ggml_group_norm_on_device(ggml_backend_t backend) {
+    if (!backend)
+        return false;
+    sd_ggml_register_extensions(backend);
+    std::lock_guard<std::mutex> lock(group_norm_mutex);
+    return group_norm_devices.count(ggml_backend_get_device(backend)) != 0;
+}
+
 static bool plain_f32(const ggml_tensor* t) {
     return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
 }

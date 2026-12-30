@@ -542,7 +542,8 @@ static bool attention_preferred(ggml_backend_dev_t, const ggml_tensor* node, voi
         return q->ne[1] >= 512 && k->ne[1] >= 512;
     if (q->ne[0] == 80 || q->ne[0] == 96 || q->ne[0] == 112)
         return false;
-    const int minimum = q->ne[0] == 128 ? 2048 : 4096;
+    static const int border = std::getenv("SD_ATT_MIN") ? std::atoi(std::getenv("SD_ATT_MIN")) : 2048;  // EXPERIMENT
+    const int minimum       = q->ne[0] == 128 ? border : 4096;
     return q->ne[1] >= minimum && k->ne[1] >= minimum;
 }
 

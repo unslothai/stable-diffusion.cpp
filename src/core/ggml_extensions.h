@@ -84,6 +84,17 @@ bool sd_ggml_vae_shuffle_describe(const ggml_tensor* node, SDVAEShuffleParams* p
 ggml_ext_op_t sd_ggml_vae_frame_norm_op();
 bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormParams* params);
 
+// GROUP_NORM over [width, height, channels, batch], then the scale and shift of each channel if it has both.
+struct SDGroupNormParams {
+    int32_t groups;
+    float eps;
+};
+ggml_ext_op_t sd_ggml_group_norm_op();
+bool sd_ggml_group_norm_describe(const ggml_tensor* node, SDGroupNormParams* params);
+// Only a kernel that is faster than ggml's own steps announces its device; without one the graph keeps those steps.
+void sd_ggml_group_norm_add_device(ggml_backend_dev_t device);
+bool sd_ggml_group_norm_on_device(ggml_backend_t backend);
+
 struct SDI8Attributes {
     int64_t shape[3];
     int32_t group_size;

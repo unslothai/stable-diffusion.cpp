@@ -24,6 +24,11 @@ namespace SD_CUDA_NAMESPACE {
 #ifdef SD_CUDA_Q8_0_BF16
     void register_q8_0_bf16(ggml_backend_dev_t device);
 #endif
+#ifdef SD_CUDA_UNPATCHED_GGML
+    void register_group_norm(ggml_backend_dev_t device);
+    void register_f16_matmul(ggml_backend_dev_t device);
+    void register_copy_rows(ggml_backend_dev_t device);
+#endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
     void register_sage_attention(ggml_backend_dev_t device);
     void register_sol_attention(ggml_backend_dev_t device);
@@ -47,6 +52,11 @@ namespace SD_CUDA_NAMESPACE {
 #endif
 #ifdef SD_CUDA_Q8_0_BF16
         register_q8_0_bf16(device);
+#endif
+#ifdef SD_CUDA_UNPATCHED_GGML
+        register_group_norm(device);
+        register_f16_matmul(device);
+        register_copy_rows(device);
 #endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
         register_sage_attention(device);

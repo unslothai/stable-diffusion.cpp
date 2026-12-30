@@ -1366,6 +1366,16 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
                                  int num_groups,
                                  float eps) {
     auto ctx = runner_ctx->ggml_ctx;
+#ifndef SD_USE_UPSTREAM_GGML
+    if ((w == nullptr) == (b == nullptr) && sd_ggml_group_norm_on_device(runner_ctx->backend)) {
+        const SDGroupNormParams params{num_groups, eps};
+        ggml_tensor* inputs[] = {x, w, b};
+        auto fused            = ggml_ext_op_create(ctx, sd_ggml_group_norm_op(), inputs, w != nullptr ? 3 : 1, &params);
+        if (fused != nullptr && ggml_backend_supports_op(runner_ctx->backend, fused)) {
+            return fused;
+        }
+    }
+#endif
     if (ggml_n_dims(x) >= 3 && w != nullptr && b != nullptr) {
         w = ggml_reshape_4d(ctx, w, 1, 1, w->ne[0], 1);
         b = ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1);
