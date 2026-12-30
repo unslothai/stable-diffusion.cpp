@@ -46,6 +46,9 @@
 #include <unordered_map>
 #include "core/cuda/i8_projection.h"
 #include "core/cuda/rope.h"
+#ifdef SD_CUDA_OWN_KERNELS
+#include "core/cuda/rope_rows.h"
+#endif
 #include "core/ggml_extensions.h"
 #include "ggml-ext.h"
 
@@ -625,11 +628,26 @@ static int attention_match(ggml_backend_dev_t device, const ggml_cgraph* graph, 
             return 0;
         offset = 3;
     }
+#ifdef SD_CUDA_OWN_KERNELS
+    else if (sd_cuda::rope_rows_supports(graph_node(graph, first))) {
+        if (first + 1 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)) || graph_node(graph, first + 1)->src[0] != graph_node(graph, first))
+            return 0;
+        offset = 1;
+    }
+#endif
     if (!attention_selected(device, graph_node(graph, first + offset)))
         return 0;
     const int count = offset + output_fusion(device, graph, first + offset);
     return count > 1 ? count : 0;
 }
+
+#ifdef SD_CUDA_OWN_KERNELS
+// rope.cu and the rule below join the norm of the query with its positions.
+static bool rope_of_norm(const ggml_tensor* rope) {
+    const auto* x = rope->src[0];
+    return x->op == GGML_OP_RMS_NORM || (x->op == GGML_OP_MUL && x->src[0] && x->src[0]->op == GGML_OP_RMS_NORM);
+}
+#endif
 
 static void attention_optimize(ggml_backend_dev_t device, ggml_cgraph* graph, void*) {
     if (!fusion_enabled())
@@ -638,6 +656,19 @@ static void attention_optimize(ggml_backend_dev_t device, ggml_cgraph* graph, vo
         const auto* attn = graph_node(graph, i);
         if (!attention_selected(device, attn))
             continue;
+#ifdef SD_CUDA_OWN_KERNELS
+        // The positions of the query alone: its F16 values go straight to the attention.
+        if (sd_cuda::rope_rows_supports(attn->src[0])) {
+            int at = i - 1;
+            while (at >= 0 && at >= i - 32 && graph_node(graph, at) != attn->src[0])
+                --at;
+            if (at >= 0 && at >= i - 32 && !rope_of_norm(attn->src[0])) {
+                if (at < i - 1)
+                    ggml_ext_graph_delay(graph, at, 1, i);
+                continue;
+            }
+        }
+#endif
         for (int j = i - 3; j >= 0 && j >= i - 32; --j) {
             if (attn->src[0] == graph_node(graph, j + 2) &&
                 sd_cuda::rope_fusion_supports(graph_node(graph, j), graph_node(graph, j + 1), graph_node(graph, j + 2))) {
@@ -670,8 +701,9 @@ static bool attention_direct_input(const ggml_tensor* src) {
 static ggml_status attention_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void** state, size_t* workspace_size, void*) {
     auto* plan  = new AttentionPlan{};
     *state      = plan;
-    plan->index = ggml_ext_op_get(nodes[0]) == sd_ggml_i8_op() ? 5 : nodes[0]->op == GGML_OP_RMS_NORM ? 3
-                                                                                                      : 0;
+    plan->index = ggml_ext_op_get(nodes[0]) == sd_ggml_i8_op() ? 5 : nodes[0]->op == GGML_OP_RMS_NORM     ? 3
+                                                                 : nodes[0]->op == GGML_OP_FLASH_ATTN_EXT ? 0
+                                                                                                          : 1;
     GGML_ASSERT(plan->index < count);
     const auto* attn    = nodes[plan->index];
     const auto* dst     = nodes[count - 1];
@@ -738,6 +770,14 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
         } else if (i == 0 && plan.index == 3) {
             if (sd_cuda::rms_rope_launch(stream, nodes, work[0], true, scale) != cudaSuccess)
                 return GGML_STATUS_FAILED;
+#ifdef SD_CUDA_OWN_KERNELS
+        } else if (i == 0 && plan.index == 1) {
+            if (sd_cuda::rope_rows_launch(stream, nodes[0], work[0], true, scale) != cudaSuccess)
+                return GGML_STATUS_FAILED;
+        } else if (work[i] && sd_cuda::half_rows_supports(src)) {
+            if (sd_cuda::half_rows_launch(stream, src, work[i], scale) != cudaSuccess)
+                return GGML_STATUS_FAILED;
+#endif
         } else if (i != 0 && src->type == GGML_TYPE_F16 && ggml_is_contiguous(src) && uintptr_t(src->data) % 16 == 0) {
             inputs[i] = static_cast<const half*>(src->data);
         } else {
@@ -846,6 +886,11 @@ void sd_ggml_register_cuda_attention(ggml_backend_dev_t device) {
     desc.custom_op = sd_ggml_i8_op();
     desc.priority  = 400;
     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#ifdef SD_CUDA_OWN_KERNELS
+    desc.name      = "sd.rope_cute_attention.cuda.v1";
+    desc.custom_op = sd_ggml_rope_op();
+    GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#endif
 }
 
 #include "window_attention.cuh"

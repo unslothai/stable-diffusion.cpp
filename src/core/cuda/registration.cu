@@ -29,6 +29,7 @@ namespace SD_CUDA_NAMESPACE {
     void register_f16_matmul(ggml_backend_dev_t device);
     void register_copy_rows(ggml_backend_dev_t device);
     void register_join_rows(ggml_backend_dev_t device);
+    void register_rope_rows(ggml_backend_dev_t device);
     void register_add_bias(ggml_backend_dev_t device);
 #endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
@@ -60,6 +61,7 @@ namespace SD_CUDA_NAMESPACE {
         register_f16_matmul(device);
         register_copy_rows(device);
         register_join_rows(device);
+        register_rope_rows(device);
         register_add_bias(device);
 #endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)

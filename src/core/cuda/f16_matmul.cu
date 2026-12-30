@@ -24,7 +24,8 @@ namespace SD_CUDA_NAMESPACE {
 
         static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
             const auto *weight = node->src[0], *input = node->src[1];
-            return enabled() && weight && input && !node->src[2] && weight->type == GGML_TYPE_F16 && node->type == GGML_TYPE_F32 &&
+            // cuBLASLt chooses its kernel for aligned pointers; ggml aligns every tensor but not the offset of a view.
+            return enabled() && weight && input && !node->src[2] && (weight->view_offs | input->view_offs | node->view_offs) % 16 == 0 && weight->type == GGML_TYPE_F16 && node->type == GGML_TYPE_F32 &&
                    (input->type == GGML_TYPE_F32 || input->type == GGML_TYPE_F16) && node->op_params[0] == 0 && node->op_params[1] == 0 &&
                    weight->ne[2] == 1 && weight->ne[3] == 1 && weight->ne[0] == input->ne[0] && weight->ne[0] >= 32 && weight->ne[1] >= 32 &&
                    ggml_is_contiguous(weight) && ggml_is_contiguous(input) && ggml_is_contiguous(node) && ggml_nrows(input) >= min_rows &&
@@ -32,11 +33,11 @@ namespace SD_CUDA_NAMESPACE {
         }
 
         static const ggml_tensor* bias_of(const ggml_tensor* add, const ggml_tensor* product) {
-            if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || !ggml_are_same_shape(add, product))
+            if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || add->view_offs % 16 != 0 || !ggml_is_contiguous(add) || !ggml_are_same_shape(add, product))
                 return nullptr;
             const auto* bias = add->src[0] == product ? add->src[1] : add->src[1] == product ? add->src[0]
                                                                                              : nullptr;
-            return bias && bias != product && bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && bias->ne[0] == product->ne[0] &&
+            return bias && bias != product && bias->type == GGML_TYPE_F32 && bias->view_offs % 16 == 0 && ggml_is_contiguous(bias) && bias->ne[0] == product->ne[0] &&
                            ggml_nelements(bias) == product->ne[0]
                        ? bias
                        : nullptr;
