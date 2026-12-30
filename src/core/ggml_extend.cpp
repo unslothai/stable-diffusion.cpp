@@ -504,6 +504,12 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
     }
     if (b != nullptr) {
         b = ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1);
+#ifndef SD_USE_UPSTREAM_GGML
+        // A kernel that joins the bias with the step after it needs a result of its own; ggml reuses the memory anyway.
+        if (sd_ggml_group_norm_on_device(runner_ctx->backend)) {
+            return ggml_add(ctx, x, b);
+        }
+#endif
         x = ggml_add_inplace(ctx, x, b);
     }
     return x;
