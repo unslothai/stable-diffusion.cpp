@@ -34,7 +34,8 @@ namespace SD_CUDA_NAMESPACE {
         static const ggml_tensor* bias_of(const ggml_tensor* add, const ggml_tensor* product) {
             if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || !ggml_are_same_shape(add, product))
                 return nullptr;
-            const auto* bias = add->src[0] == product ? add->src[1] : add->src[1] == product ? add->src[0] : nullptr;
+            const auto* bias = add->src[0] == product ? add->src[1] : add->src[1] == product ? add->src[0]
+                                                                                             : nullptr;
             return bias && bias != product && bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && bias->ne[0] == product->ne[0] &&
                            ggml_nelements(bias) == product->ne[0]
                        ? bias

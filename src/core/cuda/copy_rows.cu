@@ -85,8 +85,8 @@ namespace SD_CUDA_NAMESPACE {
             // ggml aligns every tensor to 128 bytes, and the offset of a view was checked above.
             if ((reinterpret_cast<uintptr_t>(node->src[0]->data) | reinterpret_cast<uintptr_t>(node->data)) % 16 != 0)
                 return GGML_STATUS_FAILED;
-            const auto* src       = static_cast<const float4*>(node->src[0]->data);
-            const int64_t wanted  = (units + 255) / 256, most = *static_cast<const int*>(user_data);
+            const auto* src      = static_cast<const float4*>(node->src[0]->data);
+            const int64_t wanted = (units + 255) / 256, most = *static_cast<const int*>(user_data);
             const unsigned blocks = unsigned(wanted < most ? wanted : most);
             const auto stream     = static_cast<CUDAStream>(context.stream);
             if (node->type == GGML_TYPE_F32)

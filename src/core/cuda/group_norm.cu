@@ -109,11 +109,11 @@ namespace SD_CUDA_NAMESPACE {
         static __global__ void sum_segment(const float* src, const Vectors vectors, float2* sums, float* pivots, const Shape shape) {
             using T           = typename Vector<V>::type;
             const int segment = blockIdx.x, channel = blockIdx.y, group = channel / shape.per_group;
-            const float pivot = src[int64_t(group) * shape.per_group * shape.plane * V];
+            const float pivot  = src[int64_t(group) * shape.per_group * shape.plane * V];
             const float around = pivot - added(vectors, channel % shape.channels);
-            const T* x        = reinterpret_cast<const T*>(src) + int64_t(channel) * shape.plane + int64_t(segment) * shape.segment;
-            const int count   = min(shape.segment, shape.plane - segment * shape.segment);
-            float2 sum        = make_float2(0.f, 0.f);
+            const T* x         = reinterpret_cast<const T*>(src) + int64_t(channel) * shape.plane + int64_t(segment) * shape.segment;
+            const int count    = min(shape.segment, shape.plane - segment * shape.segment);
+            float2 sum         = make_float2(0.f, 0.f);
             for (int i = threadIdx.x; i < count; i += segment_threads)
                 accumulate(x[i], around, sum);
             __shared__ float2 warps[segment_threads / 32];
@@ -237,7 +237,7 @@ namespace SD_CUDA_NAMESPACE {
             op->count        = i + 1;
             const auto* silu = i + 1 < available ? node(i + 1) : nullptr;
             op->silu         = silu && silu->op == GGML_OP_UNARY && silu->src[0] == op->norm && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU &&
-                       silu->type == GGML_TYPE_F32 && ggml_is_contiguous(silu);
+                               silu->type == GGML_TYPE_F32 && ggml_is_contiguous(silu);
             op->count += op->silu;
             return true;
         }
@@ -306,11 +306,11 @@ namespace SD_CUDA_NAMESPACE {
             if (!cuda_context(execution->backend, &context) || !describe([&](int i) { return nodes[i]; }, count, &op) || op.count != count ||
                 !describe(op.norm, &shape, &vector, &at_once) || (!at_once && !execution->workspace))
                 return GGML_STATUS_FAILED;
-            const auto data    = [](const ggml_tensor* tensor) { return tensor ? static_cast<const float*>(tensor->data) : nullptr; };
-            const float* x     = data(op.x);
-            auto* dst          = static_cast<float*>(nodes[count - 1]->data);
-            auto* work         = at_once ? nullptr : static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
-            const auto stream  = static_cast<CUDAStream>(context.stream);
+            const auto data       = [](const ggml_tensor* tensor) { return tensor ? static_cast<const float*>(tensor->data) : nullptr; };
+            const float* x        = data(op.x);
+            auto* dst             = static_cast<float*>(nodes[count - 1]->data);
+            auto* work            = at_once ? nullptr : static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
+            const auto stream     = static_cast<CUDAStream>(context.stream);
             const Vectors vectors = {{data(op.before[0]), data(op.before[1])}, data(op.norm->src[1]), data(op.norm->src[2])};
             if (vector == 4 && (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(dst)) % 16 != 0)
                 return GGML_STATUS_FAILED;  // cannot happen: ggml aligns tensors to 128 bytes, and x is no view inside a row
