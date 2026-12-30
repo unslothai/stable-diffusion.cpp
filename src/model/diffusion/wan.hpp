@@ -546,6 +546,23 @@ namespace WAN {
         }
     };
 
+    // The step number's embedding [rows, 1, dim] and the modulation of the blocks [rows, 1, 6 * dim]. TI2V 5B and S2V have one step
+    // number per latent frame. Each goes through the layers as a matrix of one row: from nine rows on ggml's Vulkan kernel for F16
+    // and quantized weights sums in 16 bits, and the modulation came out about 2 % too small.
+    __STATIC_INLINE__ std::pair<ggml_tensor*, ggml_tensor*> embed_step_numbers(GGMLRunnerContext* ctx,
+                                                                               ggml_tensor* timestep,
+                                                                               int freq_dim,
+                                                                               Linear& time_embedding_0,
+                                                                               Linear& time_embedding_2,
+                                                                               Linear& time_projection_1) {
+        auto e = ggml_ext_timestep_embedding(ctx, timestep, freq_dim);
+        e      = ggml_reshape_3d(ctx->ggml_ctx, e, e->ne[0], 1, e->ne[1]);
+        e      = time_embedding_0.forward(ctx, e);
+        e      = ggml_silu_inplace(ctx->ggml_ctx, e);
+        e      = time_embedding_2.forward(ctx, e);
+        return {e, time_projection_1.forward(ctx, ggml_silu(ctx->ggml_ctx, e))};
+    }
+
     class Wan : public GGMLBlock {
     protected:
         WanConfig config;
@@ -744,19 +761,14 @@ namespace WAN {
                 }
             }
 
-            // time_embedding
-            auto e = ggml_ext_timestep_embedding(ctx, timestep, config.freq_dim);
-            e      = time_embedding_0->forward(ctx, e);
-            e      = ggml_silu_inplace(ctx->ggml_ctx, e);
-            e      = time_embedding_2->forward(ctx, e);  // [N, dim] or [N, T, dim]
-
-            // time_projection
-            auto e0 = ggml_silu(ctx->ggml_ctx, e);
-            e0      = time_projection_1->forward(ctx, e0);
-            // Cut e0 before the reshape: a view must not be the cut output.
+            auto step_rows = embed_step_numbers(ctx, timestep, config.freq_dim, *time_embedding_0, *time_embedding_2, *time_projection_1);
+            auto e         = step_rows.first;
+            auto e0        = step_rows.second;
+            // Cut before the reshape: a view must not be the cut output.
             sd::ggml_graph_cut::mark_graph_cut(e, "wan.prelude", "e");
             sd::ggml_graph_cut::mark_graph_cut(e0, "wan.prelude", "e0");
-            e0 = ggml_reshape_4d(ctx->ggml_ctx, e0, e0->ne[0] / 6, 6, e0->ne[1], e0->ne[2]);  //  [N, 6, dim] or [N, T, 6, dim]
+            e  = ggml_reshape_2d(ctx->ggml_ctx, e, e->ne[0], e->ne[2]);
+            e0 = ggml_reshape_3d(ctx->ggml_ctx, e0, e0->ne[0] / 6, 6, e0->ne[2]);  //  [N, 6, dim] or [N, T, 6, dim]
 
             context = text_embedding_0->forward(ctx, context);
             context = ggml_ext_gelu(ctx, context);

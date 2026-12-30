@@ -111,6 +111,13 @@ jobs:
             -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-guidance-token-norm"
           "$RUNNER_TEMP/test-guidance-token-norm"
 
+      - name: One step number per latent frame
+        run: |
+          set -eux
+          clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include scripts/unsloth/test-step-number-rows.cpp \
+            -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-step-number-rows"
+          "$RUNNER_TEMP/test-step-number-rows"
+
       - name: Metal and loader tests
         run: |
           set -eux
