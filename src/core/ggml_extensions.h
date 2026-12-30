@@ -84,7 +84,6 @@ bool sd_ggml_vae_shuffle_describe(const ggml_tensor* node, SDVAEShuffleParams* p
 ggml_ext_op_t sd_ggml_vae_frame_norm_op();
 bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormParams* params);
 
-// GROUP_NORM over [width, height, channels, batch], then the scale and shift of each channel if it has both.
 struct SDGroupNormParams {
     int32_t groups;
     float eps;

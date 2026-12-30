@@ -2,14 +2,10 @@
 #include <cstdlib>
 #include "core/cuda/runtime.h"
 
-// Joins two tensors along one of the first three dimensions (picture and text tokens, attention and feed-forward
-// results). ggml moves four bytes per thread and finds each position with 64-bit divisions. GGML_CUDA_CONCAT_ROWS=0 turns
-// it off.
 namespace SD_CUDA_NAMESPACE {
     namespace sd_join_rows {
-        constexpr int64_t min_units = 65536;  // 1 MiB: below, ggml's own step is as fast
+        constexpr int64_t min_units = 65536;
 
-        // One slab of the result is `first` units of the first source, then the rest from the second. A unit is four floats.
         struct Layout {
             unsigned first;
             unsigned slab;

@@ -1,8 +1,3 @@
-// The kernels of src/core/cuda that replace ggml-patches on an NVIDIA card, inside ggml's scheduler, against ggml's steps.
-// Positions, copies, casts and joins must give the same bits, group norms and additions 3e-6, products 5e-3 and be closer
-// to double precision than ggml's. Only for a build with SD_USE_SYSTEM_GGML=ON or without ggml-patches.
-// It starts itself once more with the kernels switched off. Exit code 3: no NVIDIA card, or a build that has these
-// kernels in ggml. Arguments: [folder of the ggml libraries]
 // g++ -std=c++17 -O2 -Isrc -I<ggml>/include scripts/unsloth/test-cuda-own-kernels.cpp -L<build>/bin -lstable-diffusion -lggml -lggml-base
 #include "core/ggml_extensions.h"
 #include "ggml-alloc.h"
@@ -47,7 +42,6 @@ struct Graph {
         inputs.push_back({x, std::move(data)});
         return x;
     }
-    // As ggml_ext_group_norm builds it: one operation where the own kernel has announced the card.
     ggml_tensor* norm(ggml_tensor* x, ggml_tensor* weight, ggml_tensor* bias, int groups) {
         if (sd_ggml_group_norm_on_device(gpu)) {
             const SDGroupNormParams params = {groups, 1e-6f};
@@ -185,7 +179,6 @@ static bool compute(ggml_backend_t gpu, ggml_backend_t cpu, const Case& test, st
     return ok;
 }
 
-// The error of one product against double precision: ggml sums it in F16, the own kernel in F32.
 static double product_error(ggml_backend_t gpu, ggml_backend_t cpu) {
     const int k = 320, n = 64, rows = 256;
     std::vector<char> w, x;

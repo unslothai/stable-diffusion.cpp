@@ -4,12 +4,8 @@
 #include <type_traits>
 #include "core/cuda/runtime.h"
 
-// Copies of permuted tensors whose rows stay whole (query, key and value of the attention), with or without a cast to
-// F16, and casts of contiguous ones. ggml computes the position of every value with 64-bit divisions.
-// GGML_CUDA_CPY_ROWS=0 turns it off.
 namespace SD_CUDA_NAMESPACE {
     namespace sd_copy_rows {
-        // The source in units of four floats: rows[0] x rows[1] x rows[2] rows, each `width` units.
         struct Layout {
             unsigned width;
             unsigned rows[2];
@@ -30,7 +26,6 @@ namespace SD_CUDA_NAMESPACE {
                 (node->op == GGML_OP_CPY && node->src[1] != node) || !ggml_are_same_shape(node, src) || !ggml_is_contiguous(node) ||
                 src->nb[0] != sizeof(float) || src->ne[0] % 4 != 0 || src->view_offs % 16 != 0)
                 return false;
-            // Join neighbouring dimensions that are already next to each other in the source.
             int64_t ne[4] = {src->ne[0], 1, 1, 1};
             size_t nb[4]  = {sizeof(float), 0, 0, 0};
             int last      = 0;
@@ -44,7 +39,6 @@ namespace SD_CUDA_NAMESPACE {
                     nb[last]   = src->nb[i];
                 }
             }
-            // One or two dimensions of one type: ggml uses the copy engine.
             if ((last <= 1 && node->type == GGML_TYPE_F32) || (nb[1] | nb[2] | nb[3]) % 16 != 0)
                 return false;
             *units = ggml_nelements(src) / 4;
@@ -77,7 +71,6 @@ namespace SD_CUDA_NAMESPACE {
             }
         }
 
-        // [scale, permute, cast to F16]: the value of an attention whose keys and values are kept small enough for F16
         static int match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
             auto* g = const_cast<ggml_cgraph*>(graph);
             if (first + 2 >= ggml_graph_n_nodes(g))

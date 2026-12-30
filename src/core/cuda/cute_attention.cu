@@ -542,8 +542,7 @@ static bool attention_preferred(ggml_backend_dev_t, const ggml_tensor* node, voi
     const auto* q = node->src[0];
     const auto* k = node->src[1];
 #ifdef SD_CUDA_OWN_KERNELS
-    // ggml-patches/0002 makes ggml's kernel faster between these borders and 2048 tokens. GGML_CUDA_FA_LONGSEQ=0 turns
-    // that patch off, and here the lower borders.
+    // ggml-patches/0002 makes ggml's kernel faster between these borders and 2048 tokens.
     static const bool long_sequences = [] {
         const char* setting = std::getenv("GGML_CUDA_FA_LONGSEQ");
         return !setting || std::atoi(setting) != 0;
@@ -657,7 +656,6 @@ static void attention_optimize(ggml_backend_dev_t device, ggml_cgraph* graph, vo
         if (!attention_selected(device, attn))
             continue;
 #ifdef SD_CUDA_OWN_KERNELS
-        // The positions of the query alone: its F16 values go straight to the attention.
         if (sd_cuda::rope_rows_supports(attn->src[0])) {
             int at = i - 1;
             while (at >= 0 && at >= i - 32 && graph_node(graph, at) != attn->src[0])

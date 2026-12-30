@@ -2,8 +2,6 @@
 #include <cstdlib>
 #include "core/cuda/runtime.h"
 
-// The bias of a convolution and the picture it is added to in one pass: ADD(ADD(x, one value per channel), y), as at the
-// end of every residual block. GGML_CUDA_GROUP_NORM_PAR=0 turns it off together with the norm before it.
 namespace SD_CUDA_NAMESPACE {
     namespace sd_add_bias {
         struct Operation {

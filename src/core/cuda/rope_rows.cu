@@ -5,14 +5,12 @@
 #include "core/cuda/rope_rows.h"
 #include "core/ggml_extensions.h"
 
-// The rotary positions of query and key, with the cast to F16 that follows the key's. rope.cu computes the place of every
-// pair with 64-bit divisions. The same bits as rope.cu and ggml's cast. GGML_CUDA_CPY_ROWS=0 turns it off, like the other
-// copies of whole rows.
+// Rotary positions, and the cast to F16 after them: the same bits as rope.cu and ggml's cast.
 namespace SD_CUDA_NAMESPACE {
     namespace sd_rope_rows {
         struct Layout {
-            unsigned width, tokens, heads;  // units of four floats per row, rows per head, heads per picture
-            size_t head, token, batch;      // distances in the source, in units
+            unsigned width, tokens, heads;
+            size_t head, token, batch;
         };
 
         static bool enabled() {
@@ -71,7 +69,6 @@ namespace SD_CUDA_NAMESPACE {
             return rope_rows_supports(node);
         }
 
-        // [rope], [rope, cast to F16] or [rope, scale, cast to F16]
         static int match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
             auto* g          = const_cast<ggml_cgraph*>(graph);
             const auto* rope = ggml_graph_node(g, first);

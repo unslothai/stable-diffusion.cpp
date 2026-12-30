@@ -3,23 +3,20 @@
 #include "core/cuda/runtime.h"
 #include "core/ggml_extensions.h"
 
-// Group norm with scale, shift and SiLU of the UNet and the picture decoders. ggml runs one block per group, which
-// leaves large cards idle, and then three more passes. Here every channel is cut into segments: the first launch sums
-// all of them, the second writes the result. One or two values per channel that were added before the norm (the bias of
-// the convolution, the time step) cost nothing here: they move the mean. GGML_CUDA_GROUP_NORM_PAR=0 turns it off.
+// The values added per channel before the norm (the bias, the time step) only move its mean, so they are folded in, not added.
 namespace SD_CUDA_NAMESPACE {
     namespace sd_group_norm {
         constexpr int segment_floats    = 8192;
         constexpr int segment_threads   = 256;
         constexpr int group_threads     = 1024;
-        constexpr int64_t group_at_once = 40960;  // up to this many values per group one block per group is faster
+        constexpr int64_t group_at_once = 40960;
 
         struct Shape {
-            int channels;   // of one picture
-            int per_group;  // channels
-            int plane;      // vectors of V floats per channel
-            int segments;   // per channel
-            int segment;    // vectors
+            int channels;
+            int per_group;
+            int plane;
+            int segments;
+            int segment;
             float eps;
         };
 
@@ -72,7 +69,6 @@ namespace SD_CUDA_NAMESPACE {
             return value;
         }
 
-        // What is added to a channel before and after the norm.
         struct Vectors {
             const float* before[2];
             const float* weight;
@@ -199,7 +195,6 @@ namespace SD_CUDA_NAMESPACE {
             return describe(node, &shape, &vector, &at_once);
         }
 
-        // The value per channel of an ADD that can be left to the norm.
         static const ggml_tensor* added_before(const ggml_tensor* add) {
             const auto *x = add->src[0], *value = add->src[1];
             return add->op == GGML_OP_ADD && !add->view_src && add->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
@@ -209,7 +204,6 @@ namespace SD_CUDA_NAMESPACE {
                        : nullptr;
         }
 
-        // [ADD [ADD]] norm [SiLU]
         struct Operation {
             const ggml_tensor* x;
             const ggml_tensor* before[2];
@@ -313,7 +307,7 @@ namespace SD_CUDA_NAMESPACE {
             const auto stream     = static_cast<CUDAStream>(context.stream);
             const Vectors vectors = {{data(op.before[0]), data(op.before[1])}, data(op.norm->src[1]), data(op.norm->src[2])};
             if (vector == 4 && (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(dst)) % 16 != 0)
-                return GGML_STATUS_FAILED;  // cannot happen: ggml aligns tensors to 128 bytes, and x is no view inside a row
+                return GGML_STATUS_FAILED;
             const int batch = int(op.norm->ne[3]);
             if (vector == 4)
                 (op.silu ? launch<4, true> : launch<4, false>)(stream, x, vectors, dst, work, shape, batch, at_once);

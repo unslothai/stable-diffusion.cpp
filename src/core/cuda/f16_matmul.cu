@@ -7,12 +7,10 @@
 #include <tuple>
 #include "core/cuda/runtime.h"
 
-// Products of F16 weights, with the bias of the layer. ggml converts the input, multiplies with F16 sums, converts the
-// result back and adds the bias in a fourth pass. cuBLASLt sums in F32 and adds the bias while it writes the result.
-// GGML_CUDA_CUBLAS_EPILOGUE_FUSION=0 turns it off.
+// cuBLASLt sums in F32 and adds the bias while it writes the result; ggml sums in F16 and adds the bias in a fourth pass.
 namespace SD_CUDA_NAMESPACE {
     namespace sd_f16_matmul {
-        constexpr int64_t min_rows = 32;  // ggml has better kernels for a few rows
+        constexpr int64_t min_rows = 32;
 
         static bool enabled() {
             static const bool value = [] {
@@ -73,7 +71,6 @@ namespace SD_CUDA_NAMESPACE {
                 dst[i] = __float2half(src[i]);
         }
 
-        // One product shape on one card: cuBLASLt chooses its kernel once.
         struct Product {
             cublasLtMatmulDesc_t desc             = nullptr;
             cublasLtMatrixLayout_t layouts[3]     = {};
