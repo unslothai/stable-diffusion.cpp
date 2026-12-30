@@ -118,6 +118,13 @@ jobs:
             -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-step-number-rows"
           "$RUNNER_TEMP/test-step-number-rows"
 
+      - name: UniPC against the makers' scheduler
+        run: |
+          set -eux
+          clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include scripts/unsloth/test-unipc.cpp \
+            -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-unipc"
+          "$RUNNER_TEMP/test-unipc"
+
       - name: Metal and loader tests
         run: |
           set -eux

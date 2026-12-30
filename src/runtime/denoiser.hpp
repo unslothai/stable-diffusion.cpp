@@ -3118,6 +3118,96 @@ static std::unique_ptr<NoiseSampler> make_noise_sampler(const sd::Tensor<float>&
     return std::make_unique<IIDGaussianNoiseSampler>(x, rng);
 }
 
+// What UniPC keeps from step to step. Wan2.2 A14B samples with two experts one after the other: the second one goes on
+// with the history of the first.
+struct UniPCHistory {
+    sd::Tensor<float> x;         // the corrected latent of the last step
+    sd::Tensor<float> x0;        // the prediction of the last step
+    sd::Tensor<float> x0_older;  // and of the one before
+    float sigma       = 0.f;
+    float sigma_older = 0.f;
+    int order         = 0;  // of the last step, 0 = nothing sampled yet
+};
+
+// UniPC (https://arxiv.org/abs/2302.04867) of order 2 with B(h) = e^h - 1 and the corrector, on x0: the solver the makers
+// of Wan ship with their models, as diffusers' UniPCMultistepScheduler computes it ("bh2", lower_order_final). One
+// evaluation of the model per step.
+static sd::Tensor<float> sample_unipc(denoise_cb_t model,
+                                      sd::Tensor<float> x,
+                                      const std::vector<float>& sigmas,
+                                      bool is_flow_denoiser,
+                                      UniPCHistory* history = nullptr) {
+    // Flow models mix (1 - sigma) of the picture with sigma of noise; pure noise has no logarithm, so it is cut there.
+    auto level = [&](float sigma) { return is_flow_denoiser ? std::min(double(sigma), 1.0 - 1e-6) : double(sigma); };
+    auto alpha = [&](float sigma) { return is_flow_denoiser ? 1.0 - level(sigma) : 1.0; };
+    auto lamda = [&](float sigma) { return std::log(alpha(sigma)) - std::log(level(sigma)); };
+
+    // The step from one level to another: x * keep - move * x0 - move * (weighted differences to x0).
+    struct Step {
+        double keep, move, hh, rk;
+    };
+    auto step_to = [&](float from, float to, float older, int order) {
+        const double h = lamda(to) - lamda(from);
+        return Step{level(to) / level(from), alpha(to) * std::expm1(-h), -h, order == 2 ? (lamda(older) - lamda(from)) / h : 1.0};
+    };
+
+    UniPCHistory own;
+    UniPCHistory& last = history != nullptr ? *history : own;
+
+    const int steps = static_cast<int>(sigmas.size()) - 1;
+    for (int i = 0; i < steps; i++) {
+        const float sigma = sigmas[i];
+        if (sigma == sigmas[i + 1]) {
+            continue;
+        }
+        auto denoised_opt = model(x, sigma, i + 1);
+        if (denoised_opt.pred.empty()) {
+            return {};
+        }
+        sd::Tensor<float> x0 = std::move(denoised_opt.pred);
+        if (sigmas[i + 1] == 0.f) {
+            return x0;  // the last step has order 1: it lands on the prediction
+        }
+
+        if (last.order > 0) {
+            // Corrector: take the last step again, now that the prediction at its end is known.
+            const Step s     = step_to(last.sigma, sigma, last.sigma_older, last.order);
+            const double phi = std::expm1(s.hh) / s.hh - 1.0;
+            const double b1  = phi / std::expm1(s.hh);
+            double older     = 0.0;
+            double newest    = 0.5;
+            if (last.order == 2) {
+                const double b2 = (phi / s.hh - 0.5) * 2.0 / std::expm1(s.hh);
+                older           = (b1 - b2) / (1.0 - s.rk);
+                newest          = b1 - older;
+                older /= s.rk;
+            }
+            x = static_cast<float>(s.keep) * last.x - static_cast<float>(s.move * (1.0 - older - newest)) * last.x0 -
+                static_cast<float>(s.move * newest) * x0;
+            if (last.order == 2) {
+                x -= static_cast<float>(s.move * older) * last.x0_older;
+            }
+        }
+
+        const int order  = last.order > 0 ? 2 : 1;
+        last.x0_older    = std::move(last.x0);
+        last.sigma_older = last.sigma;
+        last.x0          = std::move(x0);
+        last.sigma       = sigma;
+        last.order       = order;
+        last.x           = std::move(x);
+
+        // Predictor.
+        const Step s       = step_to(sigma, sigmas[i + 1], last.sigma_older, order);
+        const double older = order == 2 ? 0.5 / s.rk : 0.0;
+        x                  = static_cast<float>(s.keep) * last.x - static_cast<float>(s.move * (1.0 - older)) * last.x0;
+        if (order == 2) {
+            x -= static_cast<float>(s.move * older) * last.x0_older;
+        }
+    }
+    return x;
+}
+
 // k diffusion reverse ODE: dx = (x - D(x;\sigma)) / \sigma dt; \sigma(t) = t
 static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
                                             denoise_cb_t model,
@@ -3127,7 +3217,8 @@ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
                                             float eta,
                                             bool is_flow_denoiser,
                                             const char* extra_sample_args,
-                                            std::shared_ptr<Denoiser> denoiser_for_dispatch = nullptr) {
+                                            std::shared_ptr<Denoiser> denoiser_for_dispatch = nullptr,
+                                            UniPCHistory* unipc_history                     = nullptr) {
     if (denoiser_for_dispatch) {
         if (auto sefi = std::dynamic_pointer_cast<SefiFlowDenoiser>(denoiser_for_dispatch)) {
             return sample_sefi_euler(sefi.get(), model, std::move(x));
@@ -3177,6 +3268,8 @@ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
             return sample_tcd(model, std::move(x), sigmas, *noise_sampler, eta);
         case LMS_SAMPLE_METHOD:
             return sample_lms(model, std::move(x), sigmas, extra_args);
+        case UNIPC_SAMPLE_METHOD:
+            return sample_unipc(model, std::move(x), sigmas, is_flow_denoiser, unipc_history);
         case EULER_CFG_PP_SAMPLE_METHOD:
             return sample_euler_cfg_pp(model, std::move(x), sigmas);
         case EULER_A_CFG_PP_SAMPLE_METHOD:
