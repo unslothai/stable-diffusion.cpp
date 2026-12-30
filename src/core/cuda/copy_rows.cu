@@ -6,6 +6,7 @@
 
 namespace SD_CUDA_NAMESPACE {
     namespace sd_copy_rows {
+        // The source in units of four floats: rows[0] x rows[1] x rows[2] rows, each `width` units.
         struct Layout {
             unsigned width;
             unsigned rows[2];
@@ -39,6 +40,7 @@ namespace SD_CUDA_NAMESPACE {
                     nb[last]   = src->nb[i];
                 }
             }
+            // One or two dimensions of one type: ggml uses the copy engine.
             if ((last <= 1 && node->type == GGML_TYPE_F32) || (nb[1] | nb[2] | nb[3]) % 16 != 0)
                 return false;
             *units = ggml_nelements(src) / 4;

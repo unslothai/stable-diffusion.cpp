@@ -9,8 +9,8 @@
 namespace SD_CUDA_NAMESPACE {
     namespace sd_rope_rows {
         struct Layout {
-            unsigned width, tokens, heads;
-            size_t head, token, batch;
+            unsigned width, tokens, heads;  // units of four floats per row, rows per head, heads per picture
+            size_t head, token, batch;      // distances in the source, in units
         };
 
         static bool enabled() {

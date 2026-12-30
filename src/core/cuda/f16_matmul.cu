@@ -10,7 +10,7 @@
 // cuBLASLt sums in F32 and adds the bias while it writes the result; ggml sums in F16 and adds the bias in a fourth pass.
 namespace SD_CUDA_NAMESPACE {
     namespace sd_f16_matmul {
-        constexpr int64_t min_rows = 32;
+        constexpr int64_t min_rows = 32;  // ggml has better kernels for a few rows
 
         static bool enabled() {
             static const bool value = [] {

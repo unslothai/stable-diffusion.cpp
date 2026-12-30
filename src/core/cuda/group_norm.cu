@@ -9,14 +9,14 @@ namespace SD_CUDA_NAMESPACE {
         constexpr int segment_floats    = 8192;
         constexpr int segment_threads   = 256;
         constexpr int group_threads     = 1024;
-        constexpr int64_t group_at_once = 40960;
+        constexpr int64_t group_at_once = 40960;  // up to this many values per group one block per group is faster
 
         struct Shape {
-            int channels;
-            int per_group;
-            int plane;
-            int segments;
-            int segment;
+            int channels;   // of one picture
+            int per_group;  // channels
+            int plane;      // vectors of V floats per channel
+            int segments;   // per channel
+            int segment;    // vectors
             float eps;
         };
 
@@ -204,6 +204,7 @@ namespace SD_CUDA_NAMESPACE {
                        : nullptr;
         }
 
+        // [ADD [ADD]] norm [SiLU]
         struct Operation {
             const ggml_tensor* x;
             const ggml_tensor* before[2];

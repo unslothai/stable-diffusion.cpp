@@ -4,8 +4,9 @@
 
 namespace SD_CUDA_NAMESPACE {
     namespace sd_join_rows {
-        constexpr int64_t min_units = 65536;
+        constexpr int64_t min_units = 65536;  // 1 MiB: below, ggml's own step is as fast
 
+        // One slab of the result is `first` units of the first source, then the rest from the second. A unit is four floats.
         struct Layout {
             unsigned first;
             unsigned slab;
