@@ -124,7 +124,8 @@ static std::vector<Case> all_cases() {
                 } else {
                     // Four values into a longer row: contiguous, but only on an 8-byte border.
                     x = ggml_cast(g.ctx, g.start({s[0] * s[2] * s[3] + 8, 1, 1, 1}), GGML_TYPE_F16);
-                    x = ggml_view_3d(g.ctx, x, s[0], s[2], s[3], s[0] * 2, s[0] * s[2] * 2, mode == 3 ? 0 : 8);
+                    // One product there: cublasGemmBatchedEx, which ggml calls for more, faults on such a border.
+                    x = mode == 3 ? ggml_view_3d(g.ctx, x, s[0], s[2], s[3], s[0] * 2, s[0] * s[2] * 2, 0) : ggml_view_2d(g.ctx, x, s[0], s[2] * s[3], s[0] * 2, 8);
                 }
                 auto y = ggml_mul_mat(g.ctx, w, x);
                 return mode == 1 ? ggml_add(g.ctx, y, b) : mode == 2 ? ggml_add_inplace(g.ctx, y, b) : y;
