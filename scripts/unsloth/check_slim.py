@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""check_slim.py PACKAGE TAG LLAMA_PACKAGE LLAMA_MANIFEST: a slim package on the files of the paired llama.cpp CUDA package, put together
-as Studio does it."""
+"""Checks a slim package with the ggml files of the paired llama.cpp CUDA package added beside it, as Studio does."""
 
 import json
 import os
@@ -29,7 +28,6 @@ def out(*cmd, **kw) -> str:
 
 
 def linked(path: Path) -> tuple[set[str], set[str], set[str]]:
-    """The libraries a file links, the ggml functions it needs, and all that it offers."""
     if WINDOWS:
         import pefile
 
@@ -69,7 +67,7 @@ def main() -> None:
     missing = [n for n in sonames if not (root / n).is_file()]
     names, openmp = {p.name.lower() for p in ours}, []
     offered = set().union(*(linked(p)[2] for p in [*ours, *(root / n for n in sonames if n not in missing)]))
-    # The PC has what llama.cpp's CUDA file links, and the driver.
+    # What a PC has: the driver, and what llama.cpp's CUDA file links.
     cuda = {"libcuda.so.1", "nvcuda.dll"} | linked(next(p for p in root.iterdir() if re.match(r"(lib)?ggml-cuda", p.name)))[0]
     for p in ours:
         libraries, need, _ = linked(p)
@@ -92,7 +90,7 @@ def main() -> None:
             newest = max(tuple(int(x) for x in v.split(".")) for v in re.findall(r"GLIBC_([\d.]+)", out("objdump", "-T", p)))
             if newest > limit:
                 sys.exit(f"ERROR: {p.name} needs glibc {newest}, over {info['min_os']}")
-        # The runner has no driver: the toolkit's stub stands in for it and reports no card.
+        # The runner has no driver: the toolkit's stub stands in and reports no card.
         (work / "nodriver").mkdir()
         (work / "nodriver" / "libcuda.so.1").symlink_to(Path(env["CUDA_PATH"]) / "lib/stubs/libcuda.so")
         env["LD_LIBRARY_PATH"] = f"{work / 'nodriver'}:{env.get('LD_LIBRARY_PATH', '')}"

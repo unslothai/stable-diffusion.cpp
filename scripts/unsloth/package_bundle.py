@@ -164,7 +164,6 @@ def _bundle_info() -> dict | None:
         "toolkit": os.environ.get("TOOLKIT", "").strip() or None,
     }
     info.update(cuda_profile_info(_env("ARCHS"), os.environ.get("SMS", "")))
-    # The pairing fields of a slim package (unsloth-sd-prebuilt-slim.yml).
     info.update(json.loads(os.environ.get("SLIM_INFO") or "{}"))
     return info
 

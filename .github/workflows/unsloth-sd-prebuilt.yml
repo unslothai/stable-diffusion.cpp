@@ -1367,14 +1367,12 @@ jobs:
           pattern: sd-*-bin-*
           merge-multiple: true
 
-      # unsloth-sd-prebuilt-slim.yml builds the same source on llama.cpp's ggml.
       - name: Download the source
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: ${{ needs.resolve.outputs.source_artifact }}
           path: dist
 
-      # The per-GPU-family CUDA bundles (sd-<tag>-linux-x64-cuda12-older and the like).
       - name: Download split CUDA bundles
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:

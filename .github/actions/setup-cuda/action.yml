@@ -11,15 +11,12 @@ inputs:
 runs:
   using: composite
   steps:
-    # Component tables copied from unslothai/llama.cpp's unsloth-cuda-linux-setup and unsloth-cuda-windows-setup, so
-    # both projects link the sonames Studio already resolves for llama-server. nvrtc: cudnn-frontend's headers
-    # include nvrtc.h (it dlopens libnvrtc itself, so nothing links it).
+    # Tables as in unslothai/llama.cpp's CUDA setup, so both link the same sonames. nvrtc is for cudnn-frontend's nvrtc.h; nothing links libnvrtc.
     - name: Toolkit (Linux)
       if: runner.os == 'Linux'
       shell: bash
       env:
         CUDA_VERSION: ${{ inputs.version }}
-        # NVIDIA's name for the platform in the redist tree.
         NV_ARCH: ${{ runner.arch == 'ARM64' && 'sbsa' || 'x86_64' }}
       run: |
         set -eux
@@ -72,7 +69,7 @@ runs:
           if ($LASTEXITCODE -ne 0) { throw "extract failed: $name" }
           robocopy (Join-Path $stage $name) $prefix /E /NFL /NDL /NJH /NJS /NP | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "copy failed: $name ($LASTEXITCODE)" }
-          # Cleanup only frees disk; a held-open file here once failed the job and dropped the CUDA 13 assets.
+          # Cleanup only frees disk and must not fail the job: a held-open file once did.
           for ($i = 1; $i -le 3; $i++) {
             $left = @($zip, (Join-Path $stage $name)) | Where-Object { Test-Path $_ }
             if (-not $left) { break }
@@ -89,8 +86,7 @@ runs:
         "CUDA_PATH_V$($line.Replace('.', '_'))=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         exit 0
 
-    # ccache-action unpacks its Windows binary with unzip, which windows-2022 image 20261213 no longer
-    # has on that shell's PATH. Same version and binary as the action's, unpacked with Windows' tar.
+    # ccache-action unzips its Windows binary, which windows-2022 image 20261213 no longer has on PATH: same binary, unpacked with tar.
     - name: ccache (Windows)
       if: runner.os == 'Windows'
       shell: pwsh

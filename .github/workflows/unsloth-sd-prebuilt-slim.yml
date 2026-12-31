@@ -3,11 +3,7 @@
 
 name: Unsloth SD prebuilt (slim, on llama.cpp's ggml)
 
-# sd-cli and sd-server without ggml: Studio links the ggml files of its installed llama.cpp CUDA package beside them.
-# Built from the source archive of a full release, one prerelease <full tag>-slim-<ggml tree> per pair.
-
 on:
-  # Finds new llama.cpp releases, a new pin in Studio, and builds that failed. Ends in seconds when there is nothing new.
   schedule:
     - cron: '41 * * * *'
   repository_dispatch:
@@ -36,7 +32,7 @@ on:
 permissions:
   contents: read
 
-# GitHub keeps only the newest waiting run of a group, so each announced llama.cpp release has its own.
+# GitHub keeps only the newest pending run of a group: one group per llama.cpp release.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.client_payload.llama_tag || github.event_name }}
   cancel-in-progress: false
@@ -44,8 +40,7 @@ concurrency:
 env:
   REPO: unslothai/stable-diffusion.cpp
   LLAMA_REPO: unslothai/llama.cpp
-  # Studio takes the slim package only for these cards: measured at least as fast as the full one. Empty = not built.
-  # Linux cuda12 is not compared yet (the full package runs with cuDNN there), Windows cuda12 is not measured.
+  # Cards where Studio takes slim: measured at least as fast as full. Empty = not built (cuda12 not measured yet).
   FAST_SMS: '{"linux-cuda13": "86 89 100 120", "windows-cuda13": "86 89 100 120", "linux-cuda12": "", "windows-cuda12": ""}'
   RUNNERS: >-
     {"linux-x64": {"runner": "ubuntu-22.04", "min_os": "glibc-2.35"},
@@ -92,7 +87,7 @@ jobs:
           if [ "$REBUILD" != true ] && [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)" = false ]; then
             stop "$TAG is published: nothing to build."
           fi
-          # Reads the archive only up to ggml/include (1.5 of 18 MB). The release's git tag does not have the merged ggml.
+          # Reads the archive only up to ggml/include: the release's git tag lacks the merged ggml.
           EXT="$({ gh release download "$LT" --repo "$LLAMA_REPO" --pattern "llama.cpp-source-commit-$LLAMA_COMMIT.tar.gz" --output - | tar -tz \
             | awk '/\/ggml\/include\/ggml-ext\.h$/ {print "yes"; exit} /\/ggml\/include\/./ {seen = 1; next} seen {print "no"; exit}'; } 2>/dev/null || true)"
           [ -n "$EXT" ] || { echo "cannot read the source archive of $LT" >&2; exit 1; }
@@ -100,7 +95,7 @@ jobs:
           gh release download "$FULL" --repo "$REPO" --pattern sd-prebuilt-manifest.json
           gh release view "$FULL" --repo "$REPO" --json assets --jq '.assets[].name' | grep -xF "sd-source-$FULL.tar.gz" >/dev/null \
             || stop "$FULL is older than the slim packages, it has no source archive: nothing to build."
-          # One file per system and CUDA line: the full release's portable packages, which hold code for every card.
+          # Portable packages only: they hold code for every card.
           MATRIX="$(jq -c --argjson fast "$FAST_SMS" --argjson runners "$RUNNERS" '[.assets[] | select(.coverage_class == "portable")
             | . + {fast_sms: $fast["\(.os)-\(.runtime_line)"]} + $runners["\(.os)-\(.arch)"] | select(.fast_sms != "")]' sd-prebuilt-manifest.json)"
           {
@@ -127,7 +122,7 @@ jobs:
       LT: ${{ needs.resolve.outputs.llama_tag }}
       COMMIT: ${{ needs.resolve.outputs.commit }}
       CUDA_ARCHS: ${{ matrix.cuda_architectures }}
-      # Without its preprocessor, which sees only the first card's code: see unsloth-sd-prebuilt.yml.
+      # Depend mode skips ccache's preprocessor, which sees only the first card's code: see unsloth-sd-prebuilt.yml.
       CCACHE_DEPEND: '1'
     steps:
       - name: Checkout (tooling)
@@ -221,7 +216,6 @@ jobs:
           python tooling/scripts/unsloth/package_bundle.py
 
       - name: Verify every PE in the bundle is signed
-        # Forks have no signing secrets: the signing step leaves their files as they are.
         if: matrix.os == 'windows' && github.repository_owner == 'unslothai'
         shell: pwsh
         run: |
@@ -246,7 +240,7 @@ jobs:
     name: Assemble metadata + publish
     needs: [resolve, build]
     runs-on: ubuntu-22.04
-    # An automatic run and one started by hand can build the same pair: one publishes at a time.
+    # Automatic and manual runs can build the same pair: publish one at a time.
     concurrency: { group: "slim-publish-${{ needs.resolve.outputs.tag }}", cancel-in-progress: false }
     permissions:
       contents: write
@@ -297,7 +291,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Issues are switched off here; a mention in a comment on the commit sends a mail too. Once per commit, not on every retry.
+      # Issues are off here, so alert by commit comment (a mention mails too); once per commit, not per retry.
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.resolve.outputs.tag }}
