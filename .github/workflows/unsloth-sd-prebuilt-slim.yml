@@ -7,9 +7,9 @@ name: Unsloth SD prebuilt (slim, on llama.cpp's ggml)
 # Built from the source archive of a full release, one prerelease <full tag>-slim-<ggml tree> per pair.
 
 on:
-  # Backstop: a missed llama.cpp release, a new pin in Studio, another try for a build that failed.
+  # Finds new llama.cpp releases, a new pin in Studio, and builds that failed. Ends in seconds when there is nothing new.
   schedule:
-    - cron: '41 3 * * *'
+    - cron: '41 * * * *'
   repository_dispatch:
     types: [llama-published]
   workflow_run:
@@ -88,14 +88,15 @@ jobs:
           TREE="$(jq -r .ggml_tree llama-prebuilt-manifest.json)"
           LLAMA_COMMIT="$(jq -r .source_commit llama-prebuilt-manifest.json)"
           for h in "$TREE" "$LLAMA_COMMIT"; do [[ "$h" =~ ^[0-9a-f]{40}$ ]] || { echo "refusing '$h' of $LT" >&2; exit 1; }; done
-          gh release download "$LT" --repo "$LLAMA_REPO" --pattern "llama.cpp-source-commit-$LLAMA_COMMIT.tar.gz" --output llama.tar.gz
-          tar -tzf llama.tar.gz > files.txt
-          grep -q '/ggml/include/ggml-ext.h$' files.txt || stop "llama.cpp $LT has no ggml-ext.h yet: nothing to build."
-
           TAG="$FULL-slim-${TREE:0:12}"
           if [ "$REBUILD" != true ] && [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)" = false ]; then
             stop "$TAG is published: nothing to build."
           fi
+          # Reads the archive only up to ggml/include (1.5 of 18 MB). The release's git tag does not have the merged ggml.
+          EXT="$({ gh release download "$LT" --repo "$LLAMA_REPO" --pattern "llama.cpp-source-commit-$LLAMA_COMMIT.tar.gz" --output - | tar -tz \
+            | awk '/\/ggml\/include\/ggml-ext\.h$/ {print "yes"; exit} /\/ggml\/include\/./ {seen = 1; next} seen {print "no"; exit}'; } 2>/dev/null || true)"
+          [ -n "$EXT" ] || { echo "cannot read the source archive of $LT" >&2; exit 1; }
+          [ "$EXT" = yes ] || stop "llama.cpp $LT has no ggml-ext.h yet: nothing to build."
           gh release download "$FULL" --repo "$REPO" --pattern sd-prebuilt-manifest.json
           gh release view "$FULL" --repo "$REPO" --json assets --jq '.assets[].name' | grep -xF "sd-source-$FULL.tar.gz" >/dev/null \
             || stop "$FULL is older than the slim packages, it has no source archive: nothing to build."

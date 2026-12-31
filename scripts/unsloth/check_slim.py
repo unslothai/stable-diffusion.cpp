@@ -55,7 +55,7 @@ def main() -> None:
     root = work / "slim" / package.stem
     ours = [p for p in sorted(root.iterdir()) if p.name not in NOTICES]
     cpu = {p.name for p in ours if re.match(r"(lib)?ggml-cpu", p.name)}
-    if {p.name for p in ours} - cpu != PROGRAMS or not cpu:
+    if {p.name for p in ours} - cpu - {"vcomp140.dll"} != PROGRAMS or not cpu:
         sys.exit(f"ERROR: unexpected contents: {[p.name for p in ours]}")
 
     info = json.loads((root / "UNSLOTH_PREBUILT_INFO.json").read_text())
@@ -67,6 +67,7 @@ def main() -> None:
             shutil.copy2(p, root / p.name)
     sonames = info["requires_ggml_sonames"]
     missing = [n for n in sonames if not (root / n).is_file()]
+    names, openmp = {p.name.lower() for p in ours}, []
     offered = set().union(*(linked(p)[2] for p in [*ours, *(root / n for n in sonames if n not in missing)]))
     # The PC has what llama.cpp's CUDA file links, and the driver.
     cuda = {"libcuda.so.1", "nvcuda.dll"} | linked(next(p for p in root.iterdir() if re.match(r"(lib)?ggml-cuda", p.name)))[0]
@@ -75,6 +76,10 @@ def main() -> None:
         host = {n for n in libraries if re.match(r"(lib)?(cu|nv)", n)}
         print(f"{p.name}: {len(need)} functions of ggml, links {sorted(host)}")
         missing += [f"{p.name}: {n}" for n in sorted(need - offered) + sorted(host - cuda)]
+        openmp += [f"{p.name}: {n}" for n in libraries if re.match(r"(vc|lib)omp.*\.dll", n, re.I) and n.lower() not in names]
+    # Not from the llama.cpp package or the runner's System32: a PC may lack it.
+    if openmp:
+        sys.exit("ERROR: the package lacks its own OpenMP library\n" + "\n".join(openmp))
     if missing:
         sys.exit("ERROR: the llama.cpp package lacks\n" + "\n".join(missing))
 

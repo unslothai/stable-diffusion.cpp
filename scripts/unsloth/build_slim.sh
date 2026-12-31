@@ -38,4 +38,8 @@ cmake --build "$OUT/sd" -j "${JOBS:-3}" --target sd-cli sd-server
 mkdir -p "$OUT/bin"
 shopt -s nullglob
 cp "$OUT"/sd/bin/{sd-cli,sd-server}* "$OUT"/sd/bin/*stable-diffusion.{so,dll} "$OUT"/prefix/bin/*ggml-cpu*.{so,dll} "$OUT/bin/"
+if [ "${OS:-}" = Windows_NT ]; then
+  # The OpenMP library cl links into ggml-cpu*.dll, from the folder Microsoft allows to pass on.
+  cp "$(cygpath -u "${VCToolsRedistDir:?}")"/x64/Microsoft.VC*.OpenMP/vcomp140.dll "$OUT/bin/"
+fi
 ls -la "$OUT/bin"
