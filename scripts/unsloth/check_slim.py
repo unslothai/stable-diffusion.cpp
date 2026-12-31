@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright 2026-present the Unsloth AI Inc. team.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 """check_slim.py PACKAGE TAG LLAMA_PACKAGE LLAMA_MANIFEST: a slim package on the files of the paired llama.cpp CUDA package, put together
 as Studio does it."""
