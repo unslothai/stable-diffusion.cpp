@@ -24,11 +24,15 @@ if(SD_CUDA)
     enable_language(CUDA)
     sd_cuda_sources(cuda CUDA)
     set(SD_CUDA_ONLY_SOURCES sage_attention.cu sol_attention.cu)
-    # The channel norm of the video decoders is in ggml-patches/0007, the BF16 products of Q8_0 files in 0063; an
-    # installed or unpatched ggml lacks both.
-    if(SD_USE_SYSTEM_GGML OR NOT EXISTS "${SD_GGML_SOURCE_DIR}/src/ggml-cuda/norm-channel.cu")
-        list(APPEND SD_CUDA_ONLY_SOURCES norm_channel.cu q8_0_bf16.cu)
-        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/registration_cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS SD_CUDA_NORM_CHANNEL SD_CUDA_Q8_0_BF16)
+    # These kernels are in ggml-patches: the channel norm of the video decoders and the group norm in 0007, the BF16
+    # products of Q8_0 files in 0063, F16 products with a bias in 0003, row copies in 0001, attention over 1024 to 2048
+    # tokens in 0002. An installed or unpatched ggml lacks them. The positions and joins make up for steps that are
+    # slower there.
+    if(SD_CUDA_OWN_KERNELS)
+        list(APPEND SD_CUDA_ONLY_SOURCES norm_channel.cu q8_0_bf16.cu group_norm.cu f16_matmul.cu copy_rows.cu join_rows.cu rope_rows.cu add_bias.cu)
+        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/registration_cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS SD_CUDA_NORM_CHANNEL SD_CUDA_Q8_0_BF16 SD_CUDA_OWN_KERNELS)
+        target_link_libraries(${SD_CUDA_TARGET} PRIVATE CUDA::cublasLt)
+        target_link_libraries(${SD_LIB} PRIVATE CUDA::cublasLt)
     endif()
     target_sources(${SD_CUDA_TARGET} PRIVATE ${SD_CUDA_ONLY_SOURCES})
     set_source_files_properties(${SD_CUDA_ONLY_SOURCES} PROPERTIES COMPILE_OPTIONS "--use_fast_math")

@@ -229,4 +229,17 @@ default on CUDA. Each gives the same output bit for bit as the ops it replaces, 
 | Channel RMS norm of the Wan-style VAE computed in place, without the two relayout copies around it (large layers only, so mostly untiled decodes; `=2` forces it at every size) | Qwen-Image, Qwen-Image-2.1, Wan VAE | `GGML_CUDA_NORM_CHANNEL` |
 | `x*s + y (+ z)` elementwise chains (adaLN modulate, gated residual) in one pass | most DiTs | `GGML_CUDA_FUSE_MUL_ADD` |
 
+A build on the ggml of an installed llama.cpp (`SD_USE_SYSTEM_GGML=ON`), or on our ggml without the patches, has its own
+CUDA kernels for the largest of these steps. `=0` turns a kernel off. Pictures differ slightly from a build with the
+patches:
+
+| what | file in `src/core/cuda` | switch |
+|---|---|---|
+| GroupNorm with the additions before it, the per-channel affine and the SiLU after it | `group_norm.cu`, `add_bias.cu` | `GGML_CUDA_GROUP_NORM_PAR` |
+| Products of F16 weights, summed in F32, with the bias of the layer | `f16_matmul.cu` | `GGML_CUDA_CUBLAS_EPILOGUE_FUSION` |
+| Copies of permuted tensors with whole rows, casts to F16, and the scale of the attention's values before the cast | `copy_rows.cu` | `GGML_CUDA_CPY_ROWS` |
+| Rotary positions of query and key with the scale and the cast to F16 after them | `rope_rows.cu` | `GGML_CUDA_CPY_ROWS` |
+| Joining two tensors | `join_rows.cu` | `GGML_CUDA_CONCAT_ROWS` |
+| Attention over 768 to 2048 tokens with 128 values per head (RTX 30 and newer) | `cute_attention.cu` | `GGML_CUDA_FA_LONGSEQ` |
+
 Convolutions on a batch of one (and the Wan VAE's single-frame 2D convolutions) also skip relayout copies that move no data.
