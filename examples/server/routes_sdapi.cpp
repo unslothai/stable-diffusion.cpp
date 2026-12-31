@@ -75,6 +75,8 @@ static enum sample_method_t get_sdapi_sample_method(std::string name) {
         {"k_res_multistep", RES_MULTISTEP_SAMPLE_METHOD},
         {"res 2s", RES_2S_SAMPLE_METHOD},
         {"k_res_2s", RES_2S_SAMPLE_METHOD},
+        {"unipc", UNIPC_SAMPLE_METHOD},
+        {"uni_pc", UNIPC_SAMPLE_METHOD},
         {"euler_cfg_pp", EULER_CFG_PP_SAMPLE_METHOD},
         {"k_euler_cfg_pp", EULER_CFG_PP_SAMPLE_METHOD},
         {"euler_a_cfg_pp", EULER_CFG_PP_SAMPLE_METHOD},

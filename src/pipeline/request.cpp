@@ -37,6 +37,7 @@ namespace sd::pipeline {
         "DPM++ (2M) SDE",
         "DPM++ (2M) SDE BT",
         "LMS",
+        "UniPC",
     };
 
     static_assert(SAMPLE_METHOD_COUNT == sizeof(sampling_methods_str) / sizeof(sampling_methods_str[0]),

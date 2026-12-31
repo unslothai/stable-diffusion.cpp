@@ -2002,6 +2002,7 @@ namespace sd::pipeline {
 
         sd::Tensor<float> x_t   = latents.init_latent;
         sd::Tensor<float> noise = sd::Tensor<float>::randn_like(x_t, sd->rng);
+        UniPCHistory unipc_history;
 
         if (plan.high_noise_sample_steps > 0) {
             if (sd->get_cancel_flag() == SD_CANCEL_ALL) {
@@ -2042,7 +2043,8 @@ namespace sd::pipeline {
                                                        static_cast<float>(request.fps),
                                                        request.cache_params,
                                                        true,
-                                                       latents.video_positions);
+                                                       latents.video_positions,
+                                                       &unipc_history);
             int64_t sampling_end          = ggml_time_ms();
             if (x_t_sampled.empty()) {
                 LOG_ERROR("sampling(high noise) failed after %.2fs", (sampling_end - sampling_start) * 1.0f / 1000);
@@ -2091,7 +2093,8 @@ namespace sd::pipeline {
                                                     static_cast<float>(request.fps),
                                                     request.cache_params,
                                                     plan.high_noise_sample_steps <= 0,
-                                                    latents.video_positions);
+                                                    latents.video_positions,
+                                                    &unipc_history);
         host_release.reset();
 
         int64_t sampling_end = ggml_time_ms();
