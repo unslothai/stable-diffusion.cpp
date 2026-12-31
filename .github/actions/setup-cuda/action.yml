@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026-present the Unsloth AI Inc. team.
+name: Set up CUDA
+description: The CUDA toolkit out of NVIDIA's redist archives, on Windows also a ccache binary.
+
+inputs:
+  version:
+    description: 12.8.0 or 13.3
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Tables as in unslothai/llama.cpp's CUDA setup, so both link the same sonames. nvrtc is for cudnn-frontend's nvrtc.h; nothing links libnvrtc.
+    - name: Toolkit (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        CUDA_VERSION: ${{ inputs.version }}
+        NV_ARCH: ${{ runner.arch == 'ARM64' && 'sbsa' || 'x86_64' }}
+      run: |
+        set -eux
+        case "$CUDA_VERSION" in
+          12.8.0) COMPONENTS="cuda_cudart:12.8.90 cuda_nvcc:12.8.93 cuda_nvrtc:12.8.93 libcublas:12.8.4.1 cuda_nvtx:12.8.90 cuda_profiler_api:12.8.90 cuda_cccl:12.8.90" ;;
+          13.3)   COMPONENTS="cuda_crt:13.3.33 cuda_cudart:13.3.29 cuda_nvcc:13.3.33 cuda_nvrtc:13.3.33 libcublas:13.5.1.27 libnvvm:13.3.33 cuda_nvtx:13.3.29 cuda_profiler_api:13.3.27 cccl:13.3.3.3.1" ;;
+          *) echo "no redist component table for CUDA $CUDA_VERSION" >&2; exit 1 ;;
+        esac
+        PREFIX="$HOME/cuda-$CUDA_VERSION"
+        mkdir -p "$PREFIX"
+        BASE="https://developer.download.nvidia.com/compute/cuda/redist"
+        for cv in $COMPONENTS; do
+          comp="${cv%:*}"; ver="${cv#*:}"
+          name="${comp}-linux-${NV_ARCH}-${ver}-archive"
+          curl -fsSL --retry 3 -o comp.tar.xz "$BASE/${comp}/linux-${NV_ARCH}/${name}.tar.xz"
+          tar -xf comp.tar.xz
+          cp -a "${name}/." "$PREFIX"/
+          rm -rf comp.tar.xz "${name}"
+        done
+        ln -sfn lib "$PREFIX/lib64"
+        {
+          echo "CUDA_PATH=$PREFIX"
+          echo "CUDA_HOME=$PREFIX"
+          echo "LD_LIBRARY_PATH=$PREFIX/lib:${LD_LIBRARY_PATH:-}"
+        } >> "$GITHUB_ENV"
+        echo "$PREFIX/bin" >> "$GITHUB_PATH"
+        "$PREFIX/bin/nvcc" --version
+
+    - name: Toolkit (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        switch ("${{ inputs.version }}") {
+          '12.8.0' { $components = @('cuda_cudart:12.8.57', 'cuda_nvcc:12.8.61', 'cuda_nvrtc:12.8.61', 'libcublas:12.8.3.14', 'cuda_nvtx:12.8.55', 'cuda_profiler_api:12.8.55', 'cuda_cccl:12.8.55', 'visual_studio_integration:12.8.55') }
+          '13.3'   { $components = @('cuda_crt:13.3.33', 'cuda_cudart:13.3.29', 'cuda_nvcc:13.3.33', 'cuda_nvrtc:13.3.33', 'libcublas:13.5.1.27', 'libnvvm:13.3.33', 'cuda_nvtx:13.3.29', 'cuda_profiler_api:13.3.27', 'cccl:13.3.3.3.1', 'visual_studio_integration:13.3.27') }
+          default  { throw "no redist component table for CUDA ${{ inputs.version }}" }
+        }
+        $line = "${{ inputs.version }}" -replace '^(\d+\.\d+).*$', '$1'
+        $prefix = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$line"
+        $stage = Join-Path $env:RUNNER_TEMP 'cuda-redist'
+        New-Item -ItemType Directory -Force -Path $prefix, $stage | Out-Null
+        foreach ($cv in $components) {
+          $comp, $ver = $cv.Split(':')
+          $name = "$comp-windows-x86_64-$ver-archive"
+          $zip = Join-Path $stage "$name.zip"
+          curl.exe -fsSL --retry 3 -o $zip "https://developer.download.nvidia.com/compute/cuda/redist/$comp/windows-x86_64/$name.zip"
+          if ($LASTEXITCODE -ne 0) { throw "download failed: $name" }
+          tar.exe -xf $zip -C $stage
+          if ($LASTEXITCODE -ne 0) { throw "extract failed: $name" }
+          robocopy (Join-Path $stage $name) $prefix /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "copy failed: $name ($LASTEXITCODE)" }
+          # Cleanup only frees disk and must not fail the job: a held-open file once did.
+          for ($i = 1; $i -le 3; $i++) {
+            $left = @($zip, (Join-Path $stage $name)) | Where-Object { Test-Path $_ }
+            if (-not $left) { break }
+            try { Remove-Item -Recurse -Force $left -ErrorAction Stop; break }
+            catch {
+              if ($i -lt 3) { Start-Sleep -Seconds 5 }
+              else { Write-Warning "staging cleanup left $name behind: $_" }
+            }
+          }
+        }
+        "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        "CUDA_PATH=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "CUDA_HOME=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "CUDA_PATH_V$($line.Replace('.', '_'))=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        exit 0
+
+    # ccache-action unzips its Windows binary, which windows-2022 image 20261213 no longer has on PATH: same binary, unpacked with tar.
+    - name: ccache (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $name = 'ccache-4.13.3-windows-x86_64'
+        $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+        curl.exe -fsSL --retry 3 -o $zip "https://github.com/ccache/ccache/releases/download/v4.13.3/$name.zip"
+        if ($LASTEXITCODE -ne 0) { throw "download failed: $name" }
+        $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash
+        if ($sha -ne 'f445bf8a01d056461a8ce55972cf36d01d5ba009656d7e935d06c5a36927311e') { throw "unexpected SHA256 of ${name}: $sha" }
+        & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:RUNNER_TEMP
+        if ($LASTEXITCODE -ne 0) { throw "extract failed: $name" }
+        $dir = Join-Path $env:RUNNER_TEMP $name
+        & "$dir\ccache.exe" --version
+        if ($LASTEXITCODE -ne 0) { throw 'ccache does not start' }
+        $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
