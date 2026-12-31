@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026-present the Unsloth AI Inc. team.
+
+name: Unsloth SD prebuilt (slim, on llama.cpp's ggml)
+
+# sd-cli and sd-server without ggml: Studio links the ggml files of its installed llama.cpp CUDA package beside them.
+# Built from the source archive of a full release, one prerelease <full tag>-slim-<ggml tree> per pair.
+
+on:
+  # Backstop: a missed llama.cpp release, a new pin in Studio, another try for a build that failed.
+  schedule:
+    - cron: '41 3 * * *'
+  repository_dispatch:
+    types: [llama-published]
+  workflow_run:
+    workflows: ['Unsloth SD prebuilt (CPU/Apple/CUDA/Vulkan)']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      full_tag:
+        description: 'Full release of this repo to build (blank = the one Studio installs)'
+        default: ''
+        required: false
+        type: string
+      llama_tag:
+        description: 'unslothai/llama.cpp release to pair with (blank = newest)'
+        default: ''
+        required: false
+        type: string
+      publish:
+        description: 'Publish a release (off = build and test, artifacts only)'
+        default: false
+        required: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# GitHub keeps only the newest waiting run of a group, so each announced llama.cpp release has its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.client_payload.llama_tag || github.event_name }}
+  cancel-in-progress: false
+
+env:
+  REPO: unslothai/stable-diffusion.cpp
+  LLAMA_REPO: unslothai/llama.cpp
+  # Studio takes the slim package only for these cards: measured at least as fast as the full one. Empty = not built.
+  # Linux cuda12 is not compared yet (the full package runs with cuDNN there), Windows cuda12 is not measured.
+  FAST_SMS: '{"linux-cuda13": "86 89 100 120", "windows-cuda13": "86 89 100 120", "linux-cuda12": "", "windows-cuda12": ""}'
+  RUNNERS: >-
+    {"linux-x64": {"runner": "ubuntu-22.04", "min_os": "glibc-2.35"},
+     "linux-arm64": {"runner": "ubuntu-24.04-arm", "min_os": "glibc-2.39"},
+     "windows-x64": {"runner": "windows-2022"}}
+
+jobs:
+  resolve:
+    name: Resolve source + llama.cpp pairing
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.r.outputs.matrix }}
+      tag: ${{ steps.r.outputs.tag }}
+      full_tag: ${{ steps.r.outputs.full_tag }}
+      upstream_tag: ${{ steps.r.outputs.upstream_tag }}
+      commit: ${{ steps.r.outputs.commit }}
+      llama_tag: ${{ steps.r.outputs.llama_tag }}
+      llama_commit: ${{ steps.r.outputs.llama_commit }}
+      ggml_tree: ${{ steps.r.outputs.ggml_tree }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FULL: ${{ inputs.full_tag }}
+      LT: ${{ inputs.llama_tag || github.event.client_payload.llama_tag }}
+      REBUILD: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish }}
+    steps:
+      - name: Resolve
+        id: r
+        run: |
+          set -euo pipefail
+          latest() { gh api "repos/$1/releases/latest" --jq .tag_name; }
+          stop() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          [ -n "$LT" ] || LT="$(latest "$LLAMA_REPO")"
+          # After a full release that one, before Studio's pin moves to it.
+          if [ -z "$FULL" ] && [ "$GITHUB_EVENT_NAME" = workflow_run ]; then FULL="$(latest "$REPO")"; fi
+          [ -n "$FULL" ] || FULL="$(gh api repos/unslothai/unsloth/contents/studio/install_sd_cpp_prebuilt.py -H 'Accept: application/vnd.github.raw' \
+            | sed -n 's/^DEFAULT_TAG = "\(.*\)"$/\1/p')"
+          for t in "$FULL" "$LT"; do [[ "$t" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "refusing tag '$t'" >&2; exit 1; }; done
+
+          gh release download "$LT" --repo "$LLAMA_REPO" --pattern llama-prebuilt-manifest.json
+          TREE="$(jq -r .ggml_tree llama-prebuilt-manifest.json)"
+          LLAMA_COMMIT="$(jq -r .source_commit llama-prebuilt-manifest.json)"
+          for h in "$TREE" "$LLAMA_COMMIT"; do [[ "$h" =~ ^[0-9a-f]{40}$ ]] || { echo "refusing '$h' of $LT" >&2; exit 1; }; done
+          gh release download "$LT" --repo "$LLAMA_REPO" --pattern "llama.cpp-source-commit-$LLAMA_COMMIT.tar.gz" --output llama.tar.gz
+          tar -tzf llama.tar.gz > files.txt
+          grep -q '/ggml/include/ggml-ext.h$' files.txt || stop "llama.cpp $LT has no ggml-ext.h yet: nothing to build."
+
+          TAG="$FULL-slim-${TREE:0:12}"
+          if [ "$REBUILD" != true ] && [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)" = false ]; then
+            stop "$TAG is published: nothing to build."
+          fi
+          gh release download "$FULL" --repo "$REPO" --pattern sd-prebuilt-manifest.json
+          gh release view "$FULL" --repo "$REPO" --json assets --jq '.assets[].name' | grep -xF "sd-source-$FULL.tar.gz" >/dev/null \
+            || stop "$FULL is older than the slim packages, it has no source archive: nothing to build."
+          # One file per system and CUDA line: the full release's portable packages, which hold code for every card.
+          MATRIX="$(jq -c --argjson fast "$FAST_SMS" --argjson runners "$RUNNERS" '[.assets[] | select(.coverage_class == "portable")
+            | . + {fast_sms: $fast["\(.os)-\(.runtime_line)"]} + $runners["\(.os)-\(.arch)"] | select(.fast_sms != "")]' sd-prebuilt-manifest.json)"
+          {
+            echo "matrix=$MATRIX"; echo "tag=$TAG"; echo "full_tag=$FULL"; echo "llama_tag=$LT"; echo "llama_commit=$LLAMA_COMMIT"; echo "ggml_tree=$TREE"
+            jq -r '"upstream_tag=\(.upstream_tag)\ncommit=\(.source_commit)"' sd-prebuilt-manifest.json
+          } >> "$GITHUB_OUTPUT"
+          echo "$TAG: source of $FULL on the ggml of $LT, $(jq -r 'map(.name) | join(", ")' <<<"$MATRIX")" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: ${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.runtime_line }}
+    needs: resolve
+    if: needs.resolve.outputs.matrix != ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    environment: ${{ matrix.os == 'windows' && 'release-signing' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.matrix || '[]') }}
+    defaults:
+      run: { shell: bash }
+    env:
+      FULL: ${{ needs.resolve.outputs.full_tag }}
+      LT: ${{ needs.resolve.outputs.llama_tag }}
+      COMMIT: ${{ needs.resolve.outputs.commit }}
+      CUDA_ARCHS: ${{ matrix.cuda_architectures }}
+      # Without its preprocessor, which sees only the first card's code: see unsloth-sd-prebuilt.yml.
+      CCACHE_DEPEND: '1'
+    steps:
+      - name: Checkout (tooling)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with: { path: tooling, persist-credentials: false }
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with: { python-version: '3.11' }
+
+      - name: Download both sources and the paired llama.cpp package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LLAMA_COMMIT: ${{ needs.resolve.outputs.llama_commit }}
+        run: |
+          set -euxo pipefail
+          gh release download "$FULL" --repo "$REPO" --pattern "sd-source-$FULL.tar.gz" --output src.tar.gz
+          gh release download "$LT" --repo "$LLAMA_REPO" --pattern "llama.cpp-source-commit-$LLAMA_COMMIT.tar.gz" --output llama.tar.gz
+          gh release download "$LT" --repo "$LLAMA_REPO" --dir llama_package --pattern llama-prebuilt-manifest.json \
+            --pattern "app-$LT-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.runtime_line }}-portable.*"
+          mkdir src llama_src
+          tar -xzf src.tar.gz -C src
+          tar -xzf llama.tar.gz -C llama_src --strip-components=1 --wildcards '*/ggml/*'
+
+      - name: Toolchain (Linux)
+        if: matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ${{ matrix.arch == 'arm64' && 'g++-14' || '' }}
+
+      - name: Toolchain (Windows)
+        if: matrix.os == 'windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1.13.0
+
+      - name: Install CUDA toolkit ${{ matrix.toolkit }} (NVIDIA redist)
+        uses: ./tooling/.github/actions/setup-cuda
+        with: { version: "${{ matrix.toolkit }}" }
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+        with:
+          key: slim-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.runtime_line }}
+          install: ${{ matrix.os == 'windows' && 'detect' || 'binary' }}
+          max-size: 1G
+
+      - name: Build
+        env:
+          VERSION: ${{ env.FULL }}
+          GGML_CC: ${{ matrix.arch == 'arm64' && 'gcc-14' || '' }}
+          GGML_CXX: ${{ matrix.arch == 'arm64' && 'g++-14' || '' }}
+        run: bash tooling/scripts/unsloth/build_slim.sh src llama_src build
+
+      - name: Sign Windows binaries
+        if: matrix.os == 'windows'
+        uses: ./tooling/.github/actions/sign-windows
+        with:
+          path: build/bin
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-account: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          azure-certificate-profile: ${{ secrets.AZURE_CERTIFICATE_PROFILE_NAME }}
+
+      - name: Package
+        env:
+          BIN_DIR: build/bin
+          OUT_DIR: dist
+          TAG: ${{ env.FULL }}
+          LABEL: ${{ matrix.label }}-slim
+          PROFILE: ${{ matrix.bundle_profile }}
+          RUNTIME_LINE: ${{ matrix.runtime_line }}
+          COVERAGE_CLASS: ${{ matrix.coverage_class }}
+          RANK: ${{ matrix.rank }}
+          ARCHS: ${{ matrix.cuda_architectures }}
+          TOOLKIT: ${{ matrix.toolkit }}
+          PLATFORM_OS: ${{ matrix.os }}
+          PLATFORM_ARCH: ${{ matrix.arch }}
+          SOURCE_REPO: ${{ env.REPO }}
+          LICENSE_FILE: src/LICENSE
+          GGML_LICENSE_FILE: src/ggml/LICENSE
+          CUTLASS_LICENSE_FILE: src/thirdparty/cutlass/LICENSE.txt
+          TREE: ${{ needs.resolve.outputs.ggml_tree }}
+          FAST: ${{ matrix.fast_sms }}
+          MIN_OS: ${{ matrix.min_os }}
+        run: |
+          set -euo pipefail
+          GGML='["ggml-base.dll", "ggml.dll"]'
+          if [ '${{ matrix.os }}' = linux ]; then
+            GGML="$(readelf -d build/bin/* | sed -n 's/.*(NEEDED).*\[\(libggml[^]]*\)\]/\1/p' | sort -u | jq -Rnc '[inputs]')"
+          fi
+          SLIM_INFO="$(jq -nc --argjson ggml "$GGML" '{install_kind: "slim", requires_ggml_tree: env.TREE, requires_llama_tag: env.LT,
+            requires_ggml_sonames: $ggml, fast_sms: (env.FAST | split(" "))} + if env.MIN_OS == "" then {} else {min_os: env.MIN_OS} end')"
+          export SLIM_INFO
+          python tooling/scripts/unsloth/package_bundle.py
+
+      - name: Verify every PE in the bundle is signed
+        # Forks have no signing secrets: the signing step leaves their files as they are.
+        if: matrix.os == 'windows' && github.repository_owner == 'unslothai'
+        shell: pwsh
+        run: |
+          & tooling/.github/scripts/assert-windows-bundle-signed.ps1 -Path (Get-ChildItem dist -Filter *.zip).FullName
+          exit $LASTEXITCODE
+
+      - name: Check it on the paired llama.cpp package
+        run: |
+          set -euxo pipefail
+          python -m pip install -q pefile==2024.8.26
+          python tooling/scripts/unsloth/check_slim.py dist/*.zip "$FULL" llama_package/app-* llama_package/llama-prebuilt-manifest.json
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: sd-slim-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.runtime_line }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Assemble metadata + publish
+    needs: [resolve, build]
+    runs-on: ubuntu-22.04
+    # An automatic run and one started by hand can build the same pair: one publishes at a time.
+    concurrency: { group: "slim-publish-${{ needs.resolve.outputs.tag }}", cancel-in-progress: false }
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      FULL: ${{ needs.resolve.outputs.full_tag }}
+      LT: ${{ needs.resolve.outputs.llama_tag }}
+      COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - name: Checkout (tooling)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with: { path: tooling, persist-credentials: false }
+
+      - name: Download bundles
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with: { path: dist, pattern: 'sd-slim-*', merge-multiple: true }
+
+      - name: Manifest + sha256 index
+        run: |
+          set -eux
+          python3 tooling/scripts/unsloth/assemble_metadata.py --tag "$TAG" --upstream-tag '${{ needs.resolve.outputs.upstream_tag }}' \
+            --source-repo "$REPO" --commit "$COMMIT" --dist dist --out dist --publish-repo "$REPO"
+          cat dist/sd-prebuilt-manifest.json
+
+      - name: Publish GitHub release (draft first, then atomic)
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
+        run: |
+          set -euxo pipefail
+          draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          if [ "$draft" = false ]; then echo "::notice::$TAG was published by another run"; exit 0; fi
+          if [ "$draft" = true ]; then gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes; fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "stable-diffusion.cpp slim $TAG" \
+            --notes "sd-cli and sd-server on the ggml libraries of [llama.cpp $LT](https://github.com/$LLAMA_REPO/releases/tag/$LT). Built from the source of [$FULL](https://github.com/$REPO/releases/tag/$FULL), whose packages run on their own." dist/*
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          # Keep 20: release_coverage.py looks for the previous full release among the 30 newest of any kind.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft==false and .prerelease)
+              | select(.tag_name | test("-slim-[0-9a-f]{12}$")) | [.published_at, .tag_name] | @tsv' \
+            | sort -r | tail -n +21 | cut -f2 \
+            | while read -r old; do gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag < /dev/null || true; done
+
+  alert:
+    name: Tell a person that it failed
+    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && (github.event_name != 'workflow_dispatch' || inputs.publish)
+    needs: [resolve, build, publish]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      # Issues are switched off here; a mention in a comment on the commit sends a mail too. Once per commit, not on every retry.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          url="repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments"
+          if [ "$(gh api "$url" --jq 'any(.[]; .body | contains("The slim packages"))')" = true ]; then exit 0; fi
+          gh api "$url" --silent -f body="@danielhanchen The slim packages ${TAG:-} could not be built, Studio installs the full ones: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

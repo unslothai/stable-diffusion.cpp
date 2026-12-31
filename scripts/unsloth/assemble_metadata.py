@@ -39,6 +39,7 @@ _INFO_NAME = "UNSLOTH_PREBUILT_INFO.json"
 _INFO_FIELDS = (
     "backend", "os", "arch", "bundle_profile", "runtime_line", "coverage_class", "toolkit",
     "supported_sms", "min_sm", "max_sm", "sass_sms", "ptx_sms", "cuda_architectures",
+    "install_kind", "requires_ggml_tree", "requires_llama_tag", "requires_ggml_sonames", "fast_sms", "min_os",
 )
 
 

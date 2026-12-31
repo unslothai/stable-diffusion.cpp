@@ -22,7 +22,7 @@ script serves every OS matrix leg:
     ARCHIVE_FORMAT  ``zip`` (default) or ``tar.gz`` (optional)
 
 CUDA legs also set PROFILE / RUNTIME_LINE / COVERAGE_CLASS / RANK / ARCHS / PLATFORM_OS /
-PLATFORM_ARCH (TOOLKIT and SMS optional), and the bundle then carries UNSLOTH_PREBUILT_INFO.json,
+PLATFORM_ARCH (TOOLKIT, SMS and SLIM_INFO optional), and the bundle then carries UNSLOTH_PREBUILT_INFO.json,
 the same per-bundle record unslothai/llama.cpp's package_bundle.py embeds: which SMs the bundle has
 SASS for, which it has PTX for, and the coverage class / rank Studio's selector orders by.
 
@@ -164,6 +164,8 @@ def _bundle_info() -> dict | None:
         "toolkit": os.environ.get("TOOLKIT", "").strip() or None,
     }
     info.update(cuda_profile_info(_env("ARCHS"), os.environ.get("SMS", "")))
+    # The pairing fields of a slim package (unsloth-sd-prebuilt-slim.yml).
+    info.update(json.loads(os.environ.get("SLIM_INFO") or "{}"))
     return info
 
 
