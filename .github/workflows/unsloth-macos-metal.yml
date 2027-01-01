@@ -69,6 +69,15 @@ jobs:
           done
           "$RUNNER_TEMP/test-measure-unloaded" "$RUNNER_TEMP"
 
+      - name: Wan prompts and long Wan clips
+        run: |
+          set -eux
+          for t in wan-prompt wan-long-clip; do
+            clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include -Iggml/src "scripts/unsloth/test-$t.cpp" \
+              -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-$t"
+            "$RUNNER_TEMP/test-$t" "$RUNNER_TEMP"
+          done
+
       - name: MiniMax-H3 video encoder
         run: |
           set -eux

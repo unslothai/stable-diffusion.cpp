@@ -330,6 +330,15 @@ sd::Tensor<float> GGMLRunner::compute_with_token_tiles(
     }
 }
 
+sd::Tensor<float> GGMLRunner::compute_with_graph_size(get_graph_cb_t get_graph, size_t graph_size, int n_threads) {
+    struct ReserveGuard {
+        size_t& reserve;
+        ~ReserveGuard() { reserve = 0; }
+    } reserve_guard{compute_graph_reserve_};
+    compute_graph_reserve_ = graph_size;
+    return take_or_empty(compute(get_graph, n_threads, false));
+}
+
 std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
                                                      int n_threads,
                                                      bool auto_runner_end,
