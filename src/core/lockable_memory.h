@@ -12,8 +12,9 @@
 class SDLockableMemory {
 public:
     struct Api {
-        int (*lock)(void* data, size_t size);
+        int (*lock)(void* data, size_t size, int device);
         int (*unlock)(void* data);
+        int device = 0;
     };
     static constexpr size_t MIN_BYTES = 32ULL * 1024ULL * 1024ULL;
 

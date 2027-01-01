@@ -65,15 +65,24 @@ SDLockableMemory::~SDLockableMemory() {
 
 bool SDLockableMemory::lock() {
     if (!locked_) {
-        locked_ = api_.lock(data_, size_) == 0;
+        locked_ = api_.lock(data_, size_, api_.device) == 0;
     }
     return locked_;
 }
 
 #ifdef SD_USE_CUDA
-static int cuda_lock(void* data, size_t size) {
-    // Not read only: a LoRA may be written back into the weights.
-    const cudaError_t error = cudaHostRegister(data, size, cudaHostRegisterPortable);
+static int cuda_lock(void* data, size_t size, int device) {
+    // A read thread starts on card 0: a lock from there would take VRAM on a card that is not in use. No switch back:
+    // cudaSetDevice sets a card up, which takes that VRAM too.
+    int current       = device;
+    cudaError_t error = cudaGetDevice(&current);
+    if (error == cudaSuccess && current != device) {
+        error = cudaSetDevice(device);
+    }
+    if (error == cudaSuccess) {
+        // Not read only: a LoRA may be written back into the weights.
+        error = cudaHostRegister(data, size, cudaHostRegisterPortable);
+    }
     if (error != cudaSuccess) {
         (void)cudaGetLastError();
     }
@@ -99,8 +108,12 @@ std::unique_ptr<SDLockableMemory> SDLockableMemory::create(ggml_backend_buffer_t
     if (type == nullptr || size < MIN_BYTES || std::strcmp(ggml_backend_buft_name(type), "CUDA_Host") != 0) {
         return nullptr;
     }
-    static const Api api      = {cuda_lock, cuda_unlock};
-    static const bool enabled = [] {
+    Api api = {cuda_lock, cuda_unlock};
+    if (cudaGetDevice(&api.device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    static const bool enabled = [&api] {
         if (!env_flag("SD_CUDA_LOCK_AFTER_READ", true) || env_flag("GGML_CUDA_NO_PINNED", false)) {
             return false;
         }

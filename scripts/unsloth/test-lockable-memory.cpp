@@ -8,8 +8,11 @@
 static int locks = 0, unlocks = 0, refuse = 0, failures = 0;
 static unsigned char seen      = 0;
 static const void* last_locked = nullptr;
-static int lock(void* data, size_t size) {
+static int locked_on           = -1;
+
+static int lock(void* data, size_t size, int device) {
     ++locks;
+    locked_on   = device;
     seen        = static_cast<unsigned char*>(data)[size - 1];
     last_locked = data;
     return refuse;
@@ -25,13 +28,14 @@ static void check(bool ok, const char* what) {
 }
 
 int main() {
-    const SDLockableMemory::Api api = {lock, unlock};
+    const SDLockableMemory::Api api = {lock, unlock, 1};
     const size_t size               = (5 << 20) + 123;
     {
         auto memory = SDLockableMemory::create(api, size);
         check(memory != nullptr && locks == 0 && !memory->locked(), "new memory is not locked");
         memset(memory->data(), 7, size);
         check(memory->lock() && locks == 1 && seen == 7, "locked after the fill, contents in place");
+        check(locked_on == 1, "locked for the card that was current when the memory was made");
         check(memory->lock() && locks == 1, "a second lock does nothing");
         check(unlocks == 0, "still locked while in use");
     }
