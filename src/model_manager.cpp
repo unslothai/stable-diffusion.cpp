@@ -498,6 +498,9 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
         }
         return false;
     }
+    if (!lock_params_storage_blocks(created_storage_blocks)) {
+        warn_params_not_locked();
+    }
     struct PrepareStats {
         size_t bytes   = 0;
         size_t tensors = 0;
@@ -990,7 +993,10 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                 return true;
             }
 
-            ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
+            auto lockable_memory         = SDLockableMemory::create(params_buft, chunk_size);
+            ggml_backend_buffer_t buffer = lockable_memory != nullptr
+                                               ? ggml_backend_cpu_buffer_from_ptr(lockable_memory->data(), chunk_size)
+                                               : ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
             if (buffer == nullptr) {
                 LOG_ERROR("model manager alloc params backend buffer failed, size = %.2fMB",
                           chunk_size / (1024.0 * 1024.0));
@@ -1026,6 +1032,7 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
 
             auto block              = std::make_unique<ParamsStorageBlock>();
             block->buffer           = buffer;
+            block->lockable_memory  = std::move(lockable_memory);
             block->states           = chunk;
             ParamsStorageBlock* raw = block.get();
             params_storage_blocks_.push_back(std::move(block));
@@ -1351,6 +1358,23 @@ void ModelManager::release_compute_staging_blocks(bool force,
     }
 }
 
+bool ModelManager::lock_params_storage_blocks(const std::vector<ParamsStorageBlock*>& blocks) {
+    bool ok = true;
+    for (ParamsStorageBlock* block : blocks) {
+        if (block != nullptr && block->lockable_memory != nullptr) {
+            ok = block->lockable_memory->lock() && ok;
+        }
+    }
+    return ok;
+}
+
+void ModelManager::warn_params_not_locked() {
+    if (!warned_params_not_locked_) {
+        warned_params_not_locked_ = true;
+        LOG_WARN("weights in RAM could not be locked for the graphics card; copying them there takes longer");
+    }
+}
+
 void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
     // The file read thread may still be writing into this buffer; the caller owns the blocks.
     finish_file_reads(&block.states, false, true);
@@ -1359,6 +1383,7 @@ void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
         ggml_backend_buffer_free(block.buffer);
         block.buffer = nullptr;
     }
+    block.lockable_memory.reset();
     block.mmap_tensor_stores.clear();
 
     for (TensorState* state : block.states) {
