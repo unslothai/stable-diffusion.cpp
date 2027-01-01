@@ -275,7 +275,14 @@ jobs:
             -lpthread -ldl -o "${RUNNER_TEMP}/test-winograd-conv"
           "${RUNNER_TEMP}/test-winograd-conv"
           if GGML_CPU_CONV_WINOGRAD=0 "${RUNNER_TEMP}/test-winograd-conv"; then exit 1; fi
-          rm -rf "${RUNNER_TEMP:?}/ggml-cpu" "${RUNNER_TEMP:?}/test-winograd-conv"
+          # ggml-patches/0099: K-quant products nearly as near to exact ones as Q8_0 products; the control rounds per 256 values.
+          if grep -qw avx2 /proc/cpuinfo; then
+            g++ -O2 -std=c++17 -Iggml/include scripts/unsloth/test-k-activations.cpp "$L/libggml.a" "$L/libggml-cpu.a" "$L/libggml-base.a" \
+              -lpthread -ldl -o "${RUNNER_TEMP}/test-k-activations"
+            "${RUNNER_TEMP}/test-k-activations"
+            if GGML_CPU_KQ32=0 "${RUNNER_TEMP}/test-k-activations"; then exit 1; fi
+          fi
+          rm -rf "${RUNNER_TEMP:?}/ggml-cpu" "${RUNNER_TEMP:?}/test-winograd-conv" "${RUNNER_TEMP:?}/test-k-activations"
           # ggml-patches/0095: work memory of the CUDA convolutions and the room the planner keeps for it.
           g++ -std=c++17 -Iggml/src/ggml-cuda -Iggml/include -Isrc scripts/unsloth/test-conv-scratch.cpp -o "${RUNNER_TEMP}/test-conv-scratch"
           "${RUNNER_TEMP}/test-conv-scratch"
