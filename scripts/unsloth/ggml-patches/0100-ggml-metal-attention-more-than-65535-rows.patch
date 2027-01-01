@@ -1,0 +1,96 @@
+Metal flash attention counted query rows and heads in 16 bits and stopped the process at 65536 query rows
+(GGML_ASSERT(ne01 < 65536)). The attention in a picture VAE has one row per 8 x 8 pixels, so 2048 x 2048 pixels are
+65536 rows. The batch of an attention is folded into its heads: from 32768 heads on, the kernels read another head's
+K and V. Both are counted in 32 bits now, as the tensor kernel (Apple M5) already did.
+
+diff --git a/src/ggml-metal/ggml-metal-ops.cpp b/src/ggml-metal/ggml-metal-ops.cpp
+index 2eaee17e..180c1102 100644
+--- a/src/ggml-metal/ggml-metal-ops.cpp
++++ b/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3478,8 +3478,6 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+     const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
+     const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+ 
+-    GGML_ASSERT(ne01 < 65536);
+-
+     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
+     ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
+     ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
+diff --git a/src/ggml-metal/kernels/fa_common.metal b/src/ggml-metal/kernels/fa_common.metal
+index 5e08bf85..11f01f56 100644
+--- a/src/ggml-metal/kernels/fa_common.metal
++++ b/src/ggml-metal/kernels/fa_common.metal
+@@ -58,9 +58,9 @@ void kernel_flash_attn_ext_impl(
+         uint3   tgpig,
+         ushort  tiisg,
+         ushort  sgitg) {
+-    const ushort iq3 = tgpig[2];
+-    const ushort iq2 = tgpig[1];
+-    const ushort iq1 = tgpig[0]*Q;
++    const int iq3 = tgpig[2];
++    const int iq2 = tgpig[1];
++    const int iq1 = tgpig[0]*Q;
+ 
+ #define NS10 (FC_flash_attn_ext_ns10)
+ #define NS20 (FC_flash_attn_ext_ns20)
+@@ -128,8 +128,8 @@ void kernel_flash_attn_ext_impl(
+     {
+         q += iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
+ 
+-        const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+-        const short ikv3 = iq3/(args.ne03/args.ne_12_3);
++        const int ikv2 = iq2/(args.ne02/args.ne_12_2);
++        const int ikv3 = iq3/(args.ne03/args.ne_12_3);
+ 
+         k += ikv2*args.nb12 + ikv3*args.nb13;
+         v += ikv2*args.nb22 + ikv3*args.nb23;
+@@ -196,8 +196,8 @@ void kernel_flash_attn_ext_impl(
+                 v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
+                 mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
+ 
+-                const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+-                const short ikv3 = iq3/(args.ne03/args.ne_12_3);
++                const int ikv2 = iq2/(args.ne02/args.ne_12_2);
++                const int ikv3 = iq3/(args.ne03/args.ne_12_3);
+ 
+                 k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
+                 v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
+diff --git a/src/ggml-metal/kernels/fa_vec_common.metal b/src/ggml-metal/kernels/fa_vec_common.metal
+index 46270ba4..e2707679 100644
+--- a/src/ggml-metal/kernels/fa_vec_common.metal
++++ b/src/ggml-metal/kernels/fa_vec_common.metal
+@@ -58,9 +58,9 @@ kernel void kernel_flash_attn_ext_vec(
+ 
+     const short iwg = tgpig[2]%NWG;
+ 
+-    const ushort iq3 = tgpig[2]/NWG;
+-    const ushort iq2 = tgpig[1];
+-    const ushort iq1 = tgpig[0];
++    const int iq3 = tgpig[2]/NWG;
++    const int iq2 = tgpig[1];
++    const int iq1 = tgpig[0];
+ 
+     constexpr short DK4 = DK/4;
+     constexpr short DV4 = DV/4;
+@@ -100,8 +100,8 @@ kernel void kernel_flash_attn_ext_vec(
+     {
+         q += iq1*Q*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
+ 
+-        const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+-        const short ikv3 = iq3/(args.ne03/args.ne_12_3);
++        const int ikv2 = iq2/(args.ne02/args.ne_12_2);
++        const int ikv3 = iq3/(args.ne03/args.ne_12_3);
+ 
+         k += ikv2*args.nb12 + ikv3*args.nb13;
+         v += ikv2*args.nb22 + ikv3*args.nb23;
+@@ -198,8 +198,8 @@ kernel void kernel_flash_attn_ext_vec(
+                 v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
+                 mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
+ 
+-                const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+-                const short ikv3 = iq3/(args.ne03/args.ne_12_3);
++                const int ikv2 = iq2/(args.ne02/args.ne_12_2);
++                const int ikv3 = iq3/(args.ne03/args.ne_12_3);
+ 
+                 k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
+                 v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
