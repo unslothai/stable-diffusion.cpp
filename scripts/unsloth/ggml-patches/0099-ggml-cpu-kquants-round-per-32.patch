@@ -1,0 +1,755 @@
+ggml-cpu: Q4_K / Q5_K / Q6_K weights on x86 with the activations rounded per 32 values.
+ggml rounds the activations of a K-quant product to 8 bits per 256 values (block_q8_K). A picture model's channels differ
+a lot in size, so one large value costs its 255 neighbours their digits. Q8_0 / Q4_0 products round per 32 values; here the
+K-quants do too, in new kernels for AVX2, AVX-VNNI and AVX512-VNNI, ahead of the tiled, repack and iqk ones. The weights are
+taken as they are in the file. With VNNI the sum of a group of 32 codes stays in the low 16 bits of its lane and the sum of
+the activations in the high 16 bits, so that one VPMADDWD applies the scale and the min of the group.
+Inside FLUX.2 klein 4B and Z-Image-Turbo no product got less exact, the error is 0.40 to 0.73 of the former one.
+From 32 activation rows on (AVX512 65); AMX buffers, other types, smaller batches and other processors keep what they had.
+Q4_K weights stay in the mapped file on every AVX2 processor.
+GGML_CPU_KQ32=0 turns it off.
+
+diff --git a/src/ggml-cpu/CMakeLists.txt b/src/ggml-cpu/CMakeLists.txt
+index 62f185c..2b4c763 100644
+--- a/src/ggml-cpu/CMakeLists.txt
++++ b/src/ggml-cpu/CMakeLists.txt
+@@ -48,6 +48,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/iqk/iqk_gemm.cpp
+         ggml-cpu/legacy-q8.cpp
+         ggml-cpu/legacy-q8.h
++        ggml-cpu/kq32.cpp
++        ggml-cpu/kq32.h
+         ggml-cpu/bf16-mmla.cpp
+         ggml-cpu/bf16-mmla.h
+         ggml-cpu/q80-r16.cpp
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index febe765..68de0a1 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -17,6 +17,7 @@
+ #include "tiled/tiled.h"
+ #include "iqk/iqk_gemm.h"
+ #include "legacy-q8.h"
++#include "kq32.h"
+ #include "bf16-mmla.h"
+ #include "q80-r16.h"
+ 
+@@ -1617,6 +1618,21 @@ void ggml_compute_forward_mul_mat(
+         return;
+     }
+ 
++    // Q4_K / Q5_K / Q6_K on x86 with activations rounded per 32 values (kq32.h), ahead of iqk and the tiled path
++    if (!params->use_ref && src0->extra == NULL && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++        ggml_cpu_kq32_applies(src0->type, src0->ne[0], src0->ne[1], ggml_nrows(src1))) {
++        const int64_t n = ggml_nrows(src1);
++        ggml_cpu_kq32_prepare(src0->type, src0->ne[0], n, (const float *) src1->data, src1->ne[0], params->wdata, params->ith, params->nth);
++        if (params->ith == 0) {
++            ggml_threadpool_chunk_set(params->threadpool, params->nth);
++        }
++        ggml_barrier(params->threadpool);
++        ggml_cpu_kq32_compute(params, src0->type, src0->ne[0], src0->ne[1], n, src0->data, src0->nb[1], params->wdata,
++                              (float *) dst->data, dst->ne[0]);
++        return;
++    }
++
+     // ggml_cpu_iqk_mul_mat (ik_llama.cpp kernels) runs below for its weight types once src1 is in Q8_K, in place of
+     // vec_dot: every batch size on ARM, small batches on x86 (ggml_cpu_iqk_mode), where they also go ahead of the
+     // tiled K-quant path.
+@@ -3349,6 +3365,13 @@ struct ggml_cplan ggml_graph_plan(
+                                 cur = MAX(cur, ggml_cpu_bf16_mmla_wsize(node->src[0]->ne[0], n));
+                             }
+                         }
++                        // activations of the K-quant path that rounds them per 32 values (see kq32.h), at the start of wdata
++                        if (node->src[1]->type == GGML_TYPE_F32) {
++                            const int64_t n = ggml_nrows(node->src[1]);
++                            if (ggml_cpu_kq32_applies(node->src[0]->type, node->src[0]->ne[0], node->src[0]->ne[1], n)) {
++                                cur = MAX(cur, ggml_cpu_kq32_wsize(node->src[0]->ne[0], n));
++                            }
++                        }
+                         // Workspace for tiled (see tiled.h)
+                         cur = GGML_PAD(cur, 64);
+                         cur += ggml_tiled_wdata_size(n_tasks, node);
+diff --git a/src/ggml-cpu/kq32.cpp b/src/ggml-cpu/kq32.cpp
+new file mode 100644
+index 0000000..eead57d
+--- /dev/null
++++ b/src/ggml-cpu/kq32.cpp
+@@ -0,0 +1,607 @@
++// K-quant weights times activations rounded per 32 values (see kq32.h). Weight rows are unpacked 32 at a time, once per
++// mul_mat, and multiplied with 8 activation rows per call.
++//
++// The codes of the file are used as they are. A group of 32 codes (Q6_K 16) has its own integer scale and min.
++//
++// VPDPBUSD (AVX512-VNNI: 16 weight rows interleaved by 4 bytes as in q80-r16.cpp; AVX-VNNI: 4 weight rows): the sum of a
++// group fits the low 16 bits of its 32-bit lane, and the sum of the activations, for the min, waits in the high 16 bits. So
++// one VPMADDWD by a pair of 16-bit numbers applies scale and min, and only the scale of the activations is left in float.
++//
++// AVX2: the sum of a group fits 16 bits in each of the two halves of a lane, so VPMADDWD applies the scale and the mins
++// stay in float.
++
++#include "kq32.h"
++
++#include "ggml.h"
++#define GGML_COMMON_DECL_CPP
++#include "ggml-common.h"
++#include "ggml-cpu-impl.h"
++#include "simd-mappings.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__)
++#define KQ32_X86 1
++#include <immintrin.h>
++#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512VL__)
++#define KQ32_512 1
++#elif defined(__AVXVNNI__)
++#define KQ32_VNNI 1
++#else
++#define KQ32_MADD 1
++#endif
++#endif
++
++static std::atomic<int64_t> g_kq32_count{0};
++
++#ifdef KQ32_X86
++namespace {
++
++// activation rows; below it unpacking the weights costs more than it saves
++#ifdef KQ32_512
++constexpr int k_min_n = 65;
++#else
++constexpr int k_min_n = 32;
++#endif
++constexpr int k_chunk = 32;  // weight rows unpacked per step
++#ifdef KQ32_512
++constexpr int k_rows = 16;   // weight rows per kernel call
++#else
++constexpr int k_rows = 4;
++#endif
++constexpr int k_cols = 8;    // activation rows per kernel call
++constexpr int k_span = 32;   // groups of 32 values per pass, so that 8 activation rows of them stay in the L1 cache
++
++bool type_enabled(int type) {
++    static const uint32_t mask = [] {
++        const uint32_t all = (1u << GGML_TYPE_Q4_K) | (1u << GGML_TYPE_Q5_K) | (1u << GGML_TYPE_Q6_K);
++        const char * e = getenv("GGML_CPU_KQ32");
++        if (e == nullptr || strcmp(e, "1") == 0 || strcmp(e, "all") == 0) {
++            return all;
++        }
++        uint32_t sel = 0;
++        const size_t len = strlen(e);
++        for (size_t a = 0; a < len;) {
++            const size_t b = std::min(len, a + strcspn(e + a, ", "));
++            for (int t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
++                const char * name = ggml_type_name((enum ggml_type) t);
++                if (strlen(name) == b - a && strncmp(name, e + a, b - a) == 0) sel |= 1u << t;
++            }
++            a = b + 1;
++        }
++        return sel;
++    }();
++    return type >= 0 && type < 32 && ((mask >> type) & 1);
++}
++
++// 8 activation rows of one group of 32 values
++struct act_block {
++    int8_t q[QK8_0 * k_cols];    // 512: [row][32]; else [4-byte step][row][4]
++    float  d[k_cols];            // scales
++#ifdef KQ32_MADD
++    union {
++        float   s[2][k_cols];    // Q4_K, Q5_K: [0]: d * (sum of the 32 codes), times the min of the weight group
++        int16_t w[2][2*k_cols];  // sums of the codes per 16-bit lane: Q6_K -32 * (16 codes) twice, Q5_K [1]: -16 * (32 codes)
++    };
++#else
++    int32_t h[2][k_cols];        // start of the sums. Q4_K, Q5_K: [0]: 65536 * 8 * (sum of the 32 codes) for the min, less
++                                 // 8 or 16 * (the same), so that the weight codes count from -8 or -16; Q6_K: -32 * (16 codes) twice
++#endif
++};
++static_assert(sizeof(act_block) % 32 == 0, "act_block must stay a multiple of 32 bytes");
++
++inline int32_t hsum(__m256i v) {
++    const __m128i a = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
++    const __m128i b = _mm_add_epi32(a, _mm_shuffle_epi32(a, 0x4e));
++    return _mm_cvtsi128_si32(_mm_add_epi32(b, _mm_shuffle_epi32(b, 0xb1)));
++}
++
++// 32 floats -> int8 codes, max = top, 127 as in quantize_row_q8_0
++inline void round_32(const float * x, float top, int8_t * q, float * d, int32_t * lo, int32_t * hi) {
++    const __m256 sign = _mm256_set1_ps(-0.0f);
++    __m256 v[4], m = _mm256_setzero_ps();
++    for (int i = 0; i < 4; ++i) {
++        v[i] = _mm256_loadu_ps(x + 8*i);
++        m    = _mm256_max_ps(m, _mm256_andnot_ps(sign, v[i]));
++    }
++    __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
++    h = _mm_max_ps(h, _mm_movehl_ps(h, h));
++    h = _mm_max_ss(h, _mm_movehdup_ps(h));
++    const float max = _mm_cvtss_f32(h);
++    *d = max / top;
++    const __m256 id = _mm256_set1_ps(max != 0.0f ? top / max : 0.0f);
++    __m256i i[4];
++    for (int k = 0; k < 4; ++k) i[k] = _mm256_cvtps_epi32(_mm256_mul_ps(v[k], id));
++    const __m256i a = _mm256_packs_epi32(i[0], i[1]), b = _mm256_packs_epi32(i[2], i[3]);
++    const __m256i r = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
++    _mm256_storeu_si256((__m256i *) q, r);
++    *lo = hsum(_mm256_add_epi32(i[0], i[1])); *hi = hsum(_mm256_add_epi32(i[2], i[3]));
++}
++
++#ifdef KQ32_MADD
++// -bias * the sums of the codes that share a 16-bit lane of the kernel: bytes 0, 1 and bytes 2, 3 of every 4
++inline void lane_sums(const int8_t * q, int bias, int n, int16_t * o) {
++    int a = 0, b = 0;
++    for (int i = 0; i < n; i += 4) { a += q[i] + q[i + 1]; b += q[i + 2] + q[i + 3]; }
++    o[0] = (int16_t) (-bias*a); o[1] = (int16_t) (-bias*b);
++}
++#endif
++
++inline __m256i nib(__m256i v) { return _mm256_and_si256(v, _mm256_set1_epi8(0x0f)); }
++inline __m256i nib_hi(__m256i v) { return nib(_mm256_srli_epi16(v, 4)); }
++inline __m256i load(const uint8_t * p) { return _mm256_loadu_si256((const __m256i *) p); }
++inline void store(uint8_t * p, __m256i v) { _mm256_storeu_si256((__m256i *) p, v); }
++
++// one super block: 256 unsigned codes, scales f*l and (Q4_K, Q5_K) mins fm*lm of its groups; returns f and fm
++struct block_scales { float f, fm; int16_t l[16], lm[8]; };
++
++void unpack(int type, const char * blk, uint8_t * q, block_scales & o) {
++    if (type == GGML_TYPE_Q6_K) {
++        const block_q6_K * x = (const block_q6_K *) blk;
++        o.f = GGML_CPU_FP16_TO_FP32(x->d); o.fm = 0.0f;
++        for (int g = 0; g < 16; ++g) o.l[g] = x->scales[g];
++        const __m256i two = _mm256_set1_epi8(0x30);
++        for (int i = 0; i < 2; ++i) {
++            const __m256i a = load(x->ql + 64*i), b = load(x->ql + 64*i + 32), h = load(x->qh + 32*i);
++            store(q + 128*i,      _mm256_or_si256(nib(a),    _mm256_and_si256(_mm256_slli_epi16(h, 4), two)));
++            store(q + 128*i + 32, _mm256_or_si256(nib(b),    _mm256_and_si256(_mm256_slli_epi16(h, 2), two)));
++            store(q + 128*i + 64, _mm256_or_si256(nib_hi(a), _mm256_and_si256(h, two)));
++            store(q + 128*i + 96, _mm256_or_si256(nib_hi(b), _mm256_and_si256(_mm256_srli_epi16(h, 2), two)));
++        }
++        return;
++    }
++    const uint8_t * sc, * qs, * qh = nullptr;
++    if (type == GGML_TYPE_Q5_K) {
++        const block_q5_K * x = (const block_q5_K *) blk;
++        o.f = GGML_CPU_FP16_TO_FP32(x->data.data.d); o.fm = GGML_CPU_FP16_TO_FP32(x->data.data.dmin); sc = x->scales; qs = x->qs; qh = x->qh;
++    } else {
++        const block_q4_K * x = (const block_q4_K *) blk;
++        o.f = GGML_CPU_FP16_TO_FP32(x->data.data.d); o.fm = GGML_CPU_FP16_TO_FP32(x->data.data.dmin); sc = x->scales; qs = x->qs;
++    }
++    for (int g = 0; g < 4; ++g) {
++        o.l[g]      = sc[g] & 63;
++        o.l[g + 4]  = (sc[g + 8] & 15) | ((sc[g] >> 6) << 4);
++        o.lm[g]     = sc[g + 4] & 63;
++        o.lm[g + 4] = (sc[g + 8] >> 4) | ((sc[g + 4] >> 6) << 4);
++    }
++    for (int i = 0; i < 4; ++i) {
++        const __m256i v = load(qs + 32*i);
++        __m256i a = nib(v), b = nib_hi(v);
++        if (qh != nullptr) {
++            const __m256i h = _mm256_srl_epi16(load(qh), _mm_cvtsi32_si128(2*i)), bit = _mm256_set1_epi8(0x10);
++            a = _mm256_or_si256(a, _mm256_and_si256(_mm256_slli_epi16(h, 4), bit));
++            b = _mm256_or_si256(b, _mm256_and_si256(_mm256_slli_epi16(h, 3), bit));
++        }
++        store(q + 64*i, a);
++        store(q + 64*i + 32, b);
++    }
++}
++
++#ifndef KQ32_MADD
++// The largest code for which the sum of a group with these codes fits 16 bits: Q4_K 32 * 8*127 always does. Q5_K needs
++// 16 * (sum of the 32 |codes|) < 32768, Q6_K 32 * (16 of them): only groups of nearly equal size exceed it, by at most 2x.
++inline float top_code(int type, const int8_t * q) {
++    if (type == GGML_TYPE_Q4_K) return 127.0f;
++    const __m256i s = _mm256_sad_epu8(_mm256_abs_epi8(_mm256_loadu_si256((const __m256i *) q)), _mm256_setzero_si256());
++    const __m128i a = _mm256_castsi256_si128(s), b = _mm256_extracti128_si256(s, 1);
++    const int lo = _mm_cvtsi128_si32(a) + _mm_extract_epi16(a, 4), hi = _mm_cvtsi128_si32(b) + _mm_extract_epi16(b, 4);
++    const int sum = type == GGML_TYPE_Q5_K ? lo + hi : 2*std::max(lo, hi);
++    return sum <= 2046 ? 127.0f : std::floor(127.0f*2030.0f/(float) (sum + 16));  // 16: the rounding of 32 codes
++}
++
++// Scales and mins of a weight row of ns super blocks -> pairs of 16-bit numbers with one scale per row, which it returns:
++// weight = scale * (pair[0] * (code - bias) + pair[1] * 8). Limit 16383, so that the sum of a group fits 32 bits.
++// In vectors, lrintf is slow with cl.exe; t: room for 32 * ns floats.
++float row_pairs(int type, const block_scales * c, int64_t ns, int32_t * o, float * t) {
++    const int    n = type == GGML_TYPE_Q6_K ? 16 : 8;
++    const __m256 bias = _mm256_set1_ps(type == GGML_TYPE_Q5_K ? 2.0f : 1.0f), sign = _mm256_set1_ps(-0.0f);  // of 8
++    const auto floats = [](const int16_t * v) { return _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *) v))); };
++    __m256 top = _mm256_setzero_ps();
++    for (int64_t s = 0; s < ns; ++s) for (int g = 0; g < n; g += 8) {
++        const __m256 l = _mm256_mul_ps(_mm256_set1_ps(c[s].f), floats(c[s].l + g));
++        const __m256 m = n == 16 ? _mm256_setzero_ps() : _mm256_fmsub_ps(l, bias, _mm256_mul_ps(_mm256_set1_ps(c[s].fm*0.125f), floats(c[s].lm)));
++        top = _mm256_max_ps(top, _mm256_max_ps(_mm256_andnot_ps(sign, l), _mm256_andnot_ps(sign, m)));
++        _mm256_storeu_ps(t + 2*(s*n + g), l);
++        _mm256_storeu_ps(t + 2*(s*n + g) + 8, m);
++    }
++    float max = 0.0f;
++    alignas(32) float ts[8];
++    _mm256_store_ps(ts, top);
++    for (float v : ts) max = std::max(max, v);
++    const __m256 id = _mm256_set1_ps(max != 0.0f ? 16383.0f/max : 0.0f);
++    for (int64_t g = 0; g < ns*n; g += 8) {
++        const __m256i l = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(t + 2*g), id));
++        const __m256i m = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(t + 2*g + 8), id));
++        alignas(32) int32_t v[8];
++        _mm256_store_si256((__m256i *) v, _mm256_blend_epi16(l, _mm256_slli_epi32(m, 16), 0xaa));
++        for (int e = 0; e < 8; ++e) o[(g + e)*k_rows] = v[e];
++    }
++    return max/16383.0f;
++}
++#endif
++
++// k_rows weight rows times up to k_cols activation rows over nb groups of 32, added to acc.
++// Codes: 512 [group][step][row][4], else [row][k]. Scales: pairs p [group][row], Q6_K two groups per 32 values; AVX2 e: [super block][row].
++// The registers have names because cl.exe leaves arrays of them in memory.
++#ifdef KQ32_512
++#define KQ32_EACH(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
++
++// 4 codes from memory (_mm512_set1_epi32(*p) goes through a general register with cl.exe)
++inline __m512i broadcast_4(const int8_t * p) { return _mm512_broadcastd_epi32(_mm_cvtsi32_si128(*(const int *) p)); }
++
++template <int ny, bool Q6>
++void kernel(int nb, const uint8_t * q, const int32_t * p, const act_block * A, float * acc) {
++#define X(y) __m512 f##y = y < ny ? _mm512_load_ps(acc + y*k_rows) : _mm512_setzero_ps();
++    KQ32_EACH(X)
++#undef X
++    for (int b = 0; b < nb; ++b) {
++        const act_block & a = A[b];
++#define X(y) __m512i s##y = y < ny ? _mm512_set1_epi32(a.h[0][y]) : _mm512_setzero_si512();
++        KQ32_EACH(X)
++#undef X
++#define X(y) if constexpr (y < ny) s##y = _mm512_dpbusd_epi32(s##y, w, broadcast_4(a.q + 32*y + 4*j));
++        for (int j = 0; j < (Q6 ? 4 : 8); ++j) {
++            const __m512i w = _mm512_load_si512(q + 64*j);
++            KQ32_EACH(X)
++        }
++#undef X
++        const __m512i l = _mm512_load_si512(p);
++        p += k_rows;
++#define X(y) if constexpr (y < ny) s##y = _mm512_madd_epi16(s##y, l);
++        KQ32_EACH(X)
++#undef X
++        if constexpr (Q6) {
++#define X(y) __m512i t##y = y < ny ? _mm512_set1_epi32(a.h[1][y]) : _mm512_setzero_si512();
++            KQ32_EACH(X)
++#undef X
++#define X(y) if constexpr (y < ny) t##y = _mm512_dpbusd_epi32(t##y, w, broadcast_4(a.q + 32*y + 4*j));
++            for (int j = 4; j < 8; ++j) {
++                const __m512i w = _mm512_load_si512(q + 64*j);
++                KQ32_EACH(X)
++            }
++#undef X
++            const __m512i r = _mm512_load_si512(p);
++            p += k_rows;
++#define X(y) if constexpr (y < ny) s##y = _mm512_dpwssd_epi32(s##y, t##y, r);
++            KQ32_EACH(X)
++#undef X
++        }
++#define X(y) if constexpr (y < ny) f##y = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s##y), _mm512_set1_ps(a.d[y]), f##y);
++        KQ32_EACH(X)
++#undef X
++        q += 32 * k_rows;
++    }
++#define X(y) if constexpr (y < ny) _mm512_store_ps(acc + y*k_rows, f##y);
++    KQ32_EACH(X)
++#undef X
++}
++#else
++#define KQ32_EACH(X) X(0) X(1) X(2) X(3)
++
++inline __m256i broadcast_4(const void * p) { return _mm256_castps_si256(_mm256_broadcast_ss((const float *) p)); }
++
++// keeps the order of the sums: GCC otherwise starts all products first and spills them
++#ifdef __GNUC__
++#define KQ32_KEEP(v) __asm__("" : "+x"(v))
++#else
++#define KQ32_KEEP(v) (void) 0
++#endif
++
++#ifdef KQ32_VNNI
++template <bool Q6>
++void kernel(int nb, size_t row, const uint8_t * q, const int32_t * p, const act_block * A, float * acc) {
++    const uint8_t * q0 = q, * q1 = q + row, * q2 = q + 2*row, * q3 = q + 3*row;
++#define X(r) __m256 f##r = _mm256_load_ps(acc + r*k_cols);
++    KQ32_EACH(X)
++#undef X
++    for (int b = 0; b < nb; ++b) {
++        const act_block & a = A[b];
++#define X(r) __m256i s##r = _mm256_load_si256((const __m256i *) a.h[0]);
++        KQ32_EACH(X)
++#undef X
++#define X(r) s##r = _mm256_dpbusd_avx_epi32(s##r, broadcast_4(q##r + 4*j), v);
++        for (int j = 0; j < (Q6 ? 4 : 8); ++j) {
++            const __m256i v = _mm256_load_si256((const __m256i *) (a.q + 32*j));
++            KQ32_EACH(X)
++        }
++#undef X
++#define X(r) s##r = _mm256_madd_epi16(s##r, broadcast_4(p + r));
++        KQ32_EACH(X)
++#undef X
++        p += k_rows;
++        if constexpr (Q6) {
++#define X(r) __m256i t##r = _mm256_load_si256((const __m256i *) a.h[1]);
++            KQ32_EACH(X)
++#undef X
++#define X(r) t##r = _mm256_dpbusd_avx_epi32(t##r, broadcast_4(q##r + 4*j), v);
++            for (int j = 4; j < 8; ++j) {
++                const __m256i v = _mm256_load_si256((const __m256i *) (a.q + 32*j));
++                KQ32_EACH(X)
++            }
++#undef X
++#define X(r) s##r = _mm256_dpwssd_avx_epi32(s##r, t##r, broadcast_4(p + r));
++            KQ32_EACH(X)
++#undef X
++            p += k_rows;
++        }
++        const __m256 da = _mm256_load_ps(a.d);
++#define X(r) f##r = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s##r), da, f##r);
++        KQ32_EACH(X)
++#undef X
++        q0 += 32; q1 += 32; q2 += 32; q3 += 32;
++    }
++#define X(r) _mm256_store_ps(acc + r*k_cols, f##r);
++    KQ32_EACH(X)
++#undef X
++}
++#else
++// The 16-bit sums hold a whole scale group: Q4_K 16 * 15*127; Q5_K with codes - 16: 16 * 16*127; Q6_K with codes - 32:
++// 8 * 32*127, all below 32768 (the sum may wrap on the way). VPMADDWD multiplies them by the 6 or 8 bit scale of the
++// group, so what is left in float is the scale of the activations, the min and, once per super block, its scale e.
++template <int bits>
++void kernel(int nb, size_t row, const uint8_t * q, const float * d, const float * m, const float * e, const act_block * A, float * acc) {
++    constexpr bool Q6 = bits == 6;
++    const uint8_t * q0 = q, * q1 = q + row, * q2 = q + 2*row, * q3 = q + 3*row;
++    for (int b = 0; b < nb; e += k_rows) {
++#define X(r) __m256 f##r = _mm256_setzero_ps();
++        KQ32_EACH(X)
++#undef X
++        for (const int end = b + QK_K/QK8_0; b < end; ++b) {
++            const act_block & a = A[b];
++#define STEP(j) v = _mm256_load_si256((const __m256i *) (a.q + 32*(j))); KQ32_EACH(X)
++#define X(r) __m256i t##r = _mm256_maddubs_epi16(broadcast_4(q##r), v);
++            __m256i STEP(0)
++#undef X
++            if constexpr (bits != 4) {
++                const __m256i w = _mm256_load_si256((const __m256i *) a.w[Q6 ? 0 : 1]);
++#define X(r) t##r = _mm256_add_epi16(t##r, w); KQ32_KEEP(t##r);
++                KQ32_EACH(X)
++#undef X
++            }
++#define X(r) t##r = _mm256_add_epi16(t##r, _mm256_maddubs_epi16(broadcast_4(q##r + 4*j), v)); KQ32_KEEP(t##r);
++            for (int j = 1; j < (Q6 ? 4 : 8); ++j) { STEP(j) }
++#undef X
++#define X(r) t##r = _mm256_madd_epi16(t##r, broadcast_4(d + r));
++            KQ32_EACH(X)
++#undef X
++            d += k_rows;
++            if constexpr (Q6) {
++#define X(r) __m256i u##r = _mm256_maddubs_epi16(broadcast_4(q##r + 16), v);
++                STEP(4)
++#undef X
++                const __m256i w = _mm256_load_si256((const __m256i *) a.w[1]);
++#define X(r) u##r = _mm256_add_epi16(u##r, w); KQ32_KEEP(u##r);
++                KQ32_EACH(X)
++#undef X
++#define X(r) u##r = _mm256_add_epi16(u##r, _mm256_maddubs_epi16(broadcast_4(q##r + 4*j), v)); KQ32_KEEP(u##r);
++                for (int j = 5; j < 8; ++j) { STEP(j) }
++#undef X
++#define X(r) t##r = _mm256_add_epi32(t##r, _mm256_madd_epi16(u##r, broadcast_4(d + r)));
++                KQ32_EACH(X)
++#undef X
++                d += k_rows;
++            }
++#undef STEP
++            const __m256 da = _mm256_load_ps(a.d);
++#define X(r) f##r = _mm256_fmadd_ps(_mm256_cvtepi32_ps(t##r), da, f##r);
++            KQ32_EACH(X)
++#undef X
++            if constexpr (!Q6) {
++                const __m256 sa = _mm256_load_ps(a.s[0]);
++#define X(r) f##r = _mm256_fnmadd_ps(sa, _mm256_broadcast_ss(m + r), f##r);
++                KQ32_EACH(X)
++#undef X
++                m += k_rows;
++            }
++            q0 += 32; q1 += 32; q2 += 32; q3 += 32;
++        }
++#define X(r) _mm256_store_ps(acc + r*k_cols, _mm256_fmadd_ps(f##r, _mm256_broadcast_ss(e + r), _mm256_load_ps(acc + r*k_cols)));
++        KQ32_EACH(X)
++#undef X
++    }
++}
++#endif
++#endif
++
++} // namespace
++#endif // KQ32_X86
++
++extern "C" {
++
++bool ggml_cpu_kq32_prefers(int type) {
++#ifdef KQ32_X86
++    return type_enabled(type);
++#else
++    (void) type;
++    return false;
++#endif
++}
++
++bool ggml_cpu_kq32_applies(int type, int64_t ne00, int64_t ne01, int64_t n) {
++#ifdef KQ32_X86
++    return type_enabled(type) && n >= k_min_n && ne00 % QK_K == 0 && ne01 % k_rows == 0;
++#else
++    (void) type; (void) ne00; (void) ne01; (void) n;
++    return false;
++#endif
++}
++
++size_t ggml_cpu_kq32_wsize(int64_t ne00, int64_t n) {
++#ifdef KQ32_X86
++    return (size_t) ((n + k_cols - 1) / k_cols) * (ne00 / QK8_0) * sizeof(act_block) + 64;
++#else
++    (void) ne00; (void) n;
++    return 0;
++#endif
++}
++
++void ggml_cpu_kq32_prepare(int type, int64_t ne00, int64_t n, const float * x, int64_t x_stride, void * work, int ith, int nth) {
++#ifdef KQ32_X86
++    const int64_t nb = ne00 / QK8_0, ng = (n + k_cols - 1) / k_cols;
++    act_block * A = (act_block *) GGML_PAD((uintptr_t) work, 64);
++    (void) type;
++    for (int64_t g = ng*ith/nth; g < ng*(ith + 1)/nth; ++g) {
++        for (int64_t b = 0; b < nb; ++b) {
++            act_block & o = A[g*nb + b];
++            for (int c = 0; c < k_cols; ++c) {
++                int8_t  v[QK8_0] = {};
++                float   d = 0.0f;
++                int32_t lo = 0, hi = 0;
++                if (g*k_cols + c < n) {
++                    const float * xc = x + (g*k_cols + c)*x_stride + b*QK8_0;
++                    round_32(xc, 127.0f, v, &d, &lo, &hi);
++#ifndef KQ32_MADD
++                    const float top = top_code(type, v);
++                    if (top != 127.0f) round_32(xc, top, v, &d, &lo, &hi);
++#endif
++                }
++                o.d[c] = d;
++#ifdef KQ32_MADD
++                if (type == GGML_TYPE_Q6_K) {
++                    lane_sums(v, 32, 16, &o.w[0][2*c]); lane_sums(v + 16, 32, 16, &o.w[1][2*c]);
++                } else {
++                    o.s[0][c] = d * (float) (lo + hi);
++                    if (type == GGML_TYPE_Q5_K) lane_sums(v, 16, 32, &o.w[1][2*c]);
++                }
++#else
++                if (type == GGML_TYPE_Q6_K) {
++                    o.h[0][c] = -32*lo; o.h[1][c] = -32*hi;
++                } else {
++                    // a negative sum of products takes 1 from the high bits: half of them do, every other group gets it back
++                    o.h[0][c] = (lo + hi)*(8*65536 - (type == GGML_TYPE_Q5_K ? 16 : 8)) + (int32_t) (b & 1)*65536; o.h[1][c] = 0;
++                }
++#endif
++#ifdef KQ32_512
++                memcpy(o.q + c*QK8_0, v, QK8_0);
++#else
++                for (int j = 0; j < QK8_0/4; ++j) memcpy(o.q + 32*j + 4*c, v + 4*j, 4);
++#endif
++            }
++        }
++    }
++#else
++    (void) type; (void) ne00; (void) n; (void) x; (void) x_stride; (void) work; (void) ith; (void) nth;
++#endif
++}
++
++void ggml_cpu_kq32_compute(const struct ggml_compute_params * params, int type, int64_t ne00, int64_t ne01, int64_t n,
++                           const void * w, size_t w_stride, const void * work, float * dst, int64_t dst_stride) {
++#ifdef KQ32_X86
++    const int    ith = params->ith, nth = params->nth, nb = (int) (ne00 / QK8_0);
++    const size_t bs  = ggml_type_size((enum ggml_type) type);
++    if (ith == 0) g_kq32_count.fetch_add(1, std::memory_order_relaxed);
++    const act_block * A = (const act_block *) GGML_PAD((uintptr_t) work, 64);
++    // chunks as in legacy-q8.cpp: halved until there are 4 per thread
++    int64_t rows = k_chunk;
++    while (rows > k_rows && (ne01 + rows - 1)/rows < 4*(int64_t) nth) rows /= 2;
++    static thread_local std::vector<uint8_t> buf;
++    const size_t qsz = (size_t) rows * ne00, esz = (size_t) rows * (nb/8) * sizeof(float);
++    const bool   q6  = type == GGML_TYPE_Q6_K;
++    const int    groups = q6 ? 16 : 8, per = groups/8;  // scales per super block and per 32 values
++    const size_t dsz = (size_t) rows * nb * 2 * sizeof(float);
++    const size_t csz = (size_t) (nb/8) * (sizeof(block_scales) + 32*sizeof(float));
++    if (buf.size() < qsz + esz + 2*dsz + csz + 64) buf.resize(qsz + esz + 2*dsz + csz + 64);
++    uint8_t * q = (uint8_t *) GGML_PAD((uintptr_t) buf.data(), 64);
++    float   * e = (float *) (q + qsz);
++#ifdef KQ32_MADD
++    float   * d = (float *) (q + qsz + esz), * m = (float *) (q + qsz + esz + dsz);
++#else
++    int32_t * p = (int32_t *) (q + qsz + esz);
++    block_scales * cs = (block_scales *) (q + qsz + esz + dsz);
++    float   * tmp = (float *) (cs + nb/8);
++#endif
++
++    const int64_t nchunk = (ne01 + rows - 1)/rows;
++    for (int64_t c = ith; c < nchunk; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++        const int64_t r0 = c*rows, nr = std::min(rows, ne01 - r0);
++        for (int64_t u = 0; u < nr; u += k_rows) {
++            uint8_t * qu = q + u*ne00;
++            float   * eu = e + u*(nb/8);
++#ifdef KQ32_MADD
++            float   * du = d + u*nb*2, * mu = m + u*nb*2;
++#endif
++            for (int r = 0; r < k_rows; ++r) {
++                const char * row = (const char *) w + (r0 + u + r)*w_stride;
++                for (int64_t s = 0; s < ne00 / QK_K; ++s) {
++                    alignas(32) uint8_t v[QK_K];
++                    block_scales c;
++                    unpack(type, row + s*bs, v, c);
++#ifndef KQ32_MADD
++                    cs[s] = c;
++#endif
++#ifdef KQ32_MADD
++                    const float f = c.f != 0.0f ? c.f : 1.0f;  // no scale: only the mins count
++                    eu[s*k_rows + r] = f;
++                    for (int g = 0; g < groups; ++g) {
++                        const int32_t l = c.f != 0.0f ? c.l[g] : 0, pair = (int32_t) ((uint32_t) (l & 0xffff) * 0x10001u);
++                        memcpy(&du[(s*groups + g)*k_rows + r], &pair, 4);
++                        if (!q6) mu[(s*groups + g)*k_rows + r] = c.lm[g]*(c.fm/f) - (type == GGML_TYPE_Q5_K ? 16*l : 0);
++                    }
++#endif
++#ifdef KQ32_512
++                    for (int j = 0; j < QK_K/4; ++j) memcpy(qu + s*QK_K*k_rows + 64*j + 4*r, v + 4*j, 4);
++#else
++                    memcpy(qu + r*ne00 + s*QK_K, v, QK_K);
++#endif
++                }
++#ifndef KQ32_MADD
++                eu[r] = row_pairs(type, cs, ne00 / QK_K, p + u*nb*2 + r, tmp);
++#endif
++            }
++        }
++        for (int64_t g = 0; g*k_cols < n; ++g) {
++            const int ny = (int) std::min<int64_t>(k_cols, n - g*k_cols);
++            alignas(64) float acc[k_chunk * k_cols];
++            memset(acc, 0, nr*k_cols*sizeof(float));
++            for (int b = 0; b < nb; b += k_span) {
++                const int span = std::min(k_span, nb - b);
++                const act_block * a = A + g*nb + b;
++                for (int64_t u = 0; u < nr; u += k_rows) {
++                    float * o = acc + u*k_cols;
++#ifdef KQ32_512
++                    typedef void (*fn)(int, const uint8_t *, const int32_t *, const act_block *, float *);
++                    static const fn f[2][k_cols] = {
++                        { kernel<1, false>, kernel<2, false>, kernel<3, false>, kernel<4, false>, kernel<5, false>, kernel<6, false>, kernel<7, false>, kernel<8, false> },
++                        { kernel<1, true>,  kernel<2, true>,  kernel<3, true>,  kernel<4, true>,  kernel<5, true>,  kernel<6, true>,  kernel<7, true>,  kernel<8, true> },
++                    };
++                    f[q6][ny - 1](span, q + u*ne00 + (size_t) b*32*k_rows, p + u*nb*2 + b*per*k_rows, a, o);
++#elif defined(KQ32_VNNI)
++                    (q6 ? kernel<true> : kernel<false>)(span, (size_t) ne00, q + u*ne00 + (size_t) b*32, p + u*nb*2 + b*per*k_rows, a, o);
++#else
++                    const float * eu = e + u*(nb/8) + b/8*k_rows;
++                    const float * du = d + u*nb*2 + b*per*k_rows, * mu = m + u*nb*2 + b*per*k_rows;
++                    (q6 ? kernel<6> : type == GGML_TYPE_Q5_K ? kernel<5> : kernel<4>)(
++                        span, (size_t) ne00, q + u*ne00 + (size_t) b*32, du, mu, eu, a, o);
++#endif
++                }
++            }
++            for (int y = 0; y < ny; ++y) {
++                float * o = dst + (g*k_cols + y)*dst_stride + r0;
++#if defined(KQ32_512)
++                for (int64_t u = 0; u < nr; u += k_rows) {
++                    _mm512_storeu_ps(o + u, _mm512_mul_ps(_mm512_load_ps(acc + u*k_cols + y*k_rows), _mm512_loadu_ps(e + u*(nb/8))));
++                }
++#elif defined(KQ32_VNNI)
++                for (int64_t u = 0; u < nr; u += k_rows) for (int64_t r = u; r < u + k_rows; ++r) o[r] = acc[r*k_cols + y] * e[u*(nb/8) + r - u];
++#else
++                for (int64_t r = 0; r < nr; ++r) o[r] = acc[r*k_cols + y];
++#endif
++            }
++        }
++    }
++#else
++    (void) params; (void) type; (void) ne00; (void) ne01; (void) n; (void) w; (void) w_stride; (void) work; (void) dst; (void) dst_stride;
++    GGML_ABORT("ggml_cpu_kq32_compute: not built for this CPU variant");
++#endif
++}
++
++int64_t ggml_cpu_kq32_count(void) {
++    return g_kq32_count.load(std::memory_order_relaxed);
++}
++
++} // extern "C"
+diff --git a/src/ggml-cpu/kq32.h b/src/ggml-cpu/kq32.h
+new file mode 100644
+index 0000000..e4ae179
+--- /dev/null
++++ b/src/ggml-cpu/kq32.h
+@@ -0,0 +1,43 @@
++#ifndef __SD_GGML_SRC_GGML_CPU_KQ32_H__
++#define __SD_GGML_SRC_GGML_CPU_KQ32_H__
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++struct ggml_compute_params;
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Q4_K / Q5_K / Q6_K weights times F32 activations on x86 (AVX2, AVX-VNNI, AVX512-VNNI) with the activations rounded to
++// 8 bits per 32 values, as the Q8_0 / Q4_0 kernels do, instead of per 256 (block_q8_K). A picture model's channels differ
++// a lot in size, so one large value costs its 255 neighbours their digits. GGML_CPU_KQ32=0 turns it off (tiled / repack /
++// iqk as before), or a comma list of type names limits it.
++
++// weights of this type stay in a plain buffer (no CPU_REPACK) so that this path can take them
++bool ggml_cpu_kq32_prefers(int type);
++
++// true when the path takes a mul_mat with these shapes (same answer on every thread); n: activation rows of all matrices
++bool ggml_cpu_kq32_applies(int type, int64_t ne00, int64_t ne01, int64_t n);
++
++// wdata bytes for the rounded activations of n rows
++size_t ggml_cpu_kq32_wsize(int64_t ne00, int64_t n);
++
++// every thread, then a barrier: rounds the activation rows (stride in floats) into work
++void ggml_cpu_kq32_prepare(int type, int64_t ne00, int64_t n, const float * x, int64_t x_stride, void * work, int ith, int nth);
++
++// dst[j*dst_stride + r] = dot(weight row r, activation row j); weight rows in chunks from the threadpool's counter, which
++// starts at nth
++void ggml_cpu_kq32_compute(const struct ggml_compute_params * params, int type, int64_t ne00, int64_t ne01, int64_t n,
++                           const void * w, size_t w_stride, const void * work, float * dst, int64_t dst_stride);
++
++// test hook: number of mul_mats this path computed
++int64_t ggml_cpu_kq32_count(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif // __SD_GGML_SRC_GGML_CPU_KQ32_H__
+diff --git a/src/ggml-cpu/repack.cpp b/src/ggml-cpu/repack.cpp
+index 37b1b22..69568a9 100644
+--- a/src/ggml-cpu/repack.cpp
++++ b/src/ggml-cpu/repack.cpp
+@@ -17,6 +17,7 @@
+ #include <cstdio>  // for GGML_ASSERT
+ 
+ #include "repack.h"
++#include "kq32.h"
+ #include "tiled/tiled.h"
+ #include "legacy-q8.h"
+ 
+@@ -5009,7 +5010,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+         }
+     } else if (cur->type == GGML_TYPE_Q4_K) {
+         // x86: the tiled K-quant matmul (plain buffer) goes first on the CPUs where it was measured faster (tiled-default.h)
+-        if (ggml_cpu_has_avx2() && !ggml_cpu_tiled_prefers(cur->type)) {
++        if (ggml_cpu_has_avx2() && !ggml_cpu_tiled_prefers(cur->type) && !ggml_cpu_kq32_prefers(cur->type)) {
+             if (cur->ne[1] % 8 == 0) {
+                 return &q4_K_8x8_q8_K;
+             }
