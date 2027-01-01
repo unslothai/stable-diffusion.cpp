@@ -426,6 +426,9 @@ bool ModelManager::finish_file_reads(const std::vector<TensorState*>* states, bo
             LOG_WARN("model manager background weight read failed");
         }
         job->ticket.reset();
+        if (read && job->lock_failed) {
+            warn_params_not_locked();
+        }
         for (TensorState* state : job->states) {
             file_read_states_.erase(state);
             if (read && state != nullptr) {
@@ -556,10 +559,17 @@ WeightReadResult ModelManager::schedule_param_reads(const std::vector<ggml_tenso
     if (file_read_queue_ == nullptr) {
         file_read_queue_ = std::make_unique<sd::weights::FileReadQueue>();
     }
-    std::vector<TensorState*> read_states = raw->states;
+    std::vector<TensorState*> read_states        = raw->states;
+    std::vector<ParamsStorageBlock*> read_blocks = raw->storage_blocks;
     // No logging on the worker: a log callback may dispatch to the thread waiting on this read.
     try {
-        raw->ticket = file_read_queue_->enqueue([this, read_states]() { return load_tensors(read_states, false); });
+        raw->ticket = file_read_queue_->enqueue([this, raw, read_states, read_blocks]() {
+            if (!load_tensors(read_states, false)) {
+                return false;
+            }
+            raw->lock_failed = !lock_params_storage_blocks(read_blocks);
+            return true;
+        });
     } catch (const std::system_error& e) {
         LOG_WARN("model manager cannot start the background read thread: %s", e.what());
         return WeightReadResult::Full;

@@ -1,6 +1,7 @@
 #ifndef __MODEL_MANAGER_H__
 #define __MODEL_MANAGER_H__
 
+#include <atomic>
 #include <cstdint>
 #include <list>
 #include <map>
@@ -14,6 +15,7 @@
 
 #include "core/device_release_credit.h"
 #include "core/file_read_queue.h"
+#include "core/lockable_memory.h"
 #include "device_residency_manager.h"
 #include "model_component.h"
 #include "model_loader.h"
@@ -65,6 +67,8 @@ private:
 
     struct ParamsStorageBlock {
         ggml_backend_buffer_t buffer = nullptr;
+        // The memory of buffer when it is locked for the card after the read.
+        std::unique_ptr<SDLockableMemory> lockable_memory;
         std::vector<MmapTensorStore> mmap_tensor_stores;
         std::vector<TensorState*> states;
     };
@@ -89,6 +93,7 @@ private:
         std::vector<TensorState*> states;
         std::vector<ParamsStorageBlock*> storage_blocks;
         size_t bytes = 0;
+        std::atomic<bool> lock_failed{false};
         sd::weights::FileReadQueue::Ticket ticket;
     };
 
@@ -124,7 +129,8 @@ private:
     std::unique_ptr<sd::weights::FileReadQueue> file_read_queue_;
     std::map<std::pair<uintptr_t, ggml_backend_t>, RuntimeResidency> runtime_residencies_;
     std::unordered_set<uintptr_t> runtime_owners_;
-    bool warned_split_lora_skip_ = false;
+    bool warned_split_lora_skip_   = false;
+    bool warned_params_not_locked_ = false;
     std::set<std::string> common_ignore_tensors_;
     std::vector<LoraSpec> loras_;
     std::set<ModelLoader::FileId> lora_sources_;
@@ -190,6 +196,8 @@ private:
     void release_params_storage_blocks(bool force                                            = false,
                                        const std::unordered_set<TensorState*>* target_states = nullptr);
     void free_compute_staging_block(ComputeStagingBlock& block);
+    static bool lock_params_storage_blocks(const std::vector<ParamsStorageBlock*>& blocks);
+    void warn_params_not_locked();
     void free_params_storage_block(ParamsStorageBlock& block);
     void erase_params_storage_block(ParamsStorageBlock* block);
     void reset_lora_applied_params();

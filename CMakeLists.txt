@@ -389,6 +389,10 @@ if (SD_CUDA)
     # Keep the driver stub on downstream link lines when no driver is installed.
     target_link_libraries(${SD_LIB} PUBLIC CUDA::cuda_driver)
     set_property(SOURCE src/core/ggml_extend_backend.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
+    if (NOT WIN32)  # Windows still locks before the read: the new order gains little there, and the first copy got slower.
+        set_property(SOURCE src/core/lockable_memory.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_CUDA)
+    endif()
+    target_link_libraries(${SD_LIB} PRIVATE CUDA::cudart)
     if (NOT SD_USE_UPSTREAM_GGML)
         # Some kernels of ggml-patches exist in src/core/cuda too; an installed or unpatched ggml lacks the patches.
         if (SD_USE_SYSTEM_GGML OR NOT EXISTS "${SD_GGML_SOURCE_DIR}/src/ggml-cuda/norm-channel.cu")
