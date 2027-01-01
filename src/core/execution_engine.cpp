@@ -453,7 +453,7 @@ namespace sd {
             }
             requests.push_back({size.backend, session_.owner_id(), pending,
                                 retained, limit, session_.reuse_device_query_,
-                                sd_backend_graph_scratch_size(size.backend, graph, session_.pool_bytes_[size.backend])});
+                                sd_backend_graph_scratch_size(size.backend, graph)});
         }
         return requests;
     }
@@ -556,10 +556,6 @@ namespace sd {
             last_compute_status_ = status;
             LOG_ERROR("%s compute failed: %s", task_.description.c_str(), ggml_status_to_string(status));
             return false;
-        }
-        if (!is_multi_device()) {
-            auto& held = session_.pool_bytes_[session_.backend_];
-            held       = std::max(held, sd_backend_graph_pool_size(session_.backend_, graph));
         }
         const std::string description = task_.description;
         if (!task_.debug_tensors.empty()) {

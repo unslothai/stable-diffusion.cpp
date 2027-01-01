@@ -1,11 +1,9 @@
 // Work memory of the direct CUDA convolutions (ggml-patches/0095) and the free memory the planner keeps for it.
-// The same size from core/cuda_conv_scratch.h, for the ggml of llama.cpp. Shapes and numbers only, so no card is needed.
+// Shapes and numbers only, so no card is needed.
 #include "conv-scratch.h"
-#include "core/cuda_conv_scratch.h"
 #include "device_residency_manager.h"
 
 #include <cstdio>
-#include <random>
 #include <vector>
 
 static int failures = 0;
@@ -54,52 +52,6 @@ int main() {
     // A video VAE's 3D convolution.
     const auto video = ggml_cuda_plan_conv({ 512, 512, 6, 512, 512, 4, 3, 3, 3, 1, 1, 1, 1, 1, 0, 1, 1, 1, 128, 128, 1 }, false, 40);
     check("3D", video.fits && video.scratch == size_t(514) * 514 * 6 * 128 * 2);
-
-    std::mt19937 rng(7);
-    auto pick = [&](std::initializer_list<int64_t> values) { return values.begin()[rng() % values.size()]; };
-    int compared = 0, scratch_used = 0;
-    for (int i = 0; i < 200000; ++i) {
-        const bool is_3d = i % 2;
-        const int64_t k = pick({1, 3, 5}), s = pick({1, 1, 2}), pad = pick({0, k / 2}), dil = pick({1, 1, 2});
-        const int64_t w = 1 + rng() % pick({16, 128, 1024, 4200}), h = 1 + rng() % pick({16, 128, 1024, 4200}), d = is_3d ? 1 + rng() % 24 : 1;
-        const int64_t ic = pick({3, 16, 64, 256, 512, 1024}), oc = pick({3, 16, 128, 512, 2048}), n = pick({1, 1, 1, 2, 6});
-        const auto out = [&](int64_t in) { return (in + 2 * pad - dil * (k - 1) - 1) / s + 1; };
-        if (std::min({w, h, is_3d ? d : w}) + 2 * pad <= dil * (k - 1)) {
-            continue;
-        }
-        ggml_tensor kernel = {}, input = {}, node = {};
-        kernel.type = GGML_TYPE_F16;
-        node.src[0] = &kernel;
-        node.src[1] = &input;
-        auto p      = reinterpret_cast<int32_t *>(node.op_params);
-        const int dims = is_3d ? 3 : 2;
-        const int64_t in_ne[3] = {w, h, d};
-        for (int j = 0; j < dims; ++j) {
-            input.ne[j]  = in_ne[j];
-            node.ne[j]   = out(in_ne[j]);
-            kernel.ne[j] = k;
-            p[j] = int32_t(s), p[dims + j] = int32_t(pad), p[2 * dims + j] = int32_t(dil);
-        }
-        node.op = is_3d ? GGML_OP_CONV_3D : GGML_OP_CONV_2D;
-        if (is_3d) {
-            p[9] = int32_t(ic), p[10] = int32_t(n), p[11] = int32_t(oc);
-        } else {
-            input.ne[2] = ic, input.ne[3] = n, kernel.ne[2] = ic, kernel.ne[3] = oc;
-        }
-        const bool blas = k == 1 && s == 1 && pad == 0;
-        const auto plan = ggml_cuda_plan_conv({ w, h, d, node.ne[0], node.ne[1], is_3d ? node.ne[2] : 1, k, k, is_3d ? k : 1, s, s, is_3d ? s : 1,
-                                                pad, pad, is_3d ? pad : 0, dil, dil, is_3d ? dil : 1, ic, oc, n }, blas, 192);
-        const size_t size = cuda_conv_scratch_size(&node, 192);
-        ++compared;
-        scratch_used += size != 0;
-        if (size != plan.scratch) {
-            printf("%lldx%lldx%lld kernel %lld channels %lld to %lld: %zu, not %zu\n", (long long) w, (long long) h, (long long) d, (long long) k,
-                   (long long) ic, (long long) oc, size, plan.scratch);
-            check("the engine counts as ggml-cuda does", false);
-            break;
-        }
-    }
-    printf("%d shapes compared, %d of them with scratch\n", compared, scratch_used);
 
     const size_t base = 512 * MiB;
     check("margin without scratch", device_safety_margin(base, 0) == base);

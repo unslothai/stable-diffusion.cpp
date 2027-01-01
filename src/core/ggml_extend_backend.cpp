@@ -1,5 +1,4 @@
 #include "core/ggml_extend_backend.h"
-#include "core/cuda_conv_scratch.h"
 #include "core/ggml_extensions.h"
 
 #include <algorithm>
@@ -800,38 +799,15 @@ bool sd_backend_set_buffer_cache_budget(ggml_backend_t backend, size_t bytes) {
     return true;
 }
 
-using GraphScratchSize = size_t (*)(ggml_backend_t, ggml_cgraph*);
-
-static GraphScratchSize graph_scratch_size_fn(ggml_backend_t backend) {
+size_t sd_backend_graph_scratch_size(ggml_backend_t backend, ggml_cgraph* graph) {
     auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
-    if (dev == nullptr) {
-        return nullptr;
-    }
-    auto reg = ggml_backend_dev_backend_reg(dev);
-    return reinterpret_cast<GraphScratchSize>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_scratch_size"));
-}
-
-size_t sd_backend_graph_scratch_size(ggml_backend_t backend, ggml_cgraph* graph, size_t held) {
-    if (graph == nullptr) {
+    if (dev == nullptr || graph == nullptr) {
         return 0;
     }
-    if (auto fn = graph_scratch_size_fn(backend)) {
-        return fn(backend, graph);
-    }
-    const size_t size = sd_backend_graph_pool_size(backend, graph);
-    return size > held ? size - held : 0;
-}
-
-size_t sd_backend_graph_pool_size(ggml_backend_t backend, ggml_cgraph* graph) {
-    if (graph == nullptr || !sd_backend_is(backend, "CUDA") || graph_scratch_size_fn(backend) != nullptr) {
-        return 0;
-    }
-    constexpr int64_t most_sms = 192;  // of any card: it only matters for maps whose scratch is small
-    size_t size                = 0;
-    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
-        size = std::max(size, cuda_conv_scratch_size(ggml_graph_node(graph, i), most_sms));
-    }
-    return size;
+    auto reg               = ggml_backend_dev_backend_reg(dev);
+    using GraphScratchSize = size_t (*)(ggml_backend_t, ggml_cgraph*);
+    auto fn                = reinterpret_cast<GraphScratchSize>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_scratch_size"));
+    return fn != nullptr ? fn(backend, graph) : 0;
 }
 
 ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
