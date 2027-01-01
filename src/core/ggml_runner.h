@@ -291,6 +291,9 @@ protected:
         int64_t smallest_tile,
         int n_threads);
 
+    // compute() for a graph whose new_graph_custom size grows with the clip: compute_ctx is sized to hold it.
+    std::optional<sd::Tensor<float>> compute_with_graph_size(get_graph_cb_t get_graph, size_t graph_size, int n_threads);
+
     bool has_cache_tensors() const {
         return !execution_session_.cache().empty();
     }

@@ -60,6 +60,8 @@ namespace sd {
         std::vector<ggml_backend_t> segment_backends_;
         bool primary_notice_logged_ = false;
         std::map<ggml_backend_t, size_t> logged_compute_bytes_;
+        // Work memory that earlier graphs of this session made the backend's pool keep (sd_backend_graph_pool_size).
+        std::map<ggml_backend_t, size_t> pool_bytes_;
         size_t logged_segment_count_ = 0;
         bool started_                = false;
         bool executing_              = false;

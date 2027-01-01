@@ -1413,7 +1413,7 @@ struct T5CLIPEmbedder : public Conditioner {
                    bool is_umt5                                        = false,
                    std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
                    const char* model_args                              = nullptr)
-        : use_mask(use_mask), mask_pad(mask_pad), t5_tokenizer(is_umt5) {
+        : use_mask(use_mask), mask_pad(mask_pad), is_umt5(is_umt5), t5_tokenizer(is_umt5) {
         for (const auto& [key, value] : parse_key_value_args(model_args, "model arg")) {
             if (key == "chroma_use_t5_mask") {
                 bool parsed = false;
@@ -1510,7 +1510,8 @@ struct T5CLIPEmbedder : public Conditioner {
     std::tuple<std::vector<int>, std::vector<float>, std::vector<float>> tokenize(std::string text,
                                                                                   size_t min_length = 0,
                                                                                   size_t max_length = 0) {
-        auto parsed_attention = parse_prompt_attention(text);
+        // Wan was made with plain prompts: "[Camera: pan left]" and "COFFEE BREAK" are read as written.
+        auto parsed_attention = parse_prompt_attention(text, is_umt5);
 
         {
             std::stringstream ss;

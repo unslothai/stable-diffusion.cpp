@@ -99,7 +99,8 @@ bool validate_tensor_types(sd_type_t type, const char* tensor_type_rules);
 
 std::string trim(const std::string& s);
 
-std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::string& text);
+// round_only: square brackets and the word BREAK are text, only (word:1.2) is a weight.
+std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::string& text, bool round_only = false);
 // For LLM text encoders: the prompt as typed, one piece at weight 1.
 std::vector<std::pair<std::string, float>> parse_llm_prompt(const std::string& text);
 std::vector<std::pair<std::string, float>> split_quotation_attention(

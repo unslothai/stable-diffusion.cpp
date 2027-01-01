@@ -968,7 +968,7 @@ sd::Tensor<float> clip_preprocess(const sd::Tensor<float>& image, int target_wid
 //  [', sun, ', 1.1],
 //  ['sky', 1.4641000000000006],
 //  ['.', 1.1]]
-std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::string& text) {
+std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::string& text, bool round_only) {
     std::vector<std::pair<std::string, float>> res;
     std::vector<int> round_brackets;
     std::vector<int> square_brackets;
@@ -1047,7 +1047,7 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
 
         if (text == "(") {
             round_brackets.push_back((int)res.size());
-        } else if (text == "[") {
+        } else if (text == "[" && !round_only) {
             square_brackets.push_back((int)res.size());
         } else if (text == ")" && !round_brackets.empty()) {
             multiply_range(round_brackets.back(), round_bracket_multiplier);
@@ -1057,7 +1057,7 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
             square_brackets.pop_back();
         } else if (text.size() == 2 && text[0] == '\\') {
             res.push_back({text.substr(1), 1.0f});
-        } else if (!inside_word && std::regex_search(text, m2, re_break)) {
+        } else if (!round_only && !inside_word && std::regex_search(text, m2, re_break)) {
             res.push_back({"BREAK", -1.0f});
         } else {
             res.push_back({text, 1.0f});

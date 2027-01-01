@@ -1541,8 +1541,14 @@ namespace WAN {
             return static_cast<int>(ae.z_dim);
         }
 
+        // One pass of the network per latent frame; a 3D convolution split for Metal takes twice the nodes.
+        size_t graph_size(const sd::Tensor<float>& z_tensor, bool decode_graph) const {
+            const int64_t frames = z_tensor.shape()[2];
+            return (sd_backend_is(runtime_backend, "MTL") ? 20480 : 10240) * (decode_graph ? frames : 1 + (frames + 2) / 4);
+        }
+
         ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
-            ggml_cgraph* gf = new_graph_custom((decode_graph ? 20480 : 10240) * z_tensor.shape()[2]);
+            ggml_cgraph* gf = new_graph_custom(graph_size(z_tensor, decode_graph));
             ggml_tensor* z  = make_input(z_tensor);
 
             auto runner_ctx              = get_context();
@@ -1557,7 +1563,7 @@ namespace WAN {
         }
 
         ggml_cgraph* build_temporal_tile_graph(const sd::Tensor<float>& z_tensor, int chunk_idx, int decode_frames) {
-            ggml_cgraph* gf = new_graph_custom(std::max<size_t>(20480, 20480 * z_tensor.shape()[2]));
+            ggml_cgraph* gf = new_graph_custom(graph_size(z_tensor, true));
 
             ae.clear_cache();
 
@@ -1625,7 +1631,7 @@ namespace WAN {
                     return build_temporal_tile_graph(input_tile, static_cast<int>(tile.start), config.decode_frames);
                 };
                 return restore_trailing_singleton_dims(
-                    GGMLRunner::compute(get_graph, n_threads, false),
+                    compute_with_graph_size(get_graph, graph_size(input_tile, true), n_threads),
                     static_cast<size_t>(input.dim()));
             });
 
@@ -1641,10 +1647,11 @@ namespace WAN {
             if (z.dim() == 4) {
                 input = z.unsqueeze(2);
             }
-            auto get_graph = [&]() -> ggml_cgraph* {
-                return build_graph(input.empty() ? z : input, decode_graph);
+            const auto& frames = input.empty() ? z : input;
+            auto get_graph     = [&]() -> ggml_cgraph* {
+                return build_graph(frames, decode_graph);
             };
-            auto result = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false),
+            auto result = restore_trailing_singleton_dims(compute_with_graph_size(get_graph, graph_size(frames, decode_graph), n_threads),
                                                           input.empty() ? z.dim() : input.dim());
             if (!result.empty() && z.dim() == 4) {
                 result.squeeze_(2);
