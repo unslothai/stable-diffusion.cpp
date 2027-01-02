@@ -188,11 +188,20 @@ static void convert_rows_across_blocks(char* src, ggml_type src_type, char* dst,
         step += n_per_row;
     }
     step *= std::max<int64_t>(1, (1 << 20) / step);
+    std::vector<float> values;
     for (int64_t at = 0; at < n; at += step) {
         const int64_t count = std::min(step, n - at);
-        convert_tensor(src + at / block * ggml_type_size(src_type), src_type,
-                       dst + ggml_row_size(dst_type, n_per_row) * (at / n_per_row), dst_type,
-                       static_cast<int>(count / n_per_row), static_cast<int>(n_per_row), imatrix);
+        const char* from    = src + at / block * ggml_type_size(src_type);
+        char* to            = dst + ggml_row_size(dst_type, n_per_row) * (at / n_per_row);
+        if (!imatrix.empty() || !ggml_is_quantized(dst_type)) {
+            convert_tensor(const_cast<char*>(from), src_type, to, dst_type,
+                           static_cast<int>(count / n_per_row), static_cast<int>(n_per_row), imatrix);
+            continue;
+        }
+        // Without weights: the weighted search takes 20 times as long for a tenth less error.
+        values.resize(count);
+        ggml_get_type_traits(src_type)->to_float(from, values.data(), count);
+        ggml_quantize_chunk(dst_type, values.data(), to, 0, count / n_per_row, n_per_row, nullptr);
     }
 }
 
