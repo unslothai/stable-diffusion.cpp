@@ -30,7 +30,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
                                    bool is_conv,
                                    WeightAdapter::ForwardParams::conv2d_params_t conv_params,
                                    float scale,
-                                   const ggml_tensor* model_weight,  // conv: 4D [kw, kh, in, out], gives the kernel size
+                                   const ggml_tensor* model_weight,
                                    bool force_prec_f32     = false,
                                    bool force_f16_prec_f32 = false);
 

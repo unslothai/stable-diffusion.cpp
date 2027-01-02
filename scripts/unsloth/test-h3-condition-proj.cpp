@@ -1,4 +1,3 @@
-// MiniMax-H3 condition_proj precision regression test (FP16 weights, LoRA, LoKr, CPU/GPU).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -169,13 +168,11 @@ RunResult run_condition_proj(ggml_backend_t backend,
             lora->lora_tensors[key + ".lora_down"]  = lora_down;
             lora->lora_tensors[key + ".lora_up"]    = lora_up;
         } else if (adapter_kind == AdapterKind::LOKR_DENSE) {
-            // uq=32, vq=64 (32*64=2048), up=16, vp=16 (16*16=256)
             lokr_w1                             = ggml_new_tensor_2d(wctx, eff_adapter, 32, 16);
             lokr_w2                             = ggml_new_tensor_2d(wctx, eff_adapter, 64, 16);
             lora->lora_tensors[key + ".lokr_w1"] = lokr_w1;
             lora->lora_tensors[key + ".lokr_w2"] = lokr_w2;
         } else if (adapter_kind == AdapterKind::LOKR_FACTORED) {
-            // w1 = w1a @ w1b: w1b [32, 4], w1a [4, 16]; w2 = w2a @ w2b: w2b [64, 4], w2a [4, 16]
             lokr_w1b                              = ggml_new_tensor_2d(wctx, eff_adapter, 32, 4);
             lokr_w1a                              = ggml_new_tensor_2d(wctx, eff_adapter, 4, 16);
             lokr_w2b                              = ggml_new_tensor_2d(wctx, eff_adapter, 64, 4);
@@ -264,7 +261,6 @@ RunResult run_condition_proj(ggml_backend_t backend,
     } else {
         std::vector<GGMLBlock*> all_blocks;
         model.get_all_blocks(all_blocks);
-        // condition_proj is the Linear with in=TEXT_DIM, out=HIDDEN.
         std::map<std::string, ggml_tensor*> pmap;
         model.get_param_tensors(pmap);
         ggml_tensor* cp_w = pmap["condition_proj.weight"];
@@ -369,7 +365,7 @@ bool check_graph_expect(const char* label, const GraphStats& st, int want_total,
     return pass;
 }
 
-}  // namespace
+}
 
 int main() {
     ggml_backend_load_all();
@@ -380,7 +376,7 @@ int main() {
     bool ok = true;
     const std::vector<float> dummy_in;
 
-    // 1. Graph-level checks (non-CPU backend=nullptr tests GPU graph flags; cpu tests CPU F16->F32 cast).
+    // backend=nullptr builds the non-CPU graph (no CPU-only F16->F32 cast).
     ok &= check_graph_expect("graph gpu native F16",
                              run_condition_proj(nullptr, cpu, GGML_TYPE_F16, GGML_TYPE_COUNT, AdapterKind::NONE, GGML_TYPE_F32, dummy_in, false, false, false).graph,
                              1, 1, 0, 0, 1);
@@ -424,7 +420,6 @@ int main() {
                              run_condition_proj(nullptr, cpu, GGML_TYPE_F16, GGML_TYPE_COUNT, AdapterKind::NONE, GGML_TYPE_F32, dummy_in, false, false, false, false, 8).graph,
                              1, 1, 0, 0, 1);
 
-    // CPU graph checks: F16 weights cast to F32, BF16 untouched.
     ok &= check_graph_expect("graph cpu native F16 casts to F32",
                              run_condition_proj(cpu, cpu, GGML_TYPE_F16, GGML_TYPE_COUNT, AdapterKind::NONE, GGML_TYPE_F32, dummy_in, false, false, false).graph,
                              1, 1, 0, 1, 0);
@@ -441,8 +436,7 @@ int main() {
                              run_condition_proj(cpu, cpu, GGML_TYPE_BF16, GGML_TYPE_COUNT, AdapterKind::LORA_SCALED, GGML_TYPE_F16, dummy_in, false, false, false).graph,
                              3, 2, 1, 2, 0);
 
-    // 2. Numerical execution: large unnormalized hidden states.
-    // Case A: individual elements <= 2000 (fit in FP16), partial dot product ~ 1.6e5 (overflows FP16 acc).
+    // input_dot_overflow: elements fit in FP16, but partial dot products (~2e5) overflow an FP16 accumulator.
     std::vector<float> input_dot_overflow(TEXT_DIM * TOKENS);
     std::vector<float> input_outlier(TEXT_DIM * TOKENS);
     {
