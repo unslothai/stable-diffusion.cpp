@@ -150,27 +150,36 @@ private:
             if (type == static_cast<uint32_t>(GGUFMetadataType::INT32) && count >= 1 && count <= 8 &&
                 key.compare(0, shape_prefix.size(), shape_prefix) == 0) {
                 std::vector<int64_t> ne(count);
+                bool valid = true;
                 for (size_t i = ne.size(); i-- > 0;) {
                     int32_t dim = 0;
                     if (!safe_read(fin, dim))
                         return false;
                     ne[i] = dim;
+                    valid &= dim > 0;
                 }
-                stack_wide_dims(ne);
-                original_shapes_[key.substr(shape_prefix.size())] = std::move(ne);
+                if (valid && stack_wide_dims(ne)) {
+                    original_shapes_.emplace(key.substr(shape_prefix.size()), std::move(ne));  // the first of equal keys
+                }
                 return true;
             }
         }
         return skip_metadata_values(fin, static_cast<GGUFMetadataType>(type), count);
     }
 
-    static void stack_wide_dims(std::vector<int64_t>& shape) {
+    // False when a dimension to stack is negative or the product does not fit.
+    static bool stack_wide_dims(std::vector<int64_t>& shape) {
         for (size_t i = GGML_MAX_DIMS; i < shape.size(); i++) {
-            shape[GGML_MAX_DIMS - 1] *= shape[i];  // stack to last dim;
+            int64_t& last = shape[GGML_MAX_DIMS - 1];
+            if (last < 0 || shape[i] < 0 || (shape[i] != 0 && last > INT64_MAX / shape[i])) {
+                return false;
+            }
+            last *= shape[i];
         }
         if (shape.size() > GGML_MAX_DIMS) {
             shape.resize(GGML_MAX_DIMS);
         }
+        return true;
     }
 
     GGUFTensorInfo read_tensor_info(std::ifstream& fin) {
@@ -196,7 +205,8 @@ private:
 
         if (n_dims > GGML_MAX_DIMS) {
             has_wide_tensors_ = true;
-            stack_wide_dims(info.shape);
+            if (!stack_wide_dims(info.shape))
+                throw std::runtime_error("invalid dimensions of tensor '" + info.name + "'");
         }
 
         uint32_t type;
@@ -284,10 +294,13 @@ public:
         }
         uint64_t left = 1;
         for (int64_t dim : stored) {
+            if (dim <= 0 || left > static_cast<uint64_t>(INT64_MAX / dim)) {
+                return stored;
+            }
             left *= static_cast<uint64_t>(dim);
         }
         for (int64_t dim : original->second) {
-            if (dim <= 0 || left % static_cast<uint64_t>(dim) != 0) {
+            if (left % static_cast<uint64_t>(dim) != 0) {
                 return stored;
             }
             left /= static_cast<uint64_t>(dim);

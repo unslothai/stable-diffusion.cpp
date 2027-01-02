@@ -101,7 +101,8 @@ struct LoraModel : public GGMLRunner {
             if (filter && !filter(name))
                 continue;
             const bool scalar  = source.nelements() == 1 && (ends_with(name, ".alpha") || ends_with(name, ".scale"));
-            auto* tensor       = ggml_new_tensor(params_ctx, scalar ? GGML_TYPE_F32 : source.type, source.n_dims, source.ne);
+            const auto type    = source.expected_type != GGML_TYPE_COUNT ? source.expected_type : source.type;
+            auto* tensor       = ggml_new_tensor(params_ctx, scalar ? GGML_TYPE_F32 : type, source.n_dims, source.ne);
             lora_tensors[name]       = tensor;
             lora_tensor_n_dims[name] = source.n_dims;
             if (scalar) {

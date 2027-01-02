@@ -3,6 +3,8 @@
 // has its true shape and its values.
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -38,9 +40,12 @@ int main(int argc, char** argv) {
         {"video.weight", GGML_TYPE_F16, {2, 2, 48, COUNT / 192}, {896, 48, 1, 2, 2}, {2, 2, 1, 48 * 896}, GGML_TYPE_F16, 0.f},
         {"other.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {ROWS, COLUMNS + 1}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
         {"zero.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {0, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
+        // Two negative sides, and five last sides whose product is ROWS once it wraps at 64 bits.
+        {"negative.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {-ROWS, -1, 1, 1, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
+        {"huge.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {4323, 2731, 409891, 7623851, ROWS, 1, 1, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
     };
 
-    ggml_context* ctx  = ggml_init({64 * COUNT, nullptr, false});
+    ggml_context* ctx  = ggml_init({128 * COUNT, nullptr, false});
     gguf_context* gguf = gguf_init_empty();
     for (const auto& c : cases) {
         ggml_tensor* tensor = ggml_new_tensor(ctx, c.type, static_cast<int>(c.stored.size()), c.stored.data());
@@ -48,6 +53,11 @@ int main(int argc, char** argv) {
         convert_tensor(values.data(), GGML_TYPE_F32, tensor->data, c.type, static_cast<int>(COUNT / c.stored[0]), static_cast<int>(c.stored[0]));
         gguf_add_tensor(gguf, tensor);
         gguf_set_arr_data(gguf, (std::string("comfy.gguf.orig_shape.") + c.name).c_str(), GGUF_TYPE_INT32, c.original.data(), c.original.size());
+    }
+    // "flat.weighT" becomes a second key of flat.weight in the second round; no tensor has the other name.
+    for (const char* key : {"comfy.gguf.orig_shape.flat.weighT", "comfy.gguf.orig_shape.missing.weight"}) {
+        const int32_t swapped[] = {COLUMNS, ROWS};
+        gguf_set_arr_data(gguf, key, GGUF_TYPE_INT32, swapped, 2);
     }
     if (!gguf_write_to_file(gguf, path.c_str(), false)) {
         printf("RESULT FAIL, cannot write %s\n", path.c_str());
@@ -59,40 +69,57 @@ int main(int argc, char** argv) {
         printf("%s %s: %s\n", ok ? "ok  " : "FAIL", name, what.c_str());
         failures += !ok;
     };
-    ModelLoader loader;
-    if (!loader.init_from_file(path) || (loader.set_wtype_override(GGML_TYPE_COUNT), false)) {
-        printf("RESULT FAIL, cannot read %s\n", path.c_str());
-        return 1;
-    }
-    for (const auto& c : cases) {
-        const TensorStorage storage = loader.get_tensor_storage_map().at(c.name);
-        std::string shape;
-        bool same = true;
-        for (int i = 0; i < 4; i++) {
-            same &= storage.ne[i] == (i < static_cast<int>(c.expected.size()) ? c.expected[i] : 1);
-            shape += (i ? "," : "") + std::to_string(storage.ne[i]);
+    // Round 1 repeats it with a repeated key, which ggml's own reader refuses, and with the file mapped.
+    for (int round = 0; round < 2; round++) {
+        if (round == 1) {
+            std::ifstream in(path, std::ios::binary);
+            std::string bytes((std::istreambuf_iterator<char>(in)), {});
+            in.close();
+            bytes[bytes.find("flat.weighT") + 10] = 't';
+            std::ofstream(path, std::ios::binary) << bytes;
         }
-        check(same, c.name, "shape " + shape);
-        if (!same) continue;
-        const ggml_type type = storage.expected_type != GGML_TYPE_COUNT ? storage.expected_type : storage.type;
-        check(type == c.loaded, c.name, std::string("type ") + ggml_type_name(type));
-        if (type != c.loaded) continue;
-        ggml_tensor* loaded = ggml_new_tensor(ctx, type, 4, storage.ne);
-        ggml_set_name(loaded, c.name);
-        if (!loader.load_tensor(storage, loaded)) {
-            check(false, c.name, "load");
-            continue;
+        ModelLoader loader;
+        if (!loader.init_from_file(path) || (loader.set_wtype_override(GGML_TYPE_COUNT), false)) {
+            printf("RESULT FAIL, cannot read %s\n", path.c_str());
+            return 1;
         }
-        std::vector<float> got(COUNT), want(COUNT);
-        convert_tensor(loaded->data, type, got.data(), GGML_TYPE_F32, static_cast<int>(COUNT / storage.ne[0]), static_cast<int>(storage.ne[0]));
-        convert_tensor(ggml_get_tensor(ctx, c.name)->data, c.type, want.data(), GGML_TYPE_F32, static_cast<int>(COUNT / c.stored[0]), static_cast<int>(c.stored[0]));
-        double off = 0, all = 0;
-        for (int64_t i = 0; i < COUNT; i++) {
-            off += std::pow(got[i] - want[i], 2);
-            all += std::pow(want[i], 2);
+        for (const auto& c : cases) {
+            const TensorStorage storage = loader.get_tensor_storage_map().at(c.name);
+            std::string shape;
+            bool same = true;
+            for (int i = 0; i < 4; i++) {
+                same &= storage.ne[i] == (i < static_cast<int>(c.expected.size()) ? c.expected[i] : 1);
+                shape += (i ? "," : "") + std::to_string(storage.ne[i]);
+            }
+            check(same, c.name, "shape " + shape);
+            if (!same) continue;
+            const ggml_type type = storage.expected_type != GGML_TYPE_COUNT ? storage.expected_type : storage.type;
+            check(type == c.loaded, c.name, std::string("type ") + ggml_type_name(type));
+            if (type != c.loaded) continue;
+            ggml_tensor* loaded = ggml_new_tensor(ctx, type, 4, storage.ne);
+            ggml_set_name(loaded, c.name);
+            std::vector<MmapTensorStore> mapping;
+            if (round == 1) {
+                std::map<std::string, ggml_tensor*> wanted = {{c.name, loaded}};
+                void* own = loaded->data;
+                mapping   = loader.mmap_tensors(wanted);
+                check((loaded->data != own) == (type == c.type), c.name, loaded->data != own ? "mapped" : "not mapped");
+            }
+            if (mapping.empty() && !loader.load_tensor(storage, loaded)) {
+                check(false, c.name, "load");
+                continue;
+            }
+            std::vector<float> got(COUNT), want(COUNT);
+            convert_tensor(loaded->data, type, got.data(), GGML_TYPE_F32, static_cast<int>(COUNT / storage.ne[0]), static_cast<int>(storage.ne[0]));
+            convert_tensor(ggml_get_tensor(ctx, c.name)->data, c.type, want.data(), GGML_TYPE_F32, static_cast<int>(COUNT / c.stored[0]), static_cast<int>(c.stored[0]));
+            double off = 0, all = 0;
+            for (int64_t i = 0; i < COUNT; i++) {
+                off += std::pow(got[i] - want[i], 2);
+                all += std::pow(want[i], 2);
+            }
+            const double error = std::sqrt(off / all);
+            check(error <= c.error, c.name, "relative error " + std::to_string(error));
         }
-        const double error = std::sqrt(off / all);
-        check(error <= c.error, c.name, "relative error " + std::to_string(error));
     }
     gguf_free(gguf);
     ggml_free(ctx);
