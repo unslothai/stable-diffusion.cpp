@@ -21,6 +21,9 @@ void convert_tensor(void* src,
                     int n_per_row,
                     std::vector<float> imatrix = {});
 
+// Type to load a quantized tensor whose rows do not fill whole blocks, which ggml cannot hold; GGML_TYPE_COUNT for any other.
+ggml_type type_for_rows(const TensorStorage& tensor_storage);
+
 class MmapWrapper;
 
 struct ModelFileData {

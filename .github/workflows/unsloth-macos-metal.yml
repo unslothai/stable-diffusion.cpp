@@ -137,7 +137,7 @@ jobs:
       - name: Metal and loader tests
         run: |
           set -eux
-          for t in metal-rope metal-small-scales metal-large-attention loader-wait conv3d-as-2d vulkan-video-vae; do
+          for t in metal-rope metal-small-scales metal-large-attention loader-wait gguf-true-shape conv3d-as-2d vulkan-video-vae; do
             clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include "scripts/unsloth/test-$t.cpp" \
               -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-$t"
           done
@@ -149,6 +149,7 @@ jobs:
           "$RUNNER_TEMP/test-conv3d-as-2d"
           "$RUNNER_TEMP/test-vulkan-video-vae"  # its arithmetic, on the processor
           "$RUNNER_TEMP/test-loader-wait" "$RUNNER_TEMP" 5000
+          "$RUNNER_TEMP/test-gguf-true-shape" "$RUNNER_TEMP"
 
       - name: LTX against the makers' output
         run: |
