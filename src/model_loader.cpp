@@ -168,6 +168,35 @@ void convert_tensor(void* src,
     }
 }
 
+ggml_type type_for_rows(const TensorStorage& tensor_storage) {
+    if (!ggml_is_quantized(tensor_storage.type) || tensor_storage.ne[0] % ggml_blck_size(tensor_storage.type) == 0) {
+        return GGML_TYPE_COUNT;
+    }
+    auto bits = [](ggml_type type) { return 8.0 * ggml_type_size(type) / ggml_blck_size(type); };
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+        if (tensor_storage.ne[0] % ggml_blck_size(type) == 0 && bits(type) >= bits(tensor_storage.type) + 1.0) {
+            return type;
+        }
+    }
+    return tensor_storage.ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+}
+
+// Blocks run on across rows here: convert groups of rows that start and end on a block.
+static void convert_rows_across_blocks(char* src, ggml_type src_type, char* dst, ggml_type dst_type, int64_t n, int64_t n_per_row, const std::vector<float>& imatrix) {
+    const int64_t block = ggml_blck_size(src_type);
+    int64_t step        = n_per_row;
+    while (step % block != 0) {
+        step += n_per_row;
+    }
+    step *= std::max<int64_t>(1, (1 << 20) / step);
+    for (int64_t at = 0; at < n; at += step) {
+        const int64_t count = std::min(step, n - at);
+        convert_tensor(src + at / block * ggml_type_size(src_type), src_type,
+                       dst + ggml_row_size(dst_type, n_per_row) * (at / n_per_row), dst_type,
+                       static_cast<int>(count / n_per_row), static_cast<int>(n_per_row), imatrix);
+    }
+}
+
 /*================================================= ModelLoader ==================================================*/
 
 ModelLoader::ModelLoader()
@@ -887,7 +916,7 @@ void ModelLoader::set_wtype_override(ggml_type wtype, std::string tensor_type_ru
     tensor_type_rules_ = tensor_type_rules;
     auto map_rules     = parse_tensor_type_rules(tensor_type_rules);
     for (auto& [name, tensor_storage] : tensor_storage_map) {
-        tensor_storage.expected_type = GGML_TYPE_COUNT;
+        tensor_storage.expected_type = type_for_rows(tensor_storage);
         ggml_type dst_type           = wtype;
         for (const auto& tensor_type_rule : map_rules) {
             std::regex pattern(tensor_type_rule.first);
@@ -1385,13 +1414,18 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         }
                         std::string processed_name = convert_tensor_name(tensor_storage.name, imatrix_version);
                         std::vector<float> imatrix = get_imatrix_collector().get_values(processed_name);
-                        convert_tensor((void*)target_buf,
-                                       tensor_storage.type,
-                                       convert_buf,
-                                       dst_tensor->type,
-                                       (int)tensor_storage.nelements() / (int)tensor_storage.ne[0],
-                                       (int)tensor_storage.ne[0],
-                                       std::move(imatrix));
+                        if (type_for_rows(tensor_storage) != GGML_TYPE_COUNT) {
+                            convert_rows_across_blocks(target_buf, tensor_storage.type, convert_buf, dst_tensor->type,
+                                                       tensor_storage.nelements(), tensor_storage.ne[0], imatrix);
+                        } else {
+                            convert_tensor((void*)target_buf,
+                                           tensor_storage.type,
+                                           convert_buf,
+                                           dst_tensor->type,
+                                           (int)tensor_storage.nelements() / (int)tensor_storage.ne[0],
+                                           (int)tensor_storage.ne[0],
+                                           std::move(imatrix));
+                        }
                     } else {
                         convert_buf = read_buf;
                     }

@@ -76,11 +76,12 @@ bool read_gguf_file(const std::string& file_path,
                 set_error(error, "unsupported GGUF tensor type (tensor '" + gguf_tensor_info.name + "')");
                 return false;
             }
+            const std::vector<int64_t> shape = gguf_reader.shape_of(gguf_tensor_info.name, gguf_tensor_info.shape);
             TensorStorage tensor_storage(
                 gguf_tensor_info.name,
                 gguf_tensor_info.type,
-                gguf_tensor_info.shape.data(),
-                static_cast<int>(gguf_tensor_info.shape.size()),
+                shape.data(),
+                static_cast<int>(shape.size()),
                 0,
                 data_offset + gguf_tensor_info.offset);
 
@@ -98,7 +99,8 @@ bool read_gguf_file(const std::string& file_path,
         ggml_tensor* dummy = ggml_get_tensor(ctx_meta_, name.c_str());
         size_t offset      = data_offset + gguf_get_tensor_offset(ctx_gguf_, i);
 
-        TensorStorage tensor_storage(name, dummy->type, dummy->ne, ggml_n_dims(dummy), 0, offset);
+        const std::vector<int64_t> shape = gguf_reader.shape_of(name, {dummy->ne, dummy->ne + ggml_n_dims(dummy)});
+        TensorStorage tensor_storage(name, dummy->type, shape.data(), static_cast<int>(shape.size()), 0, offset);
 
         if (ggml_nbytes(dummy) != tensor_storage.nbytes()) {
             gguf_free(ctx_gguf_);

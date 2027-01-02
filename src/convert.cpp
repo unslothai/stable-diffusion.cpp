@@ -54,6 +54,8 @@ static ggml_type get_export_tensor_type(ModelLoader& model_loader,
 
     if (model_loader.tensor_should_be_converted(tensor_storage, dst_type)) {
         tensor_type = dst_type;
+    } else if (type_for_rows(tensor_storage) != GGML_TYPE_COUNT) {
+        tensor_type = type_for_rows(tensor_storage);
     }
 
     return tensor_type;

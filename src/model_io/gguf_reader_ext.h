@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@ enum class GGUFMetadataType : uint32_t {
 class GGUFReader {
 private:
     std::vector<GGUFTensorInfo> tensors_;
+    std::map<std::string, std::vector<int64_t>> original_shapes_;
     bool has_wide_tensors_    = false;
     uint64_t remaining_bytes_ = 0;
     size_t data_offset_;
@@ -143,8 +145,32 @@ private:
         if (type == static_cast<uint32_t>(GGUFMetadataType::ARRAY)) {
             if (!safe_read(fin, type) || !safe_read(fin, count))
                 return false;
+            // Some files store a tensor reshaped and keep its true shape here, outermost dimension first.
+            static const std::string shape_prefix = "comfy.gguf.orig_shape.";
+            if (type == static_cast<uint32_t>(GGUFMetadataType::INT32) && count >= 1 && count <= 8 &&
+                key.compare(0, shape_prefix.size(), shape_prefix) == 0) {
+                std::vector<int64_t> ne(count);
+                for (size_t i = ne.size(); i-- > 0;) {
+                    int32_t dim = 0;
+                    if (!safe_read(fin, dim))
+                        return false;
+                    ne[i] = dim;
+                }
+                stack_wide_dims(ne);
+                original_shapes_[key.substr(shape_prefix.size())] = std::move(ne);
+                return true;
+            }
         }
         return skip_metadata_values(fin, static_cast<GGUFMetadataType>(type), count);
+    }
+
+    static void stack_wide_dims(std::vector<int64_t>& shape) {
+        for (size_t i = GGML_MAX_DIMS; i < shape.size(); i++) {
+            shape[GGML_MAX_DIMS - 1] *= shape[i];  // stack to last dim;
+        }
+        if (shape.size() > GGML_MAX_DIMS) {
+            shape.resize(GGML_MAX_DIMS);
+        }
     }
 
     GGUFTensorInfo read_tensor_info(std::ifstream& fin) {
@@ -170,11 +196,7 @@ private:
 
         if (n_dims > GGML_MAX_DIMS) {
             has_wide_tensors_ = true;
-            for (uint32_t i = GGML_MAX_DIMS; i < n_dims; i++) {
-                info.shape[GGML_MAX_DIMS - 1] *= info.shape[i];  // stack to last dim;
-            }
-            info.shape.resize(GGML_MAX_DIMS);
-            n_dims = GGML_MAX_DIMS;
+            stack_wide_dims(info.shape);
         }
 
         uint32_t type;
@@ -225,6 +247,7 @@ public:
                     version, (unsigned long long)tensor_count, (unsigned long long)metadata_kv_count);
 
         // --- Read Metadata ---
+        original_shapes_.clear();
         for (uint64_t i = 0; i < metadata_kv_count; i++) {
             if (!read_metadata(fin)) {
                 LOG_ERROR("read meta data failed");
@@ -252,6 +275,25 @@ public:
     }
 
     const std::vector<GGUFTensorInfo>& tensors() const { return tensors_; }
+
+    // The shape to use for a tensor: its stored one, or the original one when that holds as many elements.
+    std::vector<int64_t> shape_of(const std::string& name, const std::vector<int64_t>& stored) const {
+        auto original = original_shapes_.find(name);
+        if (original == original_shapes_.end()) {
+            return stored;
+        }
+        uint64_t left = 1;
+        for (int64_t dim : stored) {
+            left *= static_cast<uint64_t>(dim);
+        }
+        for (int64_t dim : original->second) {
+            if (dim <= 0 || left % static_cast<uint64_t>(dim) != 0) {
+                return stored;
+            }
+            left /= static_cast<uint64_t>(dim);
+        }
+        return left == 1 ? original->second : stored;
+    }
 
     bool has_tensors_beyond_ggml_limits() const { return has_wide_tensors_; }
     size_t data_offset() const { return data_offset_; }
