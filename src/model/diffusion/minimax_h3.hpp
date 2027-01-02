@@ -1154,6 +1154,10 @@ namespace MiniMaxH3 {
                          const String2TensorStorage& tensors = {},
                          const std::string prefix            = "") override {
             GGMLBlock::init_params(ctx, tensors, prefix);
+            // The encoder's hidden states are not normalized and overflow an FP16 matmul.
+            if (get_type(prefix + "condition_proj.weight", tensors, GGML_TYPE_F32) == GGML_TYPE_F16) {
+                std::dynamic_pointer_cast<Linear>(blocks["condition_proj"])->set_force_prec_f32(true);
+            }
             params["rope.inv_freq"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, config.rope_inv_freq_len);
             if (config.two_time) {
                 params["hyperflow_gate"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
