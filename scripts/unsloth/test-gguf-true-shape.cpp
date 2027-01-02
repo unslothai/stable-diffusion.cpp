@@ -1,3 +1,4 @@
+// Tensors stored under another shape load with their true one. Argument: a folder for a small file.
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -38,6 +39,7 @@ int main(int argc, char** argv) {
         {"other.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {ROWS, COLUMNS + 1}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
         {"zero.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {0, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
         {"negative.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {-ROWS, -1, 1, 1, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
+        // The last five sides multiply to ROWS once the product wraps at 64 bits.
         {"huge.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {4323, 2731, 409891, 7623851, ROWS, 1, 1, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
     };
 
