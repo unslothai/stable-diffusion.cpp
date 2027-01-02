@@ -817,6 +817,93 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
     return x;
 }
 
+ggml_tensor* ggml_ext_by_rows(GGMLRunnerContext* runner_ctx, ggml_type type, int64_t W, int64_t H, int64_t T, int64_t C, double row_bytes, const std::function<ggml_tensor*(int64_t, int64_t)>& part) {
+    auto ctx           = runner_ctx->ggml_ctx;
+    const char* env    = std::getenv("SD_ROWS_MB");
+    const double limit = (env != nullptr ? std::atof(env) : 256) * 1024 * 1024;
+    const int64_t rows = std::max({int64_t(1), (H + 31) / 32, int64_t(limit / row_bytes)});
+    if (rows >= H) {
+        auto out = part(0, H);
+        return out->type == type ? out : ggml_cast(ctx, out, type);
+    }
+    // Joining the parts with ggml_concat would hold the output twice.
+    auto one = ggml_get_tensor(ctx, "ggml_runner_build_in_tensor:one");
+    auto out = ggml_repeat_4d(ctx, type == one->type ? one : ggml_cast(ctx, one, type), W, H, T, C);
+    for (int64_t row = 0; row < H; row += rows) {
+        const int64_t n = std::min(rows, H - row);
+        auto place      = ggml_view_4d(ctx, out, W, n, T, C, out->nb[1], out->nb[2], out->nb[3], row * out->nb[1]);
+        auto written    = ggml_cpy(ctx, part(row, row + n), place);
+        // The whole output again, but after this copy. The offset goes back to its start.
+        out = ggml_view_4d(ctx, written, W, H, T, C, out->nb[1], out->nb[2], out->nb[3], size_t(0) - written->view_offs);
+        if (runner_ctx->graph != nullptr) {
+            ggml_build_forward_expand(runner_ctx->graph, out);
+        }
+    }
+    return out;
+}
+
+ggml_tensor* ggml_ext_conv_3d_rows(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b, ggml_tensor** past, bool no_past, int p0, int p1) {
+    auto ctx         = runner_ctx->ggml_ctx;
+    const int64_t W = x->ne[0], H = x->ne[1], T = x->ne[2], IC = x->ne[3], OC = w->ne[3] / IC;
+    GGML_ASSERT(w->ne[0] == 2 * p0 + 1 && w->ne[1] == 2 * p1 + 1 && (past != nullptr || w->ne[2] == 1));
+    const bool direct = runner_ctx->conv3d_direct_enabled;
+    auto before       = past != nullptr ? *past : nullptr;
+    auto kernel       = w;
+    if (before != nullptr && no_past && T == 1) {
+        // Zeros meet all taps but the last.
+        kernel = ggml_cont(ctx, ggml_view_4d(ctx, w, w->ne[0], w->ne[1], 1, w->ne[3], w->nb[1], w->nb[2], w->nb[3], (w->ne[2] - 1) * w->nb[2]));
+        before = nullptr;
+    }
+
+    // im2col holds the values under the kernel for every output in F16.
+    const double values = direct ? 2 * (T + kernel->ne[2] - 1) : kernel->ne[0] * kernel->ne[1] * kernel->ne[2] * T;
+
+    auto part = [&](int64_t first, int64_t end) {
+        const int64_t lo = std::max<int64_t>(first - p1, 0), hi = std::min<int64_t>(end + p1, H);
+        const int top = int(lo - first + p1), bottom = int(end + p1 - hi);
+        auto rows     = [&](ggml_tensor* t) {
+            t = ggml_ext_slice(runner_ctx, t, 1, lo, hi, false);
+            return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx, t, GGML_TYPE_F32);
+        };
+        auto input = rows(x);
+        if (before != nullptr) {
+            input = ggml_concat(ctx, rows(before), input, 2);
+        }
+        if (top != bottom) {
+            input = ggml_ext_pad_ext(runner_ctx, input, 0, 0, top, bottom, 0, 0, 0, 0);
+        }
+        if (!ggml_is_contiguous(input)) {
+            input = ggml_cont(ctx, input);
+        }
+        return ggml_ext_conv_3d(runner_ctx, input, kernel, nullptr, IC, 1, 1, 1, p0, top == bottom ? top : 0, 0, 1, 1, 1, false, direct);
+    };
+    auto out = ggml_ext_by_rows(runner_ctx, GGML_TYPE_F32, W, H, T, OC, 2. * W * IC * values, part);
+    if (b != nullptr) {
+        out = ggml_add_inplace(ctx, out, ggml_reshape_4d(ctx, b, 1, 1, 1, OC));
+    }
+    if (past != nullptr) {
+        // The next frames read the past from the same memory, so this layer is scheduled before it changes.
+        GGML_ASSERT(runner_ctx->graph != nullptr);
+        ggml_build_forward_expand(runner_ctx->graph, out);
+        auto all        = *past;
+        const int64_t n = all->ne[2], kept = std::max<int64_t>(n - T, 0);
+        auto frames     = [&](ggml_tensor* t, int64_t start, int64_t count) {
+            return ggml_view_4d(ctx, t, W, H, count, IC, t->nb[1], t->nb[2], t->nb[3], start * t->nb[2]);
+        };
+        auto write = [&](ggml_tensor* from, int64_t start, int64_t count) {
+            auto written = ggml_cpy(ctx, from, frames(all, start, count));
+            all          = ggml_view_4d(ctx, written, W, H, n, IC, all->nb[1], all->nb[2], all->nb[3], size_t(0) - start * all->nb[2]);
+        };
+        for (int64_t f = 0; f < kept && !no_past; ++f) {
+            write(frames(all, f + n - kept, 1), f, 1);
+        }
+        write(frames(x, T - (n - kept), n - kept), kept, n - kept);
+        ggml_build_forward_expand(runner_ctx->graph, all);
+        *past = all;
+    }
+    return out;
+}
+
 ggml_tensor* ggml_ext_full(GGMLRunnerContext* runner_ctx,
                            float value,
                            int64_t ne0,

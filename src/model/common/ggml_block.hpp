@@ -538,9 +538,13 @@ public:
         return "Conv2d";
     }
 
+    // x: [IC, T, H, W]
     ggml_tensor* forward_frames(GGMLRunnerContext* ctx, ggml_tensor* x) {
         ggml_tensor* w = params["weight"];
         w              = ggml_reshape_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], 1, in_channels * out_channels);
+        if (ctx->video_vae_in_place) {
+            return ggml_ext_conv_3d_rows(ctx, x, w, bias ? params["bias"] : nullptr, nullptr, false, padding.second, padding.first);
+        }
         return ggml_ext_conv_3d(ctx, x, w, bias ? params["bias"] : nullptr, in_channels,
                                 stride.second, stride.first, 1, padding.second, padding.first, 0, dilation.second, dilation.first, 1,
                                 false, ctx->conv3d_direct_enabled, scale);

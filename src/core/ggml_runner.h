@@ -113,6 +113,7 @@ struct GGMLRunnerContext {
     bool conv3d_direct_enabled                                       = false;
     bool conv3d_as_2d                                                = false;  // Metal: 3D convolutions as 2D ones, frames as channels
     bool video_vae_kernels                                           = false;
+    bool video_vae_in_place                                          = false;  // causal decoders: one frame at a time, past frames updated in place
     bool circular_x_enabled                                          = false;
     bool circular_y_enabled                                          = false;
     ggml_tensor* ip_context                                          = nullptr;
@@ -320,6 +321,9 @@ public:
 
 public:
     void free_cache_ctx_and_buffer();
+
+    // Cache tensors full of zeros, which graphs then update in place. false: they do not fit (last_compute_status).
+    bool reserve_cache_tensors(const std::vector<std::pair<std::string, ggml_tensor*>>& tensors);
 
     // do copy after alloc graph
     void set_backend_tensor_data(ggml_tensor* tensor, const void* data);

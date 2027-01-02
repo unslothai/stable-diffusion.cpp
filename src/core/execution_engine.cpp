@@ -1169,6 +1169,33 @@ namespace sd {
         sync_residency(session);
     }
 
+    bool ExecutionEngine::reserve_cache(ExecutionSession& session, const std::vector<std::pair<std::string, ggml_tensor*>>& tensors) {
+        if (session.executing_ || !start(session)) {
+            return false;
+        }
+        auto buft    = ggml_backend_get_default_buffer_type(session.backend_);
+        size_t bytes = 0;
+        for (const auto& entry : tensors) {
+            bytes = add_bytes(bytes, GGML_PAD(ggml_backend_buft_get_alloc_size(buft, entry.second), ggml_backend_buft_get_alignment(buft)));
+        }
+        if (auto manager = session.residency_manager_.lock()) {
+            const DeviceMemoryRequest request{session.backend_, session.owner_id(), bytes, session.resident_bytes(session.backend_),
+                                              session.max_backend_bytes_, false, 0};
+            if (!manager->ensure_compute_backend_capacity(request, {}, {}, {})) {
+                return false;
+            }
+        }
+        bool reserved = true;
+        for (const auto& entry : tensors) {
+            reserved = reserved && session.cache_.reserve(entry.first, entry.second);
+        }
+        if (!reserved) {
+            session.cache_.clear();
+        }
+        sync_residency(session);
+        return reserved;
+    }
+
     void ExecutionEngine::discard_graph(ExecutionSession& session) {
         GGML_ASSERT(!session.executing_);
         session.cache_.graph_end(false);

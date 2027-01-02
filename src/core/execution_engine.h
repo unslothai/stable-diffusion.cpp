@@ -110,6 +110,8 @@ namespace sd {
         bool start(ExecutionSession& session);
         void end(ExecutionSession& session);
         void clear_cache(ExecutionSession& session);
+        // Empty cache tensors that graphs update in place, all of them or none.
+        bool reserve_cache(ExecutionSession& session, const std::vector<std::pair<std::string, ggml_tensor*>>& tensors);
         void discard_graph(ExecutionSession& session);
         bool ensure_capacity(DeviceResidencyManager& manager,
                              const DeviceMemoryRequest& request,

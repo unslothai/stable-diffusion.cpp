@@ -196,6 +196,15 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
                               float scale         = 1.f,
                               bool allow_conv2d   = false);
 
+// A tensor of this type and shape from parts of a few rows (dimension 1), each one written to its place. row_bytes: memory
+// that one row needs on the way. SD_ROWS_MB: most memory of one part.
+ggml_tensor* ggml_ext_by_rows(GGMLRunnerContext* runner_ctx, ggml_type type, int64_t W, int64_t H, int64_t T, int64_t C, double row_bytes, const std::function<ggml_tensor*(int64_t, int64_t)>& part);
+
+// 3D convolution without stride, computed a few rows at a time, so that its work memory stays small for any picture.
+// x: [IC, T, H, W], w as for ggml_ext_conv_3d, with an odd kernel in space. past: [IC, KD - 1, H, W] in F16, the frames before x
+// (nullptr for KD == 1). They are replaced by the last frames of x, which needs runner_ctx->graph. no_past: they are still zeros.
+ggml_tensor* ggml_ext_conv_3d_rows(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b, ggml_tensor** past, bool no_past, int p0, int p1);
+
 // Constant and cast helpers require the built-in tensors initialized by GGMLRunner.
 ggml_tensor* ggml_ext_full(GGMLRunnerContext* runner_ctx,
                            float value,

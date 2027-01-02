@@ -40,6 +40,8 @@ namespace sd {
         RunnerCache& operator=(const RunnerCache&) = delete;
 
         ggml_tensor* get(const std::string& name) const;
+        // Empty memory (all zeros) under this name for graphs to write into. like: type and shape.
+        bool reserve(const std::string& name, ggml_tensor* like);
         void stage(const std::string& name, ggml_tensor* tensor);
         const std::map<std::string, ggml_tensor*>& outputs() const { return outputs_; }
         size_t pending_bytes(ggml_cgraph* graph) const;

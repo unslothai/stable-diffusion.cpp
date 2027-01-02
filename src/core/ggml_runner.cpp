@@ -234,6 +234,12 @@ void GGMLRunner::free_cache_ctx_and_buffer() {
     execution_engine_->clear_cache(execution_session_);
 }
 
+bool GGMLRunner::reserve_cache_tensors(const std::vector<std::pair<std::string, ggml_tensor*>>& tensors) {
+    const bool reserved  = execution_engine_->reserve_cache(execution_session_, tensors);
+    last_compute_status_ = reserved ? GGML_STATUS_SUCCESS : GGML_STATUS_ALLOC_FAILED;
+    return reserved;
+}
+
 void GGMLRunner::set_backend_tensor_data(ggml_tensor* tensor, const void* data) {
     // The scheduler only allocates standalone data tensors when they are
     // marked as graph inputs. The flag is harmless for single-backend graphs.

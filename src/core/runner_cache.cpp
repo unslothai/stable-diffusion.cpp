@@ -87,6 +87,16 @@ namespace sd {
         return cached_tensor(committed_, name);
     }
 
+    bool RunnerCache::reserve(const std::string& name, ggml_tensor* like) {
+        auto entry = CachedTensor::allocate(backend_, name, like);
+        if (entry == nullptr) {
+            return false;
+        }
+        ggml_backend_buffer_clear(entry->buffer, 0);
+        committed_[name] = std::move(entry);
+        return true;
+    }
+
     void RunnerCache::stage(const std::string& name, ggml_tensor* tensor) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
