@@ -1131,7 +1131,10 @@ namespace MiniMaxH3 {
             if (config.audio_latent_channels > 0) {
                 blocks["audio_patch_proj"] = std::make_shared<Linear>(config.audio_latent_channels, config.hidden_size, true, true);
             }
-            blocks["condition_proj"] = std::make_shared<Linear>(config.text_dim, config.hidden_size, true);
+            auto condition_proj = std::make_shared<Linear>(config.text_dim, config.hidden_size, true);
+            // Encoder hidden states are not normalized and overflow an FP16 matmul.
+            condition_proj->set_precision_flags(GGML_PRECISION_F32_F16);
+            blocks["condition_proj"] = condition_proj;
             if (!config.uses_adaln_curves()) {
                 blocks["time_embedder"] = std::make_shared<TimeEmbedder>(config.timestep_input_dim,
                                                                          config.time_embed_hidden_size,
@@ -1154,10 +1157,6 @@ namespace MiniMaxH3 {
                          const String2TensorStorage& tensors = {},
                          const std::string prefix            = "") override {
             GGMLBlock::init_params(ctx, tensors, prefix);
-            // The encoder's hidden states are not normalized and overflow an FP16 matmul.
-            if (get_type(prefix + "condition_proj.weight", tensors, GGML_TYPE_F32) == GGML_TYPE_F16) {
-                std::dynamic_pointer_cast<Linear>(blocks["condition_proj"])->set_force_prec_f32(true);
-            }
             params["rope.inv_freq"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, config.rope_inv_freq_len);
             if (config.two_time) {
                 params["hyperflow_gate"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
