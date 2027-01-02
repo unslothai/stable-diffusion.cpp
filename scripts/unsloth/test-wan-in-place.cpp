@@ -115,7 +115,9 @@ static bool write_weights(const std::string& path, const std::map<std::string, g
     file.write(reinterpret_cast<const char*>(&length), 8);
     file << head;
     for (const auto& [name, tensor] : params) {
-        const float scale = ggml_n_dims(tensor) > 1 ? 1.f / std::sqrt(float(ggml_nelements(tensor) / tensor->ne[ggml_n_dims(tensor) - 1])) : 0.1f;
+        // Values stay near 1 through all layers: larger ones overflow F16 and leave only NaN to compare.
+        const auto bias   = name.size() > 6 && name.compare(name.size() - 6, 6, "weight") == 0 ? params.find(name.substr(0, name.size() - 6) + "bias") : params.end();
+        const float scale = bias != params.end() ? 1.f / std::sqrt(float(ggml_nelements(tensor) / ggml_nelements(bias->second))) : 0.1f;
         const bool gamma  = name.find("gamma") != std::string::npos;
         std::vector<float> values(ggml_nelements(tensor));
         for (auto& v : values) {
@@ -163,16 +165,19 @@ int main(int argc, char** argv) {
         const auto z     = vae.noise(6, 5, 5);
         const auto whole = vae.run(z, false);
         double largest   = 0;
+        bool finite      = true;
         for (int64_t i = 0; i < whole.numel(); ++i) {
             largest = std::max<double>(largest, std::abs(whole.data()[i]));
+            finite  = finite && std::isfinite(whole.data()[i]);
         }
         for (const char* mb : {"512", "1", "0"}) {
             set("SD_ROWS_MB", mb);
             const auto frames = vae.run(z, true);
-            bool good         = !whole.empty() && frames.shape() == whole.shape() && largest > 0.01;
+            bool good         = !whole.empty() && finite && frames.shape() == whole.shape() && largest > 0.01;
             double worst      = 0;
             for (int64_t i = 0; good && i < whole.numel(); ++i) {
                 worst = std::max<double>(worst, std::abs(frames.data()[i] - whole.data()[i]));
+                good  = std::isfinite(frames.data()[i]);
             }
             good = good && worst <= 1e-5 * largest;
             failed += !good;
