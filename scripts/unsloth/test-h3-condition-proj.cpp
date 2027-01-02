@@ -116,7 +116,8 @@ enum class AdapterKind {
 struct RunResult {
     GraphStats graph;
     std::vector<float> output;
-    bool ok = false;
+    bool ok      = false;
+    bool skipped = false;
 };
 
 RunResult run_condition_proj(ggml_backend_t backend,
@@ -284,15 +285,25 @@ RunResult run_condition_proj(ggml_backend_t backend,
     res.ok    = true;
 
     if (compute_values && backend != nullptr) {
-        auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-        bool ok    = ggml_gallocr_alloc_graph(alloc, graph) &&
-                  ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
-        if (ok) {
-            res.output.resize(ggml_nelements(out));
-            ggml_backend_tensor_get(out, res.output.data(), 0, ggml_nbytes(out));
+        if (!sd_backend_is_cpu(backend)) {
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                if (!ggml_backend_supports_op(backend, ggml_graph_node(graph, i))) {
+                    res.skipped = true;
+                    break;
+                }
+            }
         }
-        res.ok = ok;
-        ggml_gallocr_free(alloc);
+        if (!res.skipped) {
+            auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            bool ok    = ggml_gallocr_alloc_graph(alloc, graph) &&
+                      ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
+            if (ok) {
+                res.output.resize(ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.output.data(), 0, ggml_nbytes(out));
+            }
+            res.ok = ok;
+            ggml_gallocr_free(alloc);
+        }
     }
 
     if (buffer) {
@@ -474,16 +485,24 @@ int main() {
             const double tol     = bf16_base ? 2e-2 : 2e-3;
             const bool log_hash  = bf16_base && sp.adapter == AdapterKind::NONE;
 
-            const auto want_a = run_condition_proj(cpu, cpu, sp.file_type, sp.exp_type, sp.adapter, sp.adapter_type, input_dot_overflow, true, sp.refiner, true);
             const auto got_a  = run_condition_proj(dev, dev, sp.file_type, sp.exp_type, sp.adapter, sp.adapter_type, input_dot_overflow, false, sp.refiner, true);
             std::string lbl_a = std::string(dev_label) + " dot " + sp.name;
-            ok &= want_a.ok && got_a.ok && check_close(lbl_a.c_str(), got_a.output, want_a.output, tol, log_hash);
+            if (got_a.skipped) {
+                std::printf("SKIP %-42s (backend lacks graph op)\n", lbl_a.c_str());
+            } else {
+                const auto want_a = run_condition_proj(cpu, cpu, sp.file_type, sp.exp_type, sp.adapter, sp.adapter_type, input_dot_overflow, true, sp.refiner, true);
+                ok &= want_a.ok && got_a.ok && check_close(lbl_a.c_str(), got_a.output, want_a.output, tol, log_hash);
+            }
 
             if (check_outlier && !sp.refiner) {
-                const auto want_b = run_condition_proj(cpu, cpu, sp.file_type, sp.exp_type, sp.adapter, sp.adapter_type, input_outlier, true, false, true);
                 const auto got_b  = run_condition_proj(dev, dev, sp.file_type, sp.exp_type, sp.adapter, sp.adapter_type, input_outlier, false, false, true);
                 std::string lbl_b = std::string(dev_label) + " outlier " + sp.name;
-                ok &= want_b.ok && got_b.ok && check_close(lbl_b.c_str(), got_b.output, want_b.output, tol, log_hash);
+                if (got_b.skipped) {
+                    std::printf("SKIP %-42s (backend lacks graph op)\n", lbl_b.c_str());
+                } else {
+                    const auto want_b = run_condition_proj(cpu, cpu, sp.file_type, sp.exp_type, sp.adapter, sp.adapter_type, input_outlier, true, false, true);
+                    ok &= want_b.ok && got_b.ok && check_close(lbl_b.c_str(), got_b.output, want_b.output, tol, log_hash);
+                }
             }
         }
     };
