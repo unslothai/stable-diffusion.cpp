@@ -145,6 +145,8 @@ int main(int argc, const char** argv) {
     std::thread async_worker(async_job_worker, std::ref(runtime));
 
     httplib::Server svr;
+    // On Windows this limit covers one whole send, and a job's JSON with its images is one send.
+    svr.set_write_timeout(300);
 
     svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
         std::string origin = req.get_header_value("Origin");

@@ -858,12 +858,14 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
             res.set_content(R"({"error":"no media for this job"})", "application/json");
             return;
         }
-        res.status = 200;
+        res.status = req.ranges.empty() ? 200 : 206;
         res.set_content_provider(
             bytes->size(),
             mime_type,
             [bytes](size_t offset, size_t length, httplib::DataSink& sink) {
-                return sink.write(reinterpret_cast<const char*>(bytes->data()) + offset, length);
+                // On Windows the write timeout covers one whole send, which a clip read back from the page file can exceed.
+                constexpr size_t piece = 1024 * 1024;
+                return sink.write(reinterpret_cast<const char*>(bytes->data()) + offset, std::min(length, piece));
             });
     });
 
