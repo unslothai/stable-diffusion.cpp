@@ -21,8 +21,7 @@ void convert_tensor(void* src,
                     int n_per_row,
                     std::vector<float> imatrix = {});
 
-// Some GGUF files cut a tensor into rows of 256 when its own rows do not fill whole blocks, and with the true shape ggml
-// cannot hold it. The type to load such a tensor in (about one bit wider, blocks of 32), GGML_TYPE_COUNT for any other.
+// Type to load a quantized tensor whose rows do not fill whole blocks, which ggml cannot hold; GGML_TYPE_COUNT for any other.
 ggml_type type_for_rows(const TensorStorage& tensor_storage);
 
 class MmapWrapper;

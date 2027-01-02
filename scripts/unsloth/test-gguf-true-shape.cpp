@@ -1,6 +1,3 @@
-// GGUF files with tensors stored under another shape, the true one in comfy.gguf.orig_shape.NAME. The
-// engine ended the load with "wrong shape in model file". Argument: a folder for a 1 MB file. Exit code 0: every tensor
-// has its true shape and its values.
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -24,12 +21,12 @@ int main(int argc, char** argv) {
 
     struct Case {
         const char* name;
-        ggml_type type;                // in the file
-        std::vector<int64_t> stored;   // innermost first
-        std::vector<int32_t> original; // outermost first, as in the file
+        ggml_type type;
+        std::vector<int64_t> stored;
+        std::vector<int32_t> original; // outermost first, as in the file; stored is innermost first
         std::vector<int64_t> expected;
         ggml_type loaded;
-        float error;  // largest relative error against the values in the file
+        float error;
     };
     const std::vector<Case> cases = {
         {"flat.weight", GGML_TYPE_F32, {COUNT}, {ROWS, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
@@ -40,7 +37,6 @@ int main(int argc, char** argv) {
         {"video.weight", GGML_TYPE_F16, {2, 2, 48, COUNT / 192}, {896, 48, 1, 2, 2}, {2, 2, 1, 48 * 896}, GGML_TYPE_F16, 0.f},
         {"other.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {ROWS, COLUMNS + 1}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
         {"zero.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {0, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
-        // Two negative sides, and five last sides whose product is ROWS once it wraps at 64 bits.
         {"negative.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {-ROWS, -1, 1, 1, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
         {"huge.weight", GGML_TYPE_F32, {COLUMNS, ROWS}, {4323, 2731, 409891, 7623851, ROWS, 1, 1, COLUMNS}, {COLUMNS, ROWS}, GGML_TYPE_F32, 0.f},
     };
@@ -54,7 +50,7 @@ int main(int argc, char** argv) {
         gguf_add_tensor(gguf, tensor);
         gguf_set_arr_data(gguf, (std::string("comfy.gguf.orig_shape.") + c.name).c_str(), GGUF_TYPE_INT32, c.original.data(), c.original.size());
     }
-    // "flat.weighT" becomes a second key of flat.weight in the second round; no tensor has the other name.
+    // The second round patches "flat.weighT" into a repeated "flat.weight" key, which ggml's reader refuses; "missing.weight" names no tensor.
     for (const char* key : {"comfy.gguf.orig_shape.flat.weighT", "comfy.gguf.orig_shape.missing.weight"}) {
         const int32_t swapped[] = {COLUMNS, ROWS};
         gguf_set_arr_data(gguf, key, GGUF_TYPE_INT32, swapped, 2);
@@ -69,7 +65,6 @@ int main(int argc, char** argv) {
         printf("%s %s: %s\n", ok ? "ok  " : "FAIL", name, what.c_str());
         failures += !ok;
     };
-    // Round 1 repeats it with a repeated key, which ggml's own reader refuses, and with the file mapped.
     for (int round = 0; round < 2; round++) {
         if (round == 1) {
             std::ifstream in(path, std::ios::binary);

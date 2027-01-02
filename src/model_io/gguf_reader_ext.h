@@ -145,7 +145,7 @@ private:
         if (type == static_cast<uint32_t>(GGUFMetadataType::ARRAY)) {
             if (!safe_read(fin, type) || !safe_read(fin, count))
                 return false;
-            // Some files store a tensor reshaped and keep its true shape here, outermost dimension first.
+            // Some files keep a tensor's true shape here, outermost dimension first.
             static const std::string shape_prefix = "comfy.gguf.orig_shape.";
             if (type == static_cast<uint32_t>(GGUFMetadataType::INT32) && count >= 1 && count <= 8 &&
                 key.compare(0, shape_prefix.size(), shape_prefix) == 0) {
@@ -159,7 +159,7 @@ private:
                     valid &= dim > 0;
                 }
                 if (valid && stack_wide_dims(ne)) {
-                    original_shapes_.emplace(key.substr(shape_prefix.size()), std::move(ne));  // the first of equal keys
+                    original_shapes_.emplace(key.substr(shape_prefix.size()), std::move(ne));
                 }
                 return true;
             }
@@ -167,7 +167,6 @@ private:
         return skip_metadata_values(fin, static_cast<GGUFMetadataType>(type), count);
     }
 
-    // False when a dimension to stack is negative or the product does not fit.
     static bool stack_wide_dims(std::vector<int64_t>& shape) {
         for (size_t i = GGML_MAX_DIMS; i < shape.size(); i++) {
             int64_t& last = shape[GGML_MAX_DIMS - 1];
@@ -286,7 +285,7 @@ public:
 
     const std::vector<GGUFTensorInfo>& tensors() const { return tensors_; }
 
-    // The shape to use for a tensor: its stored one, or the original one when that holds as many elements.
+    // Original shape when it holds the same element count as stored, else stored.
     std::vector<int64_t> shape_of(const std::string& name, const std::vector<int64_t>& stored) const {
         auto original = original_shapes_.find(name);
         if (original == original_shapes_.end()) {

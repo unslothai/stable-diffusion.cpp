@@ -181,7 +181,6 @@ ggml_type type_for_rows(const TensorStorage& tensor_storage) {
     return tensor_storage.ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
 }
 
-// Blocks run on across rows here: convert groups of rows that start and end on a block.
 static void convert_rows_across_blocks(char* src, ggml_type src_type, char* dst, ggml_type dst_type, int64_t n, int64_t n_per_row, const std::vector<float>& imatrix) {
     const int64_t block = ggml_blck_size(src_type);
     int64_t step        = n_per_row;
