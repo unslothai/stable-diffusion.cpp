@@ -14,6 +14,7 @@ struct GGMLRunnerContext;
 
 constexpr uint32_t GGML_PRECISION_F32_VULKAN = 1u << 0;
 constexpr uint32_t GGML_PRECISION_F32_ROCM   = 1u << 1;
+constexpr uint32_t GGML_PRECISION_F32_F16    = 1u << 2;
 
 #define EPS 1e-05f
 
@@ -402,7 +403,8 @@ ggml_tensor* ggml_ext_prepare_i8_input(GGMLRunnerContext* runner_ctx, ggml_tenso
 
 bool ggml_ext_force_prec_f32(GGMLRunnerContext* runner_ctx,
                              bool requested,
-                             uint32_t flags);
+                             uint32_t flags,
+                             ggml_type weight_type = GGML_TYPE_COUNT);
 
 #ifndef SD_USE_UPSTREAM_GGML
 ggml_tensor* ggml_ext_linear_w4_convrot(GGMLRunnerContext* runner_ctx,

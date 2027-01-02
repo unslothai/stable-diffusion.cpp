@@ -113,6 +113,13 @@ jobs:
             -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-h3-dialogue"
           "$RUNNER_TEMP/test-h3-dialogue"
 
+      - name: MiniMax-H3 FP16 text projection precision
+        run: |
+          set -eux
+          clang++ -O2 -std=c++17 -DGGML_MAX_NAME=160 -Isrc -Isrc/core -Iinclude -Ithirdparty -Iggml/include scripts/unsloth/test-h3-condition-proj.cpp \
+            -Lbuild/bin -lstable-diffusion -Wl,-rpath,"$PWD/build/bin" -o "$RUNNER_TEMP/test-h3-condition-proj"
+          "$RUNNER_TEMP/test-h3-condition-proj"
+
       - name: Guidance that keeps the length of every token
         run: |
           set -eux

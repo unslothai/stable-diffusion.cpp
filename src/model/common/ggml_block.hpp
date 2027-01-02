@@ -234,7 +234,8 @@ public:
     // effective_scale()) (no bias, weight scale, adapter, INT8 or FP8 path), nullptr otherwise.
     ggml_tensor* foldable_weight(GGMLRunnerContext* ctx) {
         ggml_tensor* w = params["weight"];
-        if (bias || has_weight_scale || ctx->weight_adapter || w->type == GGML_TYPE_I8) {
+        if (bias || has_weight_scale || ctx->weight_adapter || w->type == GGML_TYPE_I8 ||
+            ((precision_flags & GGML_PRECISION_F32_F16) != 0 && w->type == GGML_TYPE_F16)) {
             return nullptr;
         }
 #ifndef SD_USE_UPSTREAM_GGML
@@ -279,14 +280,19 @@ public:
         auto select_rows = [&](ggml_tensor* tensor, int axis) {
             return sliced ? ggml_ext_slice(ctx, tensor, axis, begin, end, false) : tensor;
         };
-        const bool force_prec_f32 = ggml_ext_force_prec_f32(ctx, this->force_prec_f32, precision_flags);
-        ggml_tensor* w            = select_rows(params["weight"], 1);
-        const float scale         = ctx->linear_scale > 0.f ? ctx->linear_scale : this->scale;
-        ggml_tensor* weight_scale = has_weight_scale ? params["weight_scale"] : nullptr;
+        ggml_tensor* w                 = select_rows(params["weight"], 1);
+        const bool base_force_prec_f32 = ggml_ext_force_prec_f32(ctx, this->force_prec_f32, precision_flags);
+        const bool force_f16_prec_f32  = (precision_flags & GGML_PRECISION_F32_F16) != 0;
+        const bool force_prec_f32      = ggml_ext_force_prec_f32(ctx, this->force_prec_f32, precision_flags, w->type);
+        const float scale              = ctx->linear_scale > 0.f ? ctx->linear_scale : this->scale;
+        ggml_tensor* weight_scale      = has_weight_scale ? params["weight_scale"] : nullptr;
         if (weight_scale != nullptr && weight_scale->ne[0] == out_features) {
             weight_scale = select_rows(weight_scale, 0);
         }
-        w                         = ggml_ext_prepare_linear_weight(ctx, w, x, force_prec_f32);
+        w = ggml_ext_prepare_linear_weight(ctx, w, x, force_prec_f32);
+        if (force_f16_prec_f32 && w->type == GGML_TYPE_F16 && sd_backend_is_cpu(ctx->backend)) {
+            w = ggml_cast(ctx->ggml_ctx, w, GGML_TYPE_F32);
+        }
         ggml_tensor* b            = nullptr;
         if (bias) {
             b = select_rows(params["bias"], 0);
@@ -318,10 +324,11 @@ public:
                                                     scale);
             if (ctx->weight_adapter) {
                 WeightAdapter::ForwardParams forward_params;
-                forward_params.op_type               = WeightAdapter::ForwardParams::op_type_t::OP_LINEAR;
-                forward_params.linear.force_prec_f32 = force_prec_f32;
-                forward_params.linear.scale          = scale;
-                out                                  = ctx->weight_adapter->add_lora_to_output(ctx, lora_input, w, out, prefix, forward_params);
+                forward_params.op_type                   = WeightAdapter::ForwardParams::op_type_t::OP_LINEAR;
+                forward_params.linear.force_prec_f32     = base_force_prec_f32;
+                forward_params.linear.force_f16_prec_f32 = force_f16_prec_f32;
+                forward_params.linear.scale              = scale;
+                out                                      = ctx->weight_adapter->add_lora_to_output(ctx, lora_input, w, out, prefix, forward_params);
             }
             return out;
         }
@@ -330,10 +337,11 @@ public:
             out = ggml_mul(ctx->ggml_ctx, out, weight_scale);
             if (ctx->weight_adapter) {
                 WeightAdapter::ForwardParams forward_params;
-                forward_params.op_type               = WeightAdapter::ForwardParams::op_type_t::OP_LINEAR;
-                forward_params.linear.force_prec_f32 = force_prec_f32;
-                forward_params.linear.scale          = scale;
-                out                                  = ctx->weight_adapter->add_lora_to_output(ctx, x, w, out, prefix, forward_params);
+                forward_params.op_type                   = WeightAdapter::ForwardParams::op_type_t::OP_LINEAR;
+                forward_params.linear.force_prec_f32     = base_force_prec_f32;
+                forward_params.linear.force_f16_prec_f32 = force_f16_prec_f32;
+                forward_params.linear.scale              = scale;
+                out                                      = ctx->weight_adapter->add_lora_to_output(ctx, x, w, out, prefix, forward_params);
                 if (b != nullptr) {
                     b = ctx->weight_adapter->patch_weight(ctx, b, prefix + "bias");
                 }
@@ -345,9 +353,10 @@ public:
         }
         if (ctx->weight_adapter) {
             WeightAdapter::ForwardParams forward_params;
-            forward_params.op_type               = WeightAdapter::ForwardParams::op_type_t::OP_LINEAR;
-            forward_params.linear.force_prec_f32 = force_prec_f32;
-            forward_params.linear.scale          = scale;
+            forward_params.op_type                   = WeightAdapter::ForwardParams::op_type_t::OP_LINEAR;
+            forward_params.linear.force_prec_f32     = base_force_prec_f32;
+            forward_params.linear.force_f16_prec_f32 = force_f16_prec_f32;
+            forward_params.linear.scale              = scale;
             if (sd_backend_is_cpu(ctx->backend) && sd_weight_may_be_cpu_repacked(w)) {
                 // W may be repacked (MUL_MAT-only): add x dW^T to the output instead of folding into W.
                 if (linear_bias != nullptr) {

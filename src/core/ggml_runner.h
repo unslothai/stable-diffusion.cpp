@@ -30,8 +30,9 @@ struct WeightAdapter {
             OP_CONV2D,
         } op_type;
         struct {
-            bool force_prec_f32 = false;
-            float scale         = 1.f;
+            bool force_prec_f32     = false;
+            bool force_f16_prec_f32 = false;
+            float scale             = 1.f;
         } linear;
         struct conv2d_params_t {
             int s0          = 1;

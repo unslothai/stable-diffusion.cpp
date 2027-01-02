@@ -16,6 +16,23 @@
 
 #define LORA_GRAPH_BASE_SIZE 10240
 
+inline ggml_tensor* ggml_ext_lora_linear(GGMLRunnerContext* runner_ctx,
+                                         ggml_tensor* x,
+                                         ggml_tensor* w,
+                                         ggml_tensor* b,
+                                         const WeightAdapter::ForwardParams& forward_params) {
+    const bool f16_prec = forward_params.linear.force_f16_prec_f32 && w->type == GGML_TYPE_F16;
+    if (f16_prec && sd_backend_is_cpu(runner_ctx->backend)) {
+        w = ggml_cast(runner_ctx->ggml_ctx, w, GGML_TYPE_F32);
+    }
+    return ggml_ext_linear(runner_ctx,
+                           x,
+                           w,
+                           b,
+                           forward_params.linear.force_prec_f32 || f16_prec,
+                           forward_params.linear.scale);
+}
+
 struct LoraModel : public GGMLRunner {
     std::string lora_id;
     float multiplier     = 1.0f;
@@ -747,7 +764,7 @@ struct LoraModel : public GGMLRunner {
                 }
                 scale_value *= multiplier;
 
-                auto curr_out_diff = ggml_ext_lokr_forward(runner_ctx, x, lokr_w1, lokr_w1_a, lokr_w1_b, lokr_w2, lokr_w2_a, lokr_w2_b, is_conv2d, forward_params.conv2d, scale_value, model_weight);
+                auto curr_out_diff = ggml_ext_lokr_forward(runner_ctx, x, lokr_w1, lokr_w1_a, lokr_w1_b, lokr_w2, lokr_w2_a, lokr_w2_b, is_conv2d, forward_params.conv2d, scale_value, model_weight, !is_conv2d && forward_params.linear.force_prec_f32, !is_conv2d && forward_params.linear.force_f16_prec_f32);
                 if (out_diff == nullptr) {
                     out_diff = curr_out_diff;
                 } else {
@@ -885,11 +902,11 @@ struct LoraModel : public GGMLRunner {
 
             ggml_tensor* lx;
             if (!is_conv2d) {
-                lx = ggml_ext_linear(runner_ctx, x, lora_down, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
+                lx = ggml_ext_lora_linear(runner_ctx, x, lora_down, nullptr, forward_params);
                 if (lora_mid) {
-                    lx = ggml_ext_linear(runner_ctx, lx, lora_mid, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
+                    lx = ggml_ext_lora_linear(runner_ctx, lx, lora_mid, nullptr, forward_params);
                 }
-                lx = ggml_ext_linear(runner_ctx, lx, lora_up, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
+                lx = ggml_ext_lora_linear(runner_ctx, lx, lora_up, nullptr, forward_params);
             } else {  // OP_CONV2D
                 lx = ggml_ext_conv_2d(runner_ctx,
                                       x,
@@ -1141,7 +1158,7 @@ public:
         }
         ggml_tensor* out;
         if (forward_params.op_type == ForwardParams::op_type_t::OP_LINEAR) {
-            out = ggml_ext_linear(runner_ctx, x, w, b, forward_params.linear.force_prec_f32, forward_params.linear.scale);
+            out = ggml_ext_lora_linear(runner_ctx, x, w, b, forward_params);
         } else {  // OP_CONV2D
             out = ggml_ext_conv_2d(runner_ctx,
                                    x,
@@ -1189,12 +1206,7 @@ public:
             ggml_tensor* weight_diff = lora_model->get_weight_diff(prefix + "weight", runner_ctx, w, false);
             if (weight_diff != nullptr) {
                 GGML_ASSERT(forward_params.op_type == ForwardParams::op_type_t::OP_LINEAR);
-                ggml_tensor* out_diff = ggml_ext_linear(runner_ctx,
-                                                        x,
-                                                        weight_diff,
-                                                        nullptr,
-                                                        forward_params.linear.force_prec_f32,
-                                                        forward_params.linear.scale);
+                ggml_tensor* out_diff = ggml_ext_lora_linear(runner_ctx, x, weight_diff, nullptr, forward_params);
                 output                = ggml_add_inplace(ctx, output, out_diff);
             }
 

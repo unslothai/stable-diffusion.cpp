@@ -1728,10 +1728,12 @@ ggml_tensor* ggml_ext_repeat(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml
 
 bool ggml_ext_force_prec_f32(GGMLRunnerContext* runner_ctx,
                              bool requested,
-                             uint32_t flags) {
+                             uint32_t flags,
+                             ggml_type weight_type) {
     return requested ||
            ((flags & GGML_PRECISION_F32_VULKAN) != 0 && sd_backend_is(runner_ctx->backend, "Vulkan")) ||
-           ((flags & GGML_PRECISION_F32_ROCM) != 0 && sd_backend_is(runner_ctx->backend, "ROCm"));
+           ((flags & GGML_PRECISION_F32_ROCM) != 0 && sd_backend_is(runner_ctx->backend, "ROCm")) ||
+           ((flags & GGML_PRECISION_F32_F16) != 0 && weight_type == GGML_TYPE_F16);
 }
 
 static void ggml_ext_get_rows_i8(ggml_tensor* dst, int ith, int nth, void* userdata) {

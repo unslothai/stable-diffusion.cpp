@@ -1131,7 +1131,10 @@ namespace MiniMaxH3 {
             if (config.audio_latent_channels > 0) {
                 blocks["audio_patch_proj"] = std::make_shared<Linear>(config.audio_latent_channels, config.hidden_size, true, true);
             }
-            blocks["condition_proj"] = std::make_shared<Linear>(config.text_dim, config.hidden_size, true);
+            auto condition_proj = std::make_shared<Linear>(config.text_dim, config.hidden_size, true);
+            // Encoder hidden states are not normalized and overflow an FP16 matmul.
+            condition_proj->set_precision_flags(GGML_PRECISION_F32_F16);
+            blocks["condition_proj"] = condition_proj;
             if (!config.uses_adaln_curves()) {
                 blocks["time_embedder"] = std::make_shared<TimeEmbedder>(config.timestep_input_dim,
                                                                          config.time_embed_hidden_size,

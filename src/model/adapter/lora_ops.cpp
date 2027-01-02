@@ -84,7 +84,9 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
                                    bool is_conv,
                                    WeightAdapter::ForwardParams::conv2d_params_t conv_params,
                                    float scale,
-                                   const ggml_tensor* model_weight) {
+                                   const ggml_tensor* model_weight,
+                                   bool force_prec_f32,
+                                   bool force_f16_prec_f32) {
     auto ctx     = runner_ctx->ggml_ctx;
     auto backend = runner_ctx->backend;
     GGML_ASSERT((w1 != nullptr || (w1a != nullptr && w1b != nullptr)));
@@ -132,11 +134,22 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
         if (!ggml_is_contiguous(h)) {
             h = ggml_cont(ctx, h);
         }
+        auto lokr_mul_mat = [&](ggml_tensor* a, ggml_tensor* b) {
+            const bool f16_prec = force_f16_prec_f32 && a->type == GGML_TYPE_F16;
+            if (f16_prec && sd_backend_is_cpu(backend)) {
+                a = ggml_cast(ctx, a, GGML_TYPE_F32);
+            }
+            ggml_tensor* res = ggml_mul_mat(ctx, a, b);
+            if (force_prec_f32 || f16_prec) {
+                ggml_prec_set_acc(res, GGML_PREC_F32);
+            }
+            return res;
+        };
         ggml_tensor* h_split = ggml_reshape_3d(ctx, h, vq, uq * merge_batch_uq, batch / merge_batch_uq);
         if (w2 != nullptr) {
-            hb = ggml_mul_mat(ctx, w2, h_split);
+            hb = lokr_mul_mat(w2, h_split);
         } else {
-            hb = ggml_mul_mat(ctx, w2a, ggml_mul_mat(ctx, w2b, h_split));
+            hb = lokr_mul_mat(w2a, lokr_mul_mat(w2b, h_split));
         }
 
         if (batch > 1) {
@@ -147,9 +160,9 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
 
         ggml_tensor* hc_t;
         if (w1 != nullptr) {
-            hc_t = ggml_mul_mat(ctx, w1, hb_t);
+            hc_t = lokr_mul_mat(w1, hb_t);
         } else {
-            hc_t = ggml_mul_mat(ctx, w1a, ggml_mul_mat(ctx, w1b, hb_t));
+            hc_t = lokr_mul_mat(w1a, lokr_mul_mat(w1b, hb_t));
         }
 
         if (batch > 1) {
